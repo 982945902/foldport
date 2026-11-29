@@ -4,33 +4,34 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"sync"
+
+	"foldport/internal/pluginrt"
 )
 
 type generation struct {
-	profiles                     map[string]*Mount
+	profiles                     map[string]*pluginrt.Profile
 	groups                       map[string]bool
 	defaultProfile, defaultGroup string
-	resources                    map[string]io.Closer
-	closers                      []io.Closer
+	resources                    pluginrt.Resources
 	active                       sync.WaitGroup
 	number                       uint64
 }
 
 func (g *generation) close() {
-	for i := len(g.closers) - 1; i >= 0; i-- {
-		if err := g.closers[i].Close(); err != nil {
-			log.Print(err)
+	if g.number != 0 {
+		for _, p := range g.profiles {
+			p.Notify(context.Background(), "profile.stop", nil)
 		}
 	}
+	g.resources.Close()
 }
 
 type Server struct {
 	config, state string
-	registry      Registry
+	registry      pluginrt.Registry
 	reload        sync.Mutex
 	mu            sync.Mutex
 	current       *generation
@@ -38,7 +39,7 @@ type Server struct {
 	closed        bool
 }
 
-func Open(config, state string, registry Registry) (*Server, error) {
+func Open(config, state string, registry pluginrt.Registry) (*Server, error) {
 	s := &Server{config: config, state: state, registry: registry}
 	if err := s.Reload(); err != nil {
 		return nil, err
@@ -55,6 +56,9 @@ func (s *Server) Reload() error {
 	g, err := build(s.config, s.state, s.registry)
 	if err != nil {
 		return err
+	}
+	for _, p := range g.profiles {
+		p.Notify(context.Background(), "profile.start", nil)
 	}
 	s.mu.Lock()
 	old := s.current
@@ -100,7 +104,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("X-Foldport-Profile", sel.Profile)
 	w.Header().Set("X-Foldport-Storage-Group", sel.Group)
-	g.profiles[sel.Profile].mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), sessionKey{}, sel)))
+	call := &pluginrt.Call{Session: sel.Session, Profile: sel.Profile, Group: sel.Group, Header: r.Header}
+	g.profiles[sel.Profile].ServeHTTP(w, r.WithContext(pluginrt.WithCall(r.Context(), call)))
 }
 
 func (s *Server) Close() {

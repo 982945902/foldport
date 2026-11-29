@@ -1,0 +1,114 @@
+package recall
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"foldport/internal/archive"
+	"foldport/internal/pluginrt"
+	"foldport/internal/projection"
+	"foldport/internal/scoped"
+	"foldport/internal/workflow"
+)
+
+var Search = pluginrt.Plugin{
+	ID: "search", API: pluginrt.APIVersion, Requires: []string{scoped.Service}, Optional: []string{"archive.retrieve", "jev.native"}, Setup: mountSearch,
+}
+
+func mountSearch(h pluginrt.Host, raw json.RawMessage) error {
+	a, err := scoped.Resolve(h)
+	if err != nil {
+		return err
+	}
+	if err := registerOperation(h, raw, a, "recall.search", "Search this session's archive. query defaults to the latest user text; limit defaults to 5 (1–20). Returns ranked hits with refs and short snippets. A retrieve node can consume hits using needs. Rerankers receive {operation, hits:[{ref,kind,snippet},...]} and can emit an ordered refs array for recall.retrieve. Empty searches omit hits.", search); err != nil {
+		return err
+	}
+	tool := pluginrt.Tool{Name: "foldport_search", Description: "Search originals in this conversation. Returns ranked references with snippets.", InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["query"],"additionalProperties":false}`), Target: "archive.search.tool"}
+	if err := registerTool(h, a, tool, searchTool); err != nil {
+		return err
+	}
+	if err := endpoint(h, a, "archive.search", searchGET); err != nil {
+		return err
+	}
+	if h.Service("archive.retrieve") == nil {
+		return nil
+	}
+	if err := h.Graph("recall.lookup", pluginrt.Graph{Nodes: workflow.Graph{{ID: "search", Op: "recall.search"}, {ID: "retrieve", Op: "recall.retrieve", Needs: []string{"search"}}}, Output: "retrieve"}); err != nil {
+		return err
+	}
+	native := h.Service("jev.native") != nil
+	return registerTool(h, a, pluginrt.Tool{Name: "search_context", Description: "Search compressed summaries, folded originals and eligible archived tool outputs in this conversation.", InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1}},"required":["query"],"additionalProperties":false}`), Target: "archive.search.context"}, func(ctx context.Context, store *archive.Store, c *pluginrt.Call, args json.RawMessage) (any, error) {
+		a := queryArgs{Limit: 5}
+		if err := pluginrt.Decode(args, &a); err != nil {
+			return nil, err
+		}
+		return store.SearchContext(ctx, c.Session, a.Query, a.Limit, native && c.Header.Get("X-Foldport-Jev-Ccr") == "1")
+	})
+}
+
+type queryArgs struct {
+	Query string `json:"query"`
+	Limit int    `json:"limit"`
+}
+
+func validQuery(query string) bool {
+	n := len(strings.Fields(query))
+	return len(query) <= 8192 && n >= 1 && n <= 32
+}
+
+func searchGET(r *http.Request, store *archive.Store, session string) (any, error) {
+	q := r.URL.Query()
+	query := q.Get("q")
+	if !validQuery(query) {
+		return nil, pluginrt.Errorf(http.StatusBadRequest, "q must contain 1 to 32 search terms")
+	}
+	limit := 10
+	if text := q.Get("limit"); text != "" {
+		var err error
+		limit, err = strconv.Atoi(text)
+		if err != nil || limit < 1 || limit > 100 {
+			return nil, pluginrt.Errorf(http.StatusBadRequest, "limit must be 1 to 100")
+		}
+	}
+	return store.Search(r.Context(), session, query, limit)
+}
+
+func searchTool(ctx context.Context, store *archive.Store, c *pluginrt.Call, args json.RawMessage) (any, error) {
+	a := queryArgs{Limit: 10}
+	if err := pluginrt.Decode(args, &a); err != nil {
+		return nil, err
+	}
+	if !validQuery(a.Query) || a.Limit < 1 || a.Limit > 100 {
+		return nil, errors.New("query must have 1–32 terms, limit 1–100")
+	}
+	return store.Search(ctx, c.Session, a.Query, a.Limit)
+}
+
+func search(ctx context.Context, store *archive.Store, session string, t *projection.Turn, raw json.RawMessage, _ workflow.Inputs) (json.RawMessage, error) {
+	a := queryArgs{Limit: 5}
+	if err := projection.DecodeArgs(raw, &a); err != nil {
+		return nil, err
+	}
+	if a.Limit < 1 || a.Limit > 20 {
+		return nil, errors.New("search limit must be 1–20")
+	}
+	if strings.TrimSpace(a.Query) == "" {
+		a.Query = t.Question()
+	}
+	r := projection.Result{Operation: "search"}
+	if strings.TrimSpace(a.Query) != "" {
+		hits, err := store.SearchOmitting(ctx, session, a.Query, a.Limit, t.QuestionRefs())
+		if err != nil {
+			return nil, err
+		}
+		for _, h := range hits {
+			h.Snippet = projection.Prefix(h.Snippet, 512)
+			r.Hits = append(r.Hits, h)
+		}
+	}
+	return t.Issue(&r)
+}

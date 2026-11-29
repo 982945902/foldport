@@ -32,33 +32,52 @@ curl -N http://127.0.0.1:18643/v1/responses \
 
 ## 插件与请求 DAG
 
-| 插件 | 参数与作用 |
+`internal/pluginrt` 为每个 profile 装配一份独立的服务、算子、子图、工具和协议入口注册表。Go 插件声明 `Plugin{ID, API, Requires, Optional, Provides, Setup}`，在 `Setup(Host, config)` 中按需注册。宿主先装配服务提供方，校验该 profile 的所有引用，再发布整代配置。`OnDispose` 在该代的最后一条请求及 SSE 结束后逆序释放资源。
+
+| 插件 | 贡献的能力 |
 |---|---|
-| `proxy` | `routes` 使用 Go ServeMux 模式，例如 `GET /v1/models`。每个实例可覆盖 `upstream`。 |
-| `responses` | `route` 默认 `/v1/responses`。`context_tokens` 供规划和回填预算使用，`max_body_bytes` 限制需要解析的请求。支持普通 JSON 和 gzip。 |
-| `archive` | `retention` 接受 Go duration，`48h` 保留两天，`0s` 永久保存。`promote_live: true` 可在永久保留配置下将同一会话仍有效的旧记录转为永久。 |
-| `history` | 默认将完整的旧轮次折成摘录。`author: "model"` 向当前模型列出可折叠范围，由模型调用原生 `compress` 批量提交自己写的摘要。两种模式都保存原始有序 items。`trigger_bytes` 控制开始处理的请求大小。模型模式保留用户消息、签名推理、不可拆开的工具调用和最近 `keep_recent` 个 items。 |
-| `compress` | `strategy` 可选 `auto`、`json`、`diff`、`log`、`text`。分别选取有代表性的记录、改动片段、诊断行或首尾文本。`defaults.min_bytes` 控制启用阈值，`defaults.max_bytes` 限制包含引用的摘录。 |
-| `search` | 在当前会话仍有效的原文中按命中词数、完整短语、稀有词和词距排序；无法安全用 FTS 定位的词（如中文子串）走字面匹配。DAG 搜索排除刚归档的当前问题。设置 `route` 可开放 GET API。 |
-| `retrieve` | 按 `ref` 或依赖节点的搜索结果取原文。DAG 可按预算选取摘录，GET API 按引用返回完整文本。 |
-| `expand` | 按 `ref` 将整个历史块放回本次模型请求的原位置；超出节点字节预算或上下文预算时保持折叠。可选 GET 路由返回原始 items 数组，不改变会话。 |
-| `mcp` | 在 `POST /mcp` 公布本组合挂载的归档工具。`history.author=model` 配合回取或展开提供 `compress`，`search` 配合 `retrieve` 提供 `search_context`。`foldport_search` 搜整个会话归档，`foldport_retrieve` 和 `foldport_expand` 按 UTF-8 字节分页。 |
-| `jev` | OMP 原生工具结果的首见判定；依赖 `archive`、`retrieve`、`mcp`。`min_tool_tokens`（默认 4000）是送判阈值，`max_head_chars`（默认 96）限制引用预览，可用 `exclude_tools` 排除工具。 |
-| `dag` | `graph` 是显式节点列表，`planner` 可选。模型仅从此会话组合已注册的操作里选取。每个节点可用 `args` 覆盖操作默认值。 |
+| `proxy`、`responses` | `proxy` 直接转发。`responses` 解码 JSON 或 gzip，调用路由绑定的工作流，再向上游转发；支持 `context_tokens` 和 `max_body_bytes`。 |
+| `archive` | 分组存储服务 `archive.store` 和 `archive.capture` 算子。`retention: "0s"` 表示永久保留，`promote_live` 可提升当前会话仍有效的旧引用。 |
+| `history` | `history.project` 投影可验证的历史块。`author: "model"` 配合回取或展开能力提供模型工具 `compress`。`migrated` 保留最近 32 个输入项，请求体和可折叠历史合计均达到 512 KiB 才提示。 |
+| `jev` | `jev.prepare` 给出 `owned` 和 `armed`，`jev.render` 应用已确认的首见决定；具名子图 `jev.first_view` 组合两步。随仓 `migrated` 在两步之间显式插入归档和历史投影。 |
+| `compress` | `excerpt.compress` 根据 `defaults` 的 `strategy`、`min_bytes`、`max_bytes` 生成可回取的工具摘录。 |
+| `search`、`retrieve`、`expand` | `recall.search`、`recall.retrieve`、`history.expand` 提供 DAG 操作及各自的读取接口。搜索与回取一起启用时还提供 `recall.lookup` 子图和 `search_context` 工具。 |
+| `projection`、`planner` | `context.facts` 提供当前请求的资源信息，`planner.plan` 在 `allow` 范围内生成和执行阶段，再由 `context.apply` 校验结果、预算并写回请求。 |
+| `mcp` | 暴露当前 profile 实际注册的工具。每个工具声明参数和目标算子或子图。OMP 从同一份 `tools/list` 生成原生工具。 |
 
 归档组合将收到的用户及助手文本、字符串工具输出批量写入会话所在组；历史折叠另外保存完整的原始 items。每组有独立的 `.state/groups/<组名>/archive.sqlite`、WAL 和连接池。已有且仍有效的原文重放只查元数据。新写入和保留期提升须等该组提交，不阻塞其他组的写锁。
 
-静态图用 `needs` 表达依赖，由 Eino `compose` 在加载配置时编译。并发请求复用图的拓扑，每次执行使用当前会话的插件和数据。下例先搜索，再取命中的原文，独立的压缩节点可以同时运行。
+`routes` 把 ServeMux 路径绑定到 `endpoint` 和可选的 `workflow`。`workflows` 及插件贡献的具名子图共享算子命名空间。每个节点通过 `op` 选择一个算子或子图，`needs` 既确定顺序，也把指定节点的结果传给它。图的 `output` 选择返回给父节点的结果。子图根节点接收调用方传入的依赖结果和参数，运行时参数覆盖根节点默认参数。`when` 可读取依赖节点输出中的布尔字段。被跳过的节点返回 `null`。并行操作可以读取同一份请求，修改请求的节点须与其他读写节点显式排序。
+
+下面的工作流可以绑定到 `responses` 入口。相同的 `recall.lookup` 子图也可以在其他图中复用。
 
 ```json
-[
-  {"id":"lookup","op":"search","args":{"query":"Bluebird"}},
-  {"id":"read","op":"retrieve","needs":["lookup"],"args":{"limit":2}},
-  {"id":"cut","op":"compress"}
-]
+{
+  "nodes": [
+    {"id":"save","op":"archive.capture"},
+    {"id":"recall","op":"recall.lookup","needs":["save"],"args":{"query":"Bluebird"}},
+    {"id":"cut","op":"excerpt.compress","needs":["save"]},
+    {"id":"apply","op":"context.apply","needs":["recall","cut"]}
+  ],
+  "output":"apply"
+}
 ```
 
-配置 `dag.planner` 后，规划模型根据最新问题的摘录、窗口余量、工具输出大小和前序结果的有界预览，为下一阶段选择节点。Foldport 检查这些操作是否已挂载，并用 Eino 编译这一阶段的 DAG。`needs` 可以引用本阶段节点或已完成阶段的节点。每个插件只收到自己声明的依赖结果。`max_stages`、`max_nodes` 和 `timeout_ms` 限制一次动态规划。预算耗尽时可采用已完成的阶段，规划失败时使用预编译的 `graph`。`X-Foldport-Plan` 指示 `model`、`model-partial`、`graph` 或 `fallback`，`X-Foldport-Nodes` 给出实际采用的节点数。
+规划插件的 `allow` 指定可选算子和子图，`model` 设置模型地址及 `max_stages`、`max_nodes`、`timeout_ms`。子图按内部叶子节点计入预算。`fallback` 只使用同一份允许列表。`X-Foldport-Plan` 表示 `model`、`model-partial`、`graph` 或 `fallback`。
+
+### 独立进程插件
+
+随仓的 [重排插件](examples/rerank/plugin.json) 是独立的 Python 可执行程序。将 `"extensions": ["examples/rerank/plugin.json"]` 加到配置顶层，再仅为需要的 profile 增加 `{"use":"rerank"}`。清单路径相对于配置文件。重载后，该 profile 的 MCP 和 OMP 会发现 `rerank_records`。增加 `"POST /rank": {"endpoint":"rerank.http"}` 即可开放相同算子的 HTTP 入口。已绑定会话可以直接提交 `{"hits":[{"ref":"a","snippet":"ok"},{"ref":"b","snippet":"timeout"}],"prefer":"timeout"}`，响应中的引用按 `b`、`a` 排序。
+
+在图里，把 `rerank.prefer` 放在 `recall.search` 和 `recall.retrieve` 之间，`args.prefer` 可以指定优先匹配的关键词。它把指定依赖中的搜索命中排成 `{"refs":[...]}`；回取算子按当前会话和存储组重新读取原文。
+
+同一插件可以为不同 profile 设置不同的 `config`。示例中的 `{"use":"rerank","config":{"prefer":"timeout"}}` 设置默认优先词，单次调用可以覆盖它。清单的 `configSchema` 和工具的 `inputSchema` 支持嵌入式 JSON Schema，配置在插件启动前校验，工具参数在调用前校验。
+
+插件进程通过标准输入输出交换按行分隔的 JSON-RPC 2.0 消息。`initialize` 核对 `api` 和 `id`，`activate` 接收 profile 配置，`invoke` 传递 `kernel`、`args`、`inputs` 和请求作用域。`$/cancelRequest` 携带待取消的请求 ID；`dispose` 释放该代插件实例。标准输出专用于协议，日志写入标准错误。`profile.start`、`profile.stop`、`request.start` 和 `request.end` 可用于生命周期观察。
+
+### 迁移已有配置
+
+新版保留会话绑定和分组 SQLite 数据。旧配置里插件内嵌的 `route` 或 `routes` 移到 `profiles.<名称>.routes`；`dag.graph` 改为具名工作流或规划器的 `fallback`，并在模型入口显式绑定 `workflow`。使用当前随仓配置中的 `migrated` 和 `notebook` 可分别对照 Jev 首见路径与模型规划路径。启动时会拒绝缺失依赖、重名能力、循环子图、未排序的请求读写以及引用已移除算子的配置。
 
 ## 查询已归档的原文
 

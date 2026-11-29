@@ -107,9 +107,10 @@ func PlanAndRun(ctx context.Context, cfg PlannerConfig, facts json.RawMessage, o
 		RemainingMS     int64                    `json:"remaining_ms"`
 	}{Facts: facts, Results: make(map[string]resultPreview)}
 	deadline, _ := ctx.Deadline()
+	remainingNodes := cfg.MaxNodes
 	for stage := range cfg.MaxStages {
 		state.RemainingStages = cfg.MaxStages - stage
-		state.RemainingNodes = cfg.MaxNodes - len(outputs)
+		state.RemainingNodes = remainingNodes
 		state.RemainingMS = max(0, time.Until(deadline).Milliseconds())
 		if err := ctx.Err(); err != nil {
 			return outputs, plannerError(ctx, err)
@@ -134,6 +135,7 @@ func PlanAndRun(ctx context.Context, cfg PlannerConfig, facts json.RawMessage, o
 			return outputs, plannerError(ctx, fmt.Errorf("run stage %d: %w", stage+1, err))
 		}
 		maps.Copy(outputs, values)
+		remainingNodes -= compiled.Cost()
 		if *decision.Done {
 			return outputs, nil
 		}

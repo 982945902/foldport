@@ -36,13 +36,6 @@ type Selection struct {
 	Profile string `json:"profile"`
 }
 
-type sessionKey struct{}
-
-func Selected(r *http.Request) Selection {
-	s, _ := r.Context().Value(sessionKey{}).(Selection)
-	return s
-}
-
 func sessionID(h http.Header) string {
 	// Extensionless OMP children may carry an upstream routing ID shared with
 	// their parent. It must never select or create a local archive binding.

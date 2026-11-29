@@ -6,6 +6,8 @@ import (
 	"errors"
 	"strings"
 	"unicode"
+
+	"foldport/internal/ompwire"
 )
 
 // Spans refer to the caller's wire bytes. Render can splice just an output
@@ -15,37 +17,10 @@ type span struct {
 	at   int
 }
 
-type valueSize int
-
-func (n *valueSize) UnmarshalJSON(b []byte) error { *n = valueSize(len(b)); return nil }
-
 func (v span) children(kind byte, visit func(string, span)) bool {
-	if len(v.data) == 0 || v.data[0] != kind {
-		return false
-	}
-	d := json.NewDecoder(bytes.NewReader(v.data))
-	if _, err := d.Token(); err != nil {
-		return false
-	}
-	var size valueSize
-	for d.More() {
-		var key string
-		if kind == '{' {
-			t, err := d.Token()
-			if err != nil {
-				return false
-			}
-			key = t.(string)
-		}
-		if err := d.Decode(&size); err != nil {
-			return false
-		}
-		end := int(d.InputOffset())
-		start := end - int(size)
-		visit(key, span{v.data[start:end], v.at + start})
-	}
-	_, err := d.Token()
-	return err == nil && len(bytes.TrimSpace(v.data[d.InputOffset():])) == 0
+	return ompwire.Children(v.data, kind, func(key string, start int, value []byte) {
+		visit(key, span{value, v.at + start})
+	})
 }
 
 type fields map[string]span

@@ -72,7 +72,7 @@ func (x *exchange) original() (archive.Original, bool) {
 		return archive.Original{}, false
 	}
 	if s, ok := x.output.str(); ok {
-		return archive.Original{Kind: "tool", Text: s}, s != "" && restorable(s, x.output.data) && !IsPointer(s)
+		return archive.Original{Kind: "tool", Text: s}, s != "" && restorable(s, x.output.data) && !archive.IsToolPointer(s)
 	}
 	count, plain := 0, true
 	ok := x.output.children('[', func(_ string, v span) {
@@ -81,7 +81,7 @@ func (x *exchange) original() (archive.Original, bool) {
 		}
 		part, unique := v.object()
 		s, textual := part["text"].str()
-		plain = unique && len(part) == 2 && part.text("type") == "input_text" && textual && restorable(s, part["text"].data) && !IsPointer(s)
+		plain = unique && len(part) == 2 && part.text("type") == "input_text" && textual && restorable(s, part["text"].data) && !archive.IsToolPointer(s)
 		count++
 	})
 	if !ok || !plain || count == 0 {

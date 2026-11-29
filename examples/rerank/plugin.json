@@ -1,0 +1,24 @@
+{
+  "api": 1,
+  "id": "rerank",
+  "command": "./rerank.py",
+  "configSchema": {"type":"object","properties":{"prefer":{"type":"string"}},"additionalProperties":false},
+  "kernels": [{"name": "rerank.prefer", "description": "Return refs from input search hits, prioritizing snippets matching optional prefer terms; limit defaults to 10."}],
+  "tools": [{
+    "name": "rerank_records",
+    "description": "Reorder the supplied archive hits by the number of preferred terms found in each snippet.",
+    "target": "rerank.prefer",
+    "approval": "read",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "hits": {"type": "array", "items": {"type": "object", "properties": {"ref": {"type": "string"}, "snippet": {"type": "string"}}, "required": ["ref", "snippet"]}},
+        "prefer": {"type": "string"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+      },
+      "required": ["hits"],
+      "additionalProperties": false
+    }
+  }],
+  "endpoints": [{"name": "rerank.http", "target": "rerank.prefer"}]
+}

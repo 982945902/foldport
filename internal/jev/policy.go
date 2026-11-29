@@ -103,24 +103,3 @@ func pointer(ref, tool, preview string) string {
 	}
 	return s
 }
-
-// IsPointer recognizes the whole Jev pointer rather than treating a marker
-// quoted inside a log or source file as an already archived tool output.
-func IsPointer(text string) bool {
-	rest, ok := strings.CutPrefix(text, pointerHeader)
-	if !ok {
-		return false
-	}
-	ref, rest, ok := strings.Cut(rest, "]\n")
-	if !ok || len(ref) != 25 || !strings.HasPrefix(ref, "fp_") {
-		return false
-	}
-	for _, c := range ref[3:] {
-		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
-			return false
-		}
-	}
-	line, preview, more := strings.Cut(rest, "\n")
-	tool, ok := strings.CutSuffix(line, `({"ref":"`+ref+`"})`)
-	return ok && functionName.MatchString(tool) && (!more || preview != "" && !strings.ContainsRune(preview, '\n'))
-}

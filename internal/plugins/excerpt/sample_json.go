@@ -1,4 +1,4 @@
-package contextops
+package excerpt
 
 import (
 	"encoding/json"

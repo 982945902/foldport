@@ -1,0 +1,136 @@
+// Package responses binds a Responses request workflow to the streaming relay.
+package responses
+
+import (
+	"bytes"
+	"compress/gzip"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"foldport/internal/frame"
+	"foldport/internal/ompwire"
+	"foldport/internal/pluginrt"
+)
+
+var Plugin = pluginrt.Plugin{ID: "responses", API: pluginrt.APIVersion, Setup: setup}
+
+type handler struct {
+	route         pluginrt.Route
+	contextTokens int
+	maxBodyBytes  int64
+}
+
+func setup(h pluginrt.Host, raw json.RawMessage) error {
+	cfg := struct {
+		ContextTokens int   `json:"context_tokens"`
+		MaxBodyBytes  int64 `json:"max_body_bytes"`
+	}{131072, 64 << 20}
+	if err := pluginrt.Decode(raw, &cfg); err != nil {
+		return err
+	}
+	if cfg.ContextTokens <= 0 || cfg.MaxBodyBytes <= 0 {
+		return errors.New("responses requires positive context_tokens and max_body_bytes")
+	}
+	return h.Endpoint("responses", func(route pluginrt.Route) (http.Handler, error) {
+		return &handler{route, cfg.ContextTokens, cfg.MaxBodyBytes}, nil
+	})
+}
+
+func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	stateless := r.Header.Get("X-Foldport-Stateless") == "1"
+	if (stateless || h.route.Workflow == "") && !ompwire.Native(r.Header) {
+		h.route.Relay.ServeHTTP(w, r)
+		return
+	}
+	body, ok := readRequest(w, r, h.maxBodyBytes)
+	if !ok {
+		return
+	}
+	inputBytes := len(body)
+	body, host, err := ompwire.StripHost(body)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	ctx := r.Context()
+	if !stateless && h.route.Workflow != "" {
+		call := pluginrt.FromContext(ctx)
+		host.Attach(call)
+		f := frame.Attach(call, body, h.contextTokens)
+		func() {
+			defer f.Finish()
+			_, err = h.route.Profile.Invoke(ctx, call, h.route.Workflow, nil, nil)
+			if err != nil && ctx.Err() == nil && f.Recover != nil && f.Recover(ctx, err) {
+				err = nil
+			}
+		}()
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			var failure *pluginrt.HTTPError
+			if errors.As(err, &failure) {
+				http.Error(w, failure.Error(), failure.Status)
+			} else {
+				log.Printf("workflow for profile %s: %v", call.Profile, err)
+				http.Error(w, "context workflow failed", http.StatusInternalServerError)
+			}
+			return
+		}
+		for k, values := range f.Header {
+			for _, value := range values {
+				w.Header().Add(k, value)
+			}
+		}
+		body = f.Body
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	ompwire.StripHeaders(r.Header)
+	w.Header().Set("X-Foldport-Input-Bytes", strconv.Itoa(inputBytes))
+	w.Header().Set("X-Foldport-Forwarded-Bytes", strconv.Itoa(len(body)))
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	r.ContentLength = int64(len(body))
+	r.TransferEncoding = nil
+	for _, k := range [...]string{"Content-Length", "Content-Encoding", "Content-MD5", "Content-Digest", "Digest"} {
+		r.Header.Del(k)
+	}
+	h.route.Relay.ServeHTTP(w, r)
+}
+
+func readRequest(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
+	defer r.Body.Close()
+	wire := http.MaxBytesReader(w, r.Body, limit)
+	var input io.Reader = wire
+	switch strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding"))) {
+	case "", "identity":
+	case "gzip":
+		reader, err := gzip.NewReader(wire)
+		if err != nil {
+			http.Error(w, "invalid gzip request", http.StatusBadRequest)
+			return nil, false
+		}
+		defer reader.Close()
+		input = http.MaxBytesReader(w, reader, limit)
+	default:
+		http.Error(w, "unsupported request content encoding", http.StatusUnsupportedMediaType)
+		return nil, false
+	}
+	body, err := io.ReadAll(input)
+	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			http.Error(w, "request body exceeds max_body_bytes", http.StatusRequestEntityTooLarge)
+		} else {
+			http.Error(w, "invalid request body", http.StatusBadRequest)
+		}
+		return nil, false
+	}
+	return body, true
+}

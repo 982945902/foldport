@@ -1,10 +1,14 @@
-package jev
+// Package ompwire handles native OMP metadata at the HTTP transport boundary.
+package ompwire
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
+
+	"foldport/internal/pluginrt"
 )
 
 // Host is the native extension's sideband, never part of an upstream request.
@@ -15,17 +19,35 @@ type Host struct {
 	optOut bool
 }
 
+type hostKey struct{}
+
+func (h Host) Attach(c *pluginrt.Call) { c.Set(hostKey{}, h) }
+
+func From(c *pluginrt.Call) Host {
+	h, _ := c.Get(hostKey{}).(Host)
+	return h
+}
+
+func Native(headers http.Header) bool {
+	return headers.Get("X-Bili-Host-Recovery-Owner") != "" || headers.Get("X-Bili-Plugin") == "omp"
+}
+
+func StripHeaders(headers http.Header) {
+	for _, name := range [...]string{"X-Bili-Host-Recovery-Owner", "X-Bili-Plugin", "X-Bili-Plugin-Conversation", "X-Bili-Pf-Delta"} {
+		headers.Del(name)
+	}
+}
+
 // StripHost removes only the three private top-level fields. Keep all retained
 // values, field order and numeric spellings intact; don't decode tool output.
 func StripHost(body []byte) ([]byte, Host, error) {
 	input := bytes.TrimSpace(body)
-	v := span{data: input}
 	var h Host
 	var out []byte
 	start, kept, n := 1, false, 0
 	var sawOwner, duplicate bool
-	ok := v.children('{', func(key string, item span) {
-		end := item.at + len(item.data)
+	ok := Children(input, '{', func(key string, at int, item []byte) {
+		end := at + len(item)
 		skip := true
 		switch key {
 		case "biliJevHostSession":
@@ -33,7 +55,7 @@ func StripHost(body []byte) ([]byte, Host, error) {
 				duplicate = true
 			}
 			sawOwner = true
-			h.owner, _ = item.str()
+			_ = json.Unmarshal(item, &h.owner)
 		case "biliJevCcr":
 			h.optOut = true // presence, even `null`, opts out
 		case "biliOmpSyntheticPck":
@@ -49,7 +71,7 @@ func StripHost(body []byte) ([]byte, Host, error) {
 			if out != nil {
 				from := start
 				if !kept && n > 0 {
-					from += bytes.IndexByte(input[start:item.at], ',') + 1
+					from += bytes.IndexByte(input[start:at], ',') + 1
 				}
 				out = append(out, input[from:end]...)
 			}
