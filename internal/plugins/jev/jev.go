@@ -14,12 +14,13 @@ import (
 	"foldport/internal/ompwire"
 	"foldport/internal/pluginrt"
 	"foldport/internal/scoped"
+	"foldport/internal/toolresult"
 	"foldport/internal/workflow"
 )
 
 var Plugin = pluginrt.Plugin{
 	ID: "jev", API: pluginrt.APIVersion,
-	Requires: []string{scoped.Service, "archive.retrieve", "tools.mcp"}, Provides: []string{"jev.native"}, Setup: setup,
+	Requires: []string{scoped.Service, "archive.retrieve", "tools.mcp"}, Optional: []string{toolresult.LogService}, Provides: []string{"jev.native"}, Setup: setup,
 }
 
 type policy struct {
@@ -39,6 +40,7 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 	if err != nil {
 		return err
 	}
+	p.LogPruner, _ = h.Service(toolresult.LogService).(toolresult.LogPruner)
 	j := policy{archive: a, policy: p}
 	if err := h.Provide("jev.native", true); err != nil {
 		return err

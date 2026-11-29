@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+
+	"foldport/internal/toolresult"
 )
 
 type Policy struct {
@@ -12,6 +14,8 @@ type Policy struct {
 	MaxHeadChars  int      `json:"max_head_chars"`
 	ExcludeTools  []string `json:"exclude_tools"`
 	ToolName      string   `json:"tool_name"`
+	// Only the optional build_logs plugin supplies this local first-view policy.
+	LogPruner toolresult.LogPruner `json:"-"`
 }
 
 func DefaultPolicy() Policy {

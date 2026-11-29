@@ -11,12 +11,13 @@ import (
 	folds "foldport/internal/history"
 	"foldport/internal/pluginrt"
 	"foldport/internal/scoped"
+	"foldport/internal/toolresult"
 	"foldport/internal/workflow"
 )
 
 var Plugin = pluginrt.Plugin{
 	ID: "history", API: pluginrt.APIVersion, Requires: []string{scoped.Service},
-	Optional: []string{"archive.expand", "archive.retrieve"}, Setup: setup,
+	Optional: []string{"archive.expand", "archive.retrieve", toolresult.QuietService}, Setup: setup,
 }
 
 func setup(h pluginrt.Host, raw json.RawMessage) error {
@@ -24,6 +25,7 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 	if err := pluginrt.Decode(raw, &p); err != nil {
 		return err
 	}
+	p.QuietReceipts = h.Service(toolresult.QuietService) != nil
 	if err := p.Validate(); err != nil {
 		return err
 	}

@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"foldport/internal/archive"
+	"foldport/internal/toolresult"
 )
 
 type replacement struct {
@@ -92,6 +93,32 @@ func (x *exchange) original() (archive.Original, bool) {
 	return archive.Original{Kind: "tool_parts", Text: string(x.output.data)}, true
 }
 
+// Native text-part arrays can represent annotated or multi-part tool output.
+// Only a single plain text part has the same log boundaries as a shell result.
+func logText(o archive.Original) (string, bool) {
+	if o.Kind == "tool" {
+		return o.Text, true
+	}
+	var parts []struct {
+		Text string `json:"text"`
+	}
+	if json.Unmarshal([]byte(o.Text), &parts) != nil || len(parts) != 1 {
+		return "", false
+	}
+	return parts[0].Text, true
+}
+
+func (x *exchange) qualifiedTool() string {
+	if x.callMeta[1] == "" {
+		return x.tool
+	}
+	var namespace string
+	if err := json.Unmarshal([]byte(x.callMeta[1]), &namespace); err != nil {
+		return ""
+	}
+	return toolresult.QualifiedName(namespace, x.tool)
+}
+
 func (x *exchange) proof(o archive.Original) string {
 	// No indexes: an earlier history fold may shift the exchange. Include
 	// input and item identities so a recycled call ID cannot borrow a view.
@@ -109,6 +136,16 @@ func (x *exchange) proof(o archive.Original) string {
 		sha256.Sum256([]byte(x.args)), payload})
 	digest := sha256.Sum256(meta)
 	return base64.RawURLEncoding.EncodeToString(digest[:])
+}
+
+// Earlier gateways know only plain digest proofs. A locally shortened view
+// therefore restores FULL on downgrade. Bind its exact display on replay, too.
+func displayProof(proof, excerpt string) string {
+	if excerpt == "" {
+		return proof
+	}
+	sum := sha256.Sum256([]byte(excerpt))
+	return proof + ".log1." + base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
 func sameEntry(ctx context.Context, s *archive.Store, session, ref string, original archive.Original) bool {
@@ -175,6 +212,8 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 	verified := make(map[int]archive.Original)
 	var candidates []Candidate
 	var indexes []int
+	var selected []int
+	var excerpts map[int]string
 	hasTask := strings.TrimSpace(r.task) != ""
 	for i, x := range r.results {
 		old, seen := prior[x.id]
@@ -182,51 +221,95 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 		if (seen && old.Ref == "") || (!seen && !fresh) || policy.excludes(x.tool) {
 			continue
 		}
+		var name string
+		if policy.LogPruner != nil {
+			name = x.qualifiedTool()
+			if toolresult.IsRecovery(name) {
+				continue
+			}
+		}
+		// An existing local view must reproduce the same excerpt. Removing the
+		// plugin, changing its result or rolling the server back restores FULL.
+		priorLog := seen && strings.Contains(old.Proof, ".log1.")
+		localLog := policy.LogPruner != nil && toolresult.IsShell(name) && (!seen || priorLog)
+		if priorLog && !localLog {
+			continue
+		}
 		o, ok := x.original()
 		if !ok {
 			continue
 		}
-		if seen {
-			proof := x.proof(o)
-			if old.CallID == x.id && old.Proof == proof && sameEntry(ctx, store, session, old.Ref, o) {
-				want[i] = old
-				verified[i] = o
+		var excerpt string
+		if localLog {
+			text, ok := logText(o)
+			if !ok {
+				continue
 			}
-		} else if tokenCount(o.Text) >= policy.MinToolTokens {
+			var handled bool
+			excerpt, handled = policy.LogPruner(name, x.args, text)
+			if !handled || excerpt == "" {
+				continue
+			}
+		}
+		if seen {
+			proof := displayProof(x.proof(o), excerpt)
+			if old.Proof != proof || !sameEntry(ctx, store, session, old.Ref, o) {
+				continue
+			}
+			want[i] = old
+		} else if localLog {
+			selected = append(selected, i)
+		} else {
+			if policy.LogPruner != nil {
+				if text, ok := logText(o); ok && toolresult.Classify(name, x.args, text) != toolresult.Data {
+					continue
+				}
+			}
+			if tokenCount(o.Text) < policy.MinToolTokens {
+				continue
+			}
 			candidates = append(candidates, Candidate{ID: x.id, Tool: x.tool, Input: x.args, Text: o.Text})
 			indexes = append(indexes, i)
-			verified[i] = o
+		}
+		verified[i] = o
+		if excerpt != "" {
+			if excerpts == nil {
+				excerpts = make(map[int]string)
+			}
+			excerpts[i] = excerpt
 		}
 	}
-	var titles map[string]string
 	if len(candidates) > 0 {
 		accepted := judge(ctx, r.task, candidates)
-		var entries []archive.Original
-		selected := indexes[:0]
 		for j, c := range candidates {
 			if accepted[c.ID] {
 				i := indexes[j]
 				selected = append(selected, i)
-				entries = append(entries, verified[i])
 			}
 		}
-		if len(entries) != 0 {
-			refs, err := store.PutBatch(ctx, session, entries, ttl)
-			confirmed := err == nil && len(refs) == len(entries)
-			for j := 0; confirmed && j < len(entries); j++ {
-				confirmed = refs[j] != "" && sameEntry(ctx, store, session, refs[j], entries[j])
-			}
-			if confirmed {
-				titles = make(map[string]string, len(selected))
-				for j, i := range selected {
-					want[i].Proof, want[i].Ref = r.results[i].proof(verified[i]), refs[j]
-					x := r.results[i]
-					title := preview(x, "", policy.MaxHeadChars)
-					if title == "" {
-						title = x.tool
-					}
-					titles[x.id] = title
+	}
+	var titles map[string]string
+	if len(selected) > 0 {
+		entries := make([]archive.Original, len(selected))
+		for j, i := range selected {
+			entries[j] = verified[i]
+		}
+		refs, err := store.PutBatch(ctx, session, entries, ttl)
+		confirmed := err == nil && len(refs) == len(entries)
+		for j := 0; confirmed && j < len(entries); j++ {
+			confirmed = refs[j] != "" && sameEntry(ctx, store, session, refs[j], entries[j])
+		}
+		if confirmed {
+			titles = make(map[string]string, len(selected))
+			for j, i := range selected {
+				want[i].Proof = displayProof(r.results[i].proof(verified[i]), excerpts[i])
+				want[i].Ref = refs[j]
+				x := r.results[i]
+				title := preview(x, "", policy.MaxHeadChars)
+				if title == "" {
+					title = x.tool
 				}
+				titles[x.id] = title
 			}
 		}
 	}
@@ -241,8 +324,15 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 		if v.byID == nil {
 			v.byID = make(map[string]replacement)
 		}
-		value, _ := json.Marshal(pointer(row.Ref, v.tool, preview(r.results[i], verified[i].Text, policy.MaxHeadChars)))
-		v.byID[row.CallID] = replacement{row.Proof, value}
+		var text string
+		if excerpt := excerpts[i]; excerpt != "" {
+			text = archive.LogView(row.Ref, v.tool, excerpt)
+		} else {
+			text = pointer(row.Ref, v.tool, preview(r.results[i], verified[i].Text, policy.MaxHeadChars))
+		}
+		value, _ := json.Marshal(text)
+		wireProof, _, _ := strings.Cut(row.Proof, ".")
+		v.byID[row.CallID] = replacement{wireProof, value}
 	}
 	return v, nil
 }

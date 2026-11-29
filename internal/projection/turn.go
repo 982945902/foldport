@@ -33,6 +33,8 @@ type Turn struct {
 	sources       []source
 	recalled      map[string][]string // excerpts already quoted in a replayed request
 	preserveTools bool
+	callIndex     sync.Once
+	callByItem    map[int]invocation
 
 	mu     sync.RWMutex // protects issued results
 	issued map[[sha256.Size]byte]*Result
@@ -197,9 +199,10 @@ func (t *Turn) Blocks(yield func(Block) bool) {
 }
 
 type ToolOutput struct {
-	Index int
-	Ref   string
-	Text  string
+	Index           int
+	Ref             string
+	Text            string
+	Name, Arguments string // Available on the opt-in NamedTools path.
 }
 
 func (t *Turn) Tools(yield func(ToolOutput) bool) {
@@ -207,7 +210,7 @@ func (t *Turn) Tools(yield func(ToolOutput) bool) {
 		return
 	}
 	for _, s := range t.sources {
-		if s.kind == "tool" && s.ref != "" && !yield(ToolOutput{s.index, s.ref, s.text}) {
+		if s.kind == "tool" && s.ref != "" && !yield(ToolOutput{Index: s.index, Ref: s.ref, Text: s.text}) {
 			return
 		}
 	}

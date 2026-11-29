@@ -14,6 +14,7 @@ import (
 
 	"foldport/internal/archive"
 	"foldport/internal/textunit"
+	"foldport/internal/toolresult"
 )
 
 type declaration struct {
@@ -119,29 +120,48 @@ func safeGroups(items []item, p Policy) []block {
 			first = i + 1
 		}
 	}
-	// Accumulate the byte gate across disjoint ranges, so reasoning items
-	// between short exchanges do not starve a long tool loop of offers.
-	total := 0
-	out := groups[:0]
-	for lo := 0; lo < len(groups); {
-		hi := lo + 1
-		for hi < len(groups) && groups[hi-1].past == groups[hi].first {
-			hi++
+	if !p.QuietReceipts {
+		eligible, total := groups[:0], 0
+		for lo := 0; lo < len(groups); {
+			hi := lo + 1
+			for hi < len(groups) && groups[hi-1].past == groups[hi].first {
+				hi++
+			}
+			size := items[groups[hi-1].past-1].end - items[groups[lo].first].start
+			if size > minAuthoredBytes {
+				total += size
+				eligible = append(eligible, groups[lo:hi]...)
+			}
+			lo = hi
 		}
-		size := items[groups[hi-1].past-1].end - items[groups[lo].first].start
-		if size > minAuthoredBytes {
-			total += size
-			out = append(out, groups[lo:hi]...)
+		if total < p.BlockBytes {
+			return nil
 		}
-		lo = hi
+		return eligible
 	}
-	if total < p.BlockBytes {
-		return nil
-	}
-	return out
+	return groups
 }
 
-func foldOffers(ctx context.Context, session string, body []byte, items []item, groups []block) ([]archive.FoldOffer, error) {
+func quietResultBatch(items []item) bool {
+	if len(items) == 0 || !items[len(items)-1].resultItem {
+		return false
+	}
+	// Walk back through the issuing calls. Parallel returns may arrive out of
+	// order with another result or an opaque item between them.
+	first := len(items) - 1
+	for i := first; i >= first; i-- {
+		it := items[i]
+		if !it.paired || it.disposition == toolresult.Data {
+			return false
+		}
+		if it.resultItem {
+			first = min(first, it.callIndex)
+		}
+	}
+	return true
+}
+
+func foldOffers(ctx context.Context, session string, body []byte, items []item, groups []block, quiet bool) ([]archive.FoldOffer, error) {
 	if len(groups) == 0 {
 		return nil, ctx.Err()
 	}
@@ -177,67 +197,120 @@ func foldOffers(ctx context.Context, session string, body []byte, items []item, 
 			Separator: body[items[g.first-1].end:items[g.first].start],
 			Body:      body[items[g.first].start:items[g.past-1].end],
 		}
+		if !quiet {
+			continue
+		}
+		// Recovery pairs remain literal even in a parallel group. Ordinary
+		// status receipts carry no weight alongside substantive results.
+		for _, it := range items[g.first:g.past] {
+			if it.disposition == toolresult.Recovery {
+				offers[i].Weight = 0
+				break
+			}
+			if it.disposition == toolresult.Data {
+				offers[i].Weight += it.end - it.start
+			}
+		}
+	}
+	if !quiet {
+		return offers, nil
+	}
+	// Adjacent small groups can be combined into a single smaller summary.
+	// Keep every endpoint for placement of summaries committed by older versions.
+	for lo := 0; lo < len(offers); {
+		hi := lo + 1
+		if offers[lo].Weight > 0 {
+			for hi < len(offers) && offers[hi].Weight > 0 && offers[hi-1].Past == offers[hi].First {
+				hi++
+			}
+			if items[offers[hi-1].Past-1].end-items[offers[lo].First].start <= minAuthoredBytes {
+				for i := lo; i < hi; i++ {
+					offers[i].Weight = 0
+				}
+			}
+		}
+		lo = hi
 	}
 	return offers, nil
 }
 
 func projectAuthored(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, p Policy) ([]byte, error) {
-	var tool string
-	var items []item
-	var offers []archive.FoldOffer
-	if len(body) >= p.TriggerBytes {
-		start, end, err := inputRange(body)
+	large := len(body) >= p.TriggerBytes
+	if p.QuietReceipts && !large {
+		if store == nil {
+			return body, nil
+		}
+		active, err := store.HasFoldHistory(ctx, session)
+		if err != nil || !active {
+			return body, err
+		}
+	}
+	var err error
+	var start, end int
+	if large || p.QuietReceipts {
+		start, end, err = inputRange(body)
 		if err != nil {
 			return nil, err
 		}
-		if end != 0 {
-			tool = compressionTool(body)
+	}
+	var items []item
+	var groups []archive.FoldOffer
+	var tool string
+	if end != 0 && large && !p.QuietReceipts {
+		tool = compressionTool(body)
+	}
+	if end != 0 && (tool != "" || p.QuietReceipts) {
+		items, err = readItems(ctx, body, start, end, 0, p.QuietReceipts)
+		if err != nil {
+			return nil, err
 		}
-		if tool != "" {
-			items, err = readItems(ctx, body, start, end, min(p.SummaryBytes, 48))
-			if err != nil {
-				return nil, err
-			}
-			offers, err = foldOffers(ctx, session, body, items, safeGroups(items, p))
-			if err != nil {
-				return nil, err
-			}
+		groups, err = foldOffers(ctx, session, body, items, safeGroups(items, p), p.QuietReceipts)
+		if err != nil {
+			return nil, err
+		}
+		if p.QuietReceipts && large && len(groups) != 0 && !quietResultBatch(items) {
+			tool = compressionTool(body)
 		}
 	}
 	if store == nil {
-		if len(offers) > 0 {
+		total := 0
+		for _, group := range groups {
+			total += group.Weight
+		}
+		if tool != "" && (total >= p.BlockBytes || !p.QuietReceipts && len(groups) != 0) {
 			return nil, errors.New("history projection requires an archive")
 		}
 		return body, nil
 	}
-	views, err := store.SyncFoldOffers(ctx, session, ttl, offers)
+	gate := 0
+	if p.QuietReceipts {
+		gate = p.BlockBytes
+	}
+	views, offers, err := store.SyncFoldOffers(ctx, session, ttl, groups, tool != "", gate)
 	if err != nil {
 		return nil, err
 	}
-	if len(offers) == 0 {
+	if len(offers) == 0 && len(views) == 0 {
 		return body, nil
 	}
 	var out bytes.Buffer
 	var hint strings.Builder
 	j, last, removed := 0, 0, 0
-	for i := 0; i < len(offers); {
+	for i := 0; i < len(offers) || j < len(views); {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		o := offers[i]
-		if j < len(views) && views[j].First == o.First {
+		if j < len(views) && (i == len(offers) || views[j].First < offers[i].First) {
 			v := views[j]
 			lo, hi := items[v.First].start, items[v.Past-1].end
 			out.Write(body[last:lo])
 			out.Write(authoredMessage(v.Ref, v.Topic, v.Summary))
 			last = hi
 			removed += v.Past - v.First - 1
-			for i < len(offers) && offers[i].First < v.Past {
-				i++
-			}
 			j++
 			continue
 		}
+		o := offers[i]
 		if hint.Len() == 0 {
 			fmt.Fprintf(&hint, "Use %s for consumed history. Submit one batched content string with a '<start-ref>–<end-ref> optional topic' header and a newline before each summary. Preserve decisions, evidence, and outstanding work. Write at least %d UTF-16 units of summary across the batch and at most %d per summary. Eligible groups use 1-based input item numbers. Combine only touching groups.\n", tool, p.MinSummaryChars, p.MaxSummaryChars)
 		}

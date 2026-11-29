@@ -4,12 +4,14 @@ package plugins
 import (
 	"foldport/internal/pluginrt"
 	"foldport/internal/plugins/archive"
+	"foldport/internal/plugins/buildlogs"
 	"foldport/internal/plugins/excerpt"
 	"foldport/internal/plugins/history"
 	"foldport/internal/plugins/jev"
 	"foldport/internal/plugins/mcp"
 	"foldport/internal/plugins/planner"
 	"foldport/internal/plugins/proxy"
+	"foldport/internal/plugins/quiethistory"
 	"foldport/internal/plugins/recall"
 	"foldport/internal/plugins/responses"
 	"foldport/internal/projection"
@@ -19,7 +21,7 @@ func Registry() pluginrt.Registry {
 	builtins := [...]pluginrt.Plugin{
 		proxy.Plugin, responses.Plugin, archive.Plugin, history.Plugin, jev.Plugin,
 		projection.Plugin, excerpt.Plugin, recall.Search, recall.Retrieve, recall.Expand,
-		planner.Plugin, mcp.Plugin,
+		planner.Plugin, mcp.Plugin, quiethistory.Plugin, buildlogs.Plugin,
 	}
 	registry := make(pluginrt.Registry, len(builtins))
 	for _, p := range builtins {

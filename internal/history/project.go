@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"foldport/internal/archive"
+	"foldport/internal/toolresult"
 )
 
 // BlockKind stores a plain JSON array of complete original Responses items.
@@ -24,6 +25,7 @@ type Policy struct {
 	SummaryBytes    int    `json:"summary_bytes"`
 	MinSummaryChars int    `json:"min_summary_chars"`
 	MaxSummaryChars int    `json:"max_summary_chars"`
+	QuietReceipts   bool   `json:"-"` // enabled by the optional quiet_history plugin
 }
 
 func DefaultPolicy() Policy {
@@ -71,7 +73,7 @@ func Project(ctx context.Context, store *archive.Store, session string, ttl time
 	if end == 0 {
 		return body, nil
 	}
-	items, err := readItems(ctx, body, start, end, policy.SummaryBytes)
+	items, err := readItems(ctx, body, start, end, policy.SummaryBytes, policy.QuietReceipts)
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +148,7 @@ func selectBlocks(items []item, p Policy) []block {
 		for hi > lo && (items[hi-1].kind == "instruction" || items[hi-1].kind == "summary") {
 			hi--
 		}
-		if !complete(items[lo:hi]) {
+		if !complete(items[lo:hi], p.QuietReceipts) {
 			first = -1
 			continue
 		}
@@ -162,13 +164,16 @@ func selectBlocks(items []item, p Policy) []block {
 	return blocks
 }
 
-func complete(turn []item) bool {
+func complete(turn []item, quiet bool) bool {
 	if len(turn) < 2 || turn[0].kind != "user" {
 		return false
 	}
 	var calls map[string]bool // false = issued, true = answered
 	pending := 0
 	for _, it := range turn[1:] {
+		if quiet && (it.kind == "call" || it.kind == "result") && (!it.paired || it.disposition == toolresult.Recovery) {
+			return false
+		}
 		switch it.kind {
 		case "assistant":
 		case "call":

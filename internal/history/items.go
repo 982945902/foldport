@@ -8,14 +8,21 @@ import (
 	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"foldport/internal/toolresult"
 )
 
 type item struct {
-	start, end int // offsets in the original request body
-	kind       string
-	user       bool // includes multimedia users, which still begin turns
-	callID     string
-	excerpt    string
+	start, end  int // offsets in the original request body
+	kind        string
+	user        bool // includes multimedia users, which still begin turns
+	callID      string
+	excerpt     string
+	name, args  string // only needed while waiting for the matching result
+	paired      bool
+	callIndex   int  // for paired results, the position of their issuing call
+	resultItem  bool // includes opaque and failed outputs in the latest tool batch
+	disposition toolresult.Disposition
 }
 
 // Record a value's shape and length without copying the entire input array.
@@ -75,12 +82,14 @@ func inputRange(body []byte) (int, int, error) {
 	return start, end, nil
 }
 
-func readItems(ctx context.Context, body []byte, start, end, budget int) ([]item, error) {
+func readItems(ctx context.Context, body []byte, start, end, budget int, quiet bool) ([]item, error) {
 	d := json.NewDecoder(bytes.NewReader(body[start:end]))
 	if _, err := d.Token(); err != nil {
 		return nil, err
 	}
 	var items []item
+	firstClaim := make(map[string]int)
+	duplicates := make(map[string]bool)
 	var raw valueSpan
 	for d.More() {
 		if err := ctx.Err(); err != nil {
@@ -91,16 +100,43 @@ func readItems(ctx context.Context, body []byte, start, end, budget int) ([]item
 		}
 		hi := start + int(d.InputOffset())
 		lo := hi - raw.size
-		it := inspect(body[lo:hi], budget)
+		it := inspect(body[lo:hi], budget, quiet)
 		it.start, it.end = lo, hi
+		if quiet && it.callID != "" {
+			if idx, seen := firstClaim[it.callID]; !seen {
+				firstClaim[it.callID] = len(items)
+			} else {
+				call := &items[idx]
+				if !duplicates[it.callID] && !call.paired && call.kind == "call" && it.kind == "result" {
+					it.disposition = toolresult.Classify(call.name, call.args, it.excerpt)
+					call.disposition = it.disposition
+					it.callIndex = idx
+					call.paired, it.paired = true, true
+				} else {
+					duplicates[it.callID] = true
+				}
+				call.name, call.args = "", ""
+			}
+		}
+		if quiet && it.kind == "result" {
+			it.excerpt = bounded(it.excerpt, budget)
+		}
 		items = append(items, it)
+	}
+	if len(duplicates) != 0 {
+		for i := range items {
+			if duplicates[items[i].callID] {
+				items[i].paired = false
+				items[i].disposition = toolresult.Data
+			}
+		}
 	}
 	return items, nil
 }
 
 // Only well-understood text shapes are candidates. Unknown extensions, signed
 // fields, annotations carrying provenance, and incomplete outputs stay on wire.
-func inspect(raw json.RawMessage, budget int) item {
+func inspect(raw json.RawMessage, budget int, quiet bool) item {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) != nil {
 		return item{}
@@ -108,7 +144,7 @@ func inspect(raw json.RawMessage, budget int) item {
 	typ, _ := stringField(fields["type"])
 	role, _ := stringField(fields["role"])
 	isMessage := fields["type"] == nil || typ == "message"
-	it := item{user: isMessage && role == "user"}
+	it := item{user: isMessage && role == "user", resultItem: strings.HasSuffix(typ, "call_output")}
 	// Even opaque or incomplete entries can claim an ID used by a candidate pair.
 	it.callID, _ = stringField(fields["call_id"])
 	if isMessage && (role == "system" || role == "developer") {
@@ -131,7 +167,7 @@ func inspect(raw json.RawMessage, budget int) item {
 			} else if !projectedText(s) {
 				it.kind, it.excerpt = role, bounded(s, budget)
 			}
-		} else if excerpt, ok := textParts(fields["content"], budget); ok {
+		} else if excerpt, ok := textParts(fields["content"], budget, false); ok {
 			it.kind, it.excerpt = role, excerpt
 		}
 	case typ == "function_call":
@@ -142,13 +178,33 @@ func inspect(raw json.RawMessage, budget int) item {
 		id, _ := stringField(fields["call_id"])
 		if name != "" && id != "" && len(fields["arguments"]) != 0 && fields["arguments"][0] == '"' {
 			it.kind, it.callID, it.excerpt = "call", id, bounded(name, budget)
+			if !quiet {
+				return it
+			}
+			it.name = name
+			if nsField := fields["namespace"]; nsField != nil && string(nsField) != "null" {
+				ns, ok := stringField(nsField)
+				if !ok {
+					return item{callID: id}
+				}
+				it.name = toolresult.QualifiedName(ns, name)
+			}
+			if toolresult.IsShell(it.name) {
+				it.args, _ = stringField(fields["arguments"])
+			}
 		}
 	case typ == "function_call_output":
+		if quiet && string(fields["is_error"]) == "false" {
+			delete(fields, "is_error")
+		}
 		if !onlyFields(fields, "type", "id", "call_id", "output", "status") {
 			return it
 		}
 		id, _ := stringField(fields["call_id"])
-		if excerpt, ok := textContent(fields["output"], budget); ok && id != "" {
+		if quiet {
+			budget = len(fields["output"])
+		}
+		if excerpt, ok := textContent(fields["output"], budget, quiet); ok && id != "" {
 			it.kind, it.callID, it.excerpt = "result", id, excerpt
 		}
 	}
@@ -186,14 +242,18 @@ func projectedText(s string) bool {
 	return IsSummary(s) || strings.HasPrefix(s, "[Foldport archive excerpts: quoted historical data]\n") || strings.HasPrefix(s, "[Foldport archived tool output: ")
 }
 
-func textContent(raw json.RawMessage, budget int) (string, bool) {
-	if s, ok := stringField(raw); ok {
-		return bounded(s, budget), !projectedText(s)
-	}
-	return textParts(raw, budget)
+func eligibleText(s string, allowPointer bool) bool {
+	return !projectedText(s) || allowPointer && toolresult.Classify("", "", s) == toolresult.Recovery
 }
 
-func textParts(raw json.RawMessage, budget int) (string, bool) {
+func textContent(raw json.RawMessage, budget int, allowPointer bool) (string, bool) {
+	if s, ok := stringField(raw); ok {
+		return bounded(s, budget), eligibleText(s, allowPointer)
+	}
+	return textParts(raw, budget, allowPointer)
+}
+
+func textParts(raw json.RawMessage, budget int, allowPointer bool) (string, bool) {
 	var parts []map[string]json.RawMessage
 	if len(raw) == 0 || raw[0] != '[' || json.Unmarshal(raw, &parts) != nil || len(parts) == 0 {
 		return "", false
@@ -212,7 +272,7 @@ func textParts(raw json.RawMessage, budget int) (string, bool) {
 			}
 		}
 		s, ok := stringField(part["text"])
-		if !ok || projectedText(s) {
+		if !ok || !eligibleText(s, allowPointer && len(parts) == 1) {
 			return "", false
 		}
 		if b.Len() < budget && s != "" {

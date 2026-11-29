@@ -36,6 +36,7 @@ type FoldOffer struct {
 	First, Past      int
 	StartRef, EndRef string
 	Separator, Body  []byte
+	Weight           int // meaningful wire bytes, zero for protected or uneconomic groups
 }
 
 type FoldView struct {
@@ -73,82 +74,221 @@ func currentFolds(ctx context.Context, tx *sql.Tx, session string, now int64) ([
 	return views, rows.Err()
 }
 
-// SyncFoldOffers atomically replaces the current session's eligibility and
-// resolves its already-authored spans. Replays retain deadlines and avoid
-// binding or rewriting unchanged original bodies.
-func (s *Store) SyncFoldOffers(ctx context.Context, session string, ttl time.Duration, offers []FoldOffer) ([]FoldView, error) {
-	if strings.TrimSpace(session) == "" || ttl < 0 {
-		return nil, errors.New("fold projection requires a session and nonnegative TTL")
+// HasFoldHistory includes placements from another branch that can replay even
+// when this request is too small to advertise any new ranges.
+func (s *Store) HasFoldHistory(ctx context.Context, session string) (bool, error) {
+	var exists bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM history_offers WHERE session=?1)
+	    OR EXISTS(SELECT 1 FROM history_summaries WHERE session=?1)`, session).Scan(&exists)
+	return exists, err
+}
+
+// Match live summaries against authenticated endpoints on this request, without
+// staging its bodies in SQLite. Legacy summaries can cover now-protected tools.
+func matchSummaries(ctx context.Context, tx *sql.Tx, session string, now int64, units []FoldOffer) ([]FoldView, error) {
+	if len(units) == 0 {
+		return nil, nil
 	}
-	if len(offers) == 0 {
-		var exists bool
-		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM history_offers WHERE session=?)`, session).Scan(&exists); err != nil || !exists {
+	rows, err := tx.QueryContext(ctx, `SELECT s.start_ref,s.end_ref,s.ref,s.topic,s.summary
+	    FROM history_summaries s JOIN archive_entries e ON e.session=s.session AND e.ref=s.ref
+	    WHERE s.session=? AND e.kind='history_block' AND (e.expires IS NULL OR e.expires>?)`, session, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var starts, ends map[string]int
+	var views []FoldView
+	for rows.Next() {
+		var start, end string
+		var v FoldView
+		if err := rows.Scan(&start, &end, &v.Ref, &v.Topic, &v.Summary); err != nil {
 			return nil, err
 		}
-		_, err := s.db.ExecContext(ctx, `DELETE FROM history_offers WHERE session=?`, session)
+		if starts == nil {
+			starts, ends = make(map[string]int, len(units)), make(map[string]int, len(units))
+			for i, u := range units {
+				starts[u.StartRef], ends[u.EndRef] = i, i
+			}
+		}
+		lo, left := starts[start]
+		hi, right := ends[end]
+		if !left || !right || hi < lo {
+			continue
+		}
+		v.First, v.Past = units[lo].First, units[hi].Past
+		for lo < hi && units[lo].Past == units[lo+1].First {
+			lo++
+		}
+		if lo == hi {
+			views = append(views, v)
+		}
+	}
+	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	slices.SortFunc(views, func(a, b FoldView) int {
+		if a.First == b.First {
+			return cmp.Compare(b.Past, a.Past)
+		}
+		return cmp.Compare(a.First, b.First)
+	})
+	live := views[:0]
+	for _, v := range views {
+		if len(live) == 0 || live[len(live)-1].Past <= v.First {
+			live = append(live, v)
+		}
+	}
+	return live, nil
+}
+
+type retainedOffer struct {
+	start, end string
+	expires    sql.NullInt64
+	placement  bool // empty body stands for an already-archived summary
+}
+
+// The live advertisements are a durable per-group frontier. Both refs bind
+// the exact transcript prefix. The writer lock covers matching, gate accounting,
+// and publication so parallel retries can advertise a new batch only once.
+// gate == 0 preserves the legacy all-eligible-groups cadence.
+func (s *Store) SyncFoldOffers(ctx context.Context, session string, ttl time.Duration, units []FoldOffer, advertise bool, gate int) ([]FoldView, []FoldOffer, error) {
+	if strings.TrimSpace(session) == "" || ttl < 0 || gate < 0 {
+		return nil, nil, errors.New("fold projection requires a session and nonnegative TTL and gate")
+	}
+	if len(units) == 0 {
+		var active bool
+		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM history_offers WHERE session=?)`, session).Scan(&active); err != nil || !active {
+			return nil, nil, err
+		}
+		_, err := s.db.ExecContext(ctx, `DELETE FROM history_offers WHERE session=?`, session)
+		return nil, nil, err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer tx.Rollback()
 	now := time.Now()
-	rows, err := tx.QueryContext(ctx, `SELECT first,start_ref,end_ref,expires FROM history_offers WHERE session=? ORDER BY first`, session)
+	rows, err := tx.QueryContext(ctx, `SELECT first,start_ref,end_ref,expires,length(body)=0 FROM history_offers WHERE session=?`, session)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	type stored struct {
-		start, end string
-		expires    sql.NullInt64
-	}
-	old := make(map[int]stored)
+	old := make(map[int]retainedOffer)
 	for rows.Next() {
 		var i int
-		var v stored
-		if err := rows.Scan(&i, &v.start, &v.end, &v.expires); err != nil {
+		var v retainedOffer
+		if err := rows.Scan(&i, &v.start, &v.end, &v.expires, &v.placement); err != nil {
 			rows.Close()
-			return nil, err
+			return nil, nil, err
 		}
 		old[i] = v
 	}
 	if err := rows.Close(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	var views []FoldView
+	if gate > 0 {
+		views, err = matchSummaries(ctx, tx, session, now.UnixMicro(), units)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	matches := func(o FoldOffer) bool {
+		v, ok := old[o.First]
+		return ok && v.start == o.StartRef && v.end == o.EndRef && v.placement == (len(o.Body) == 0) && (!v.expires.Valid || v.expires.Int64 > now.UnixMicro())
+	}
+	var insert, hints []FoldOffer
+	var promote []int
+	keep := func(o FoldOffer) {
+		if matches(o) {
+			if ttl == 0 && old[o.First].expires.Valid {
+				promote = append(promote, o.First)
+			}
+			delete(old, o.First)
+		} else {
+			insert = append(insert, o)
+		}
+	}
+	view, weight := 0, 0
+	for i := 0; i < len(units); i++ {
+		o := units[i]
+		if view < len(views) && o.First == views[view].First {
+			v := views[view]
+			for units[i].Past < v.Past {
+				i++
+			}
+			// A commit retry needs just its endpoints. Reuse the archived
+			// original through the live summary, including on branch return.
+			o.Past, o.EndRef = v.Past, units[i].EndRef
+			o.Body, o.Separator = []byte{}, []byte{}
+			keep(o)
+			view++
+			continue
+		}
+		switch {
+		case gate == 0:
+			keep(o)
+		case o.Weight == 0:
+		case matches(o):
+			keep(o)
+		case advertise:
+			weight += o.Weight
+			hints = append(hints, o)
+		}
+	}
+	if gate > 0 {
+		if weight >= gate {
+			for _, o := range hints {
+				keep(o)
+			}
+		} else {
+			hints = nil
+		}
+	}
+	for i := range old {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM history_offers WHERE session=? AND first=?`, session, i); err != nil {
+			return nil, nil, err
+		}
+	}
+	for _, i := range promote {
+		if _, err := tx.ExecContext(ctx, `UPDATE history_offers SET expires=NULL WHERE session=? AND first=?`, session, i); err != nil {
+			return nil, nil, err
+		}
 	}
 	var expires any
 	if ttl > 0 {
 		expires = now.Add(ttl).UnixMicro()
 	}
-	for _, o := range offers {
-		v, found := old[o.First]
-		delete(old, o.First)
-		if found && v.start == o.StartRef && v.end == o.EndRef && (!v.expires.Valid || v.expires.Int64 > now.UnixMicro()) {
-			if ttl == 0 && v.expires.Valid {
-				_, err = tx.ExecContext(ctx, `UPDATE history_offers SET expires=NULL WHERE session=? AND first=?`, session, o.First)
-			}
-		} else {
-			_, err = tx.ExecContext(ctx, `INSERT INTO history_offers(session,first,past,start_ref,end_ref,separator,body,expires)
-			    VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(session,first) DO UPDATE SET past=excluded.past,start_ref=excluded.start_ref,
-			    end_ref=excluded.end_ref,separator=excluded.separator,body=excluded.body,expires=excluded.expires`,
-				session, o.First, o.Past, o.StartRef, o.EndRef, o.Separator, o.Body, expires)
+	for _, o := range insert {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO history_offers(session,first,past,start_ref,end_ref,separator,body,expires) VALUES (?,?,?,?,?,?,?,?)`,
+			session, o.First, o.Past, o.StartRef, o.EndRef, o.Separator, o.Body, expires); err != nil {
+			return nil, nil, err
 		}
+	}
+	if gate == 0 || len(views) != 0 {
+		// Resolve default placements and check the selected originals' final
+		// lifetimes after any large writes, just before publishing the turn.
+		views, err = currentFolds(ctx, tx, session, time.Now().UnixMicro())
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	for i := range old {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM history_offers WHERE session=? AND first=?`, session, i); err != nil {
-			return nil, err
+	if gate == 0 {
+		j := 0
+		hints = units[:0]
+		for _, o := range units {
+			for j < len(views) && views[j].Past <= o.First {
+				j++
+			}
+			if j == len(views) || o.First < views[j].First {
+				hints = append(hints, o)
+			}
 		}
 	}
-	views, err := currentFolds(ctx, tx, session, time.Now().UnixMicro())
-	if err != nil {
-		return nil, err
-	}
-	return views, tx.Commit()
+	return views, hints, tx.Commit()
 }
 
 type FoldSubmission struct {
@@ -306,7 +446,7 @@ func foldOriginal(ctx context.Context, tx *sql.Tx, session string, f foldSelecti
 		if err := rows.Scan(&first, &past, &sep, &raw, &expires); err != nil {
 			return "", deadline, err
 		}
-		if first != next || past > f.past {
+		if first != next || past > f.past || len(raw) == 0 {
 			return "", deadline, errStaleFold
 		}
 		if first != f.first {
