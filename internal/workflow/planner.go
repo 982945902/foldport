@@ -125,7 +125,11 @@ func PlanAndRun(ctx context.Context, cfg PlannerConfig, facts json.RawMessage, o
 		if err != nil {
 			return outputs, plannerError(ctx, fmt.Errorf("plan stage %d: %w", stage+1, err))
 		}
-		values, err := runStage(ctx, decision.Nodes, ops, state.RemainingNodes, outputs)
+		compiled, err := Compile(ctx, decision.Nodes, ops, state.RemainingNodes, outputs)
+		if err != nil {
+			return outputs, plannerError(ctx, fmt.Errorf("compile stage %d: %w", stage+1, err))
+		}
+		values, err := compiled.Run(ctx, ops, outputs)
 		if err != nil {
 			return outputs, plannerError(ctx, fmt.Errorf("run stage %d: %w", stage+1, err))
 		}

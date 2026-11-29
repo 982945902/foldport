@@ -15,10 +15,9 @@ import (
 )
 
 type dag struct {
-	graph    workflow.Graph
-	planner  *workflow.PlannerConfig
-	maxNodes int
-	ops      bindings
+	graph   *workflow.Stage
+	planner *workflow.PlannerConfig
+	ops     bindings
 }
 
 func mountDAG(m *gateway.Mount, raw json.RawMessage) (io.Closer, error) {
@@ -38,9 +37,11 @@ func mountDAG(m *gateway.Mount, raw json.RawMessage) (io.Closer, error) {
 			return nil, err
 		}
 	}
-	d := &dag{graph: cfg.Graph, planner: cfg.Planner, maxNodes: cfg.MaxNodes, ops: catalog(m)}
+	d := &dag{planner: cfg.Planner, ops: catalog(m)}
 	m.OnReady(func() error {
-		return workflow.Validate(d.graph, d.ops.bind(nil), d.maxNodes)
+		var err error
+		d.graph, err = workflow.Compile(context.Background(), cfg.Graph, d.ops.bind(nil), cfg.MaxNodes, nil)
+		return err
 	})
 	return nil, m.Provide("dag", d)
 }
@@ -59,7 +60,7 @@ func (d *dag) run(ctx context.Context, turn *contextops.Turn, tokens int) (workf
 		}
 		source = "fallback"
 	}
-	results, err := workflow.Run(ctx, d.graph, ops, d.maxNodes)
+	results, err := d.graph.Run(ctx, ops, nil)
 	return results, source, err
 }
 

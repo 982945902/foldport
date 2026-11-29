@@ -11,6 +11,8 @@ go build -o bin/foldport ./cmd/foldport
 ./bin/foldport -config foldport.json -state .state -listen 127.0.0.1:18643
 ```
 
+默认 HTTP Server 是 `net/http`。在支持 netpoll 的 Linux 或 macOS（amd64、arm64）上，启动时加 `-http-server hertz` 即可选用 Hertz。两个入口共用同一个网关、插件路由和上游连接池。切换 HTTP Server 需要重启进程。
+
 OpenAI 兼容客户端的 base URL 是 `http://127.0.0.1:18643/v1`。`GET /_foldport/health` 返回当前配置的 `generation`。修改配置后向 Foldport 进程发送 `SIGHUP`。新配置通过路由注册、能力依赖和静态图校验后接收新请求，正在传输的流继续使用原配置。`SIGTERM` 排空请求并关闭存储。
 
 ## 为会话选择能力
@@ -46,7 +48,7 @@ curl -N http://127.0.0.1:18643/v1/responses \
 
 归档组合将收到的用户及助手文本、字符串工具输出批量写入会话所在组；历史折叠另外保存完整的原始 items。每组有独立的 `.state/groups/<组名>/archive.sqlite`、WAL 和连接池。已有且仍有效的原文重放只查元数据。新写入和保留期提升须等该组提交，不阻塞其他组的写锁。
 
-静态图用 `needs` 表达依赖。下例先搜索，再取命中的原文，与两者独立的压缩节点可以同时运行。
+静态图用 `needs` 表达依赖，由 Eino `compose` 在加载配置时编译。并发请求复用图的拓扑，每次执行使用当前会话的插件和数据。下例先搜索，再取命中的原文，独立的压缩节点可以同时运行。
 
 ```json
 [
@@ -56,7 +58,7 @@ curl -N http://127.0.0.1:18643/v1/responses \
 ]
 ```
 
-配置 `dag.planner` 后，Foldport 调用指定的 Chat Completions 端点。规划模型收到最新问题的摘录、请求大小估算、可用窗口、工具输出大小及前序结果的有界预览，按阶段返回节点。每阶段先验证操作、依赖和环，再并发运行已就绪的节点。`max_stages`、`max_nodes` 和 `timeout_ms` 限制一次动态规划。预算耗尽时可采用已完成阶段；规划失败时运行配置中的 `graph`。`X-Foldport-Plan` 指示 `model`、`model-partial`、`graph` 或 `fallback`，`X-Foldport-Nodes` 给出实际采用的节点数。
+配置 `dag.planner` 后，规划模型根据最新问题的摘录、窗口余量、工具输出大小和前序结果的有界预览，为下一阶段选择节点。Foldport 检查这些操作是否已挂载，并用 Eino 编译这一阶段的 DAG。`needs` 可以引用本阶段节点或已完成阶段的节点。每个插件只收到自己声明的依赖结果。`max_stages`、`max_nodes` 和 `timeout_ms` 限制一次动态规划。预算耗尽时可采用已完成的阶段，规划失败时使用预编译的 `graph`。`X-Foldport-Plan` 指示 `model`、`model-partial`、`graph` 或 `fallback`，`X-Foldport-Nodes` 给出实际采用的节点数。
 
 ## 查询已归档的原文
 

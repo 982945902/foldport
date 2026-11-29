@@ -100,12 +100,21 @@ func Decode(data []byte, value any) error {
 	return nil
 }
 
+// All profiles and generations share the relay's keep-alive pool. Bursts to
+// the same model server would otherwise retain only two idle connections.
+var relayTransport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConnsPerHost = 128
+	return t
+}()
+
 func NewRelay(address string) (*httputil.ReverseProxy, error) {
 	target, err := url.Parse(address)
 	if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" || target.User != nil || target.RawQuery != "" || target.Fragment != "" {
 		return nil, errors.New("upstream must be an absolute HTTP(S) base URL")
 	}
 	return &httputil.ReverseProxy{
+		Transport: relayTransport,
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(target)
 			for k := range r.Out.Header {
