@@ -2,12 +2,31 @@
 // in OMP and select foldport/auto/gpt-6.2-astra. Responses and MCP use /v1/responses and /mcp by default.
 // These bare SDK imports are resolved by OMP's extension loader, including in the standalone binary.
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { basename, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { streamSimple } from '@oh-my-pi/pi-ai';
 import { buildModel } from '@oh-my-pi/pi-catalog/build';
 
 const provider = 'foldport';
 const api = 'foldport-openai-responses'; // A custom stream must not replace the built-in Responses API.
 const toolPrefix = '[Foldport] ';
+const extensionPath = fileURLToPath(import.meta.url);
+
+// OMP joins an upgraded extension before suspending the preceding one. During
+// that session_start its catalog still includes the preceding release's tools.
+function ownedTool(info) {
+  if (!info || info.mcpServerName) return false;
+  if (info.description?.startsWith(toolPrefix)) return true;
+  const origin = info.sourceInfo;
+  if (!/\bfoldport\b|\bfoldport_/i.test(info.description ?? '')) return false;
+  if (origin?.source !== 'extension' || typeof origin.path !== 'string') return false;
+  if (origin.path === extensionPath) return true;
+  // Older releases predate the description marker. Match the same installed
+  // entry across version directories, keeping unrelated extension names free.
+  const releases = dirname(dirname(extensionPath));
+  return basename(releases) === 'releases' && dirname(dirname(origin.path)) === releases &&
+    basename(origin.path) === basename(extensionPath);
+}
 // OMP runs on Bun. Its built-in fetch stays independent of extensions that wrap globalThis.fetch.
 const localFetch = globalThis.Bun?.fetch.bind(globalThis.Bun) ?? globalThis.fetch;
 const localKey = 'foldport-local-no-auth'; // OMP requires a key when registering a provider.
@@ -75,7 +94,7 @@ export function registerFoldport(pi, {
   const isOurModel = model => model?.provider === provider && model.api === api && model.baseUrl === baseUrl && model.id === modelId;
   const request = new AsyncLocalStorage();
   const registered = new Map(); // Native name -> last definition registered with OMP.
-  const nativeNames = new Map(); // MCP name -> stable native name, including coexistence aliases.
+  const discovered = new Set();
   let selection;
   let revision = 0;
 
@@ -203,39 +222,43 @@ export function registerFoldport(pi, {
       },
     });
     registered.set(name, entry);
-    nativeNames.set(tool.name, name);
     return entry;
   }
 
   async function applyTools(owner, declarations) {
     const catalog = new Map(pi.getAllTools().map(tool => [tool.name, tool]));
-    const foreign = name => catalog.has(name) &&
-      !(registered.has(name) && catalog.get(name).description?.startsWith(toolPrefix));
+    const foreign = name => catalog.has(name) && !ownedTool(catalog.get(name));
+    const canonical = new Set(declarations.map(tool => tool.name));
     const tools = new Map();
     const conflicts = new Set();
     let changed = false;
     for (const tool of declarations) {
-      let name = nativeNames.get(tool.name) ?? tool.name;
+      discovered.add(tool.name);
+      let name = tool.name;
       let alias = 0;
-      while (foreign(name) || (registered.has(name) && registered.get(name).remote !== tool.name)) {
+      while (foreign(name) || tools.has(name) || (name !== tool.name && canonical.has(name))) {
         alias++;
         const suffix = alias === 1 ? '' : `_${alias}`;
         // Provider function names have a 64-character limit, including the prefix.
         name = `foldport_${tool.name.slice(0, 55 - suffix.length)}${suffix}`;
       }
       const previous = registered.get(name);
-      const entry = register(tool, name, catalog.has(name));
+      const entry = register(tool, name, catalog.get(name)?.description === toolPrefix + tool.description);
       if (entry !== previous) changed = true;
       tools.set(name, entry);
     }
     // Other extensions keep their own active settings on a provider switch. Suppress their
     // colliding declarations only on Foldport, including after a profile removes its tool.
     if (owner) {
-      for (const remote of nativeNames.keys()) if (foreign(remote)) conflicts.add(remote);
+      for (const remote of discovered) if (foreign(remote)) conflicts.add(remote);
     }
     selection = { owner, tools, conflicts };
     const active = pi.getActiveTools();
-    const keep = active.filter(name => !registered.has(name) || foreign(name) || tools.has(name));
+    const keep = active.filter(name => {
+      if (tools.has(name)) return true;
+      const tool = catalog.get(name);
+      return tool ? !ownedTool(tool) : !registered.has(name);
+    });
     for (const name of tools.keys()) if (!active.includes(name)) keep.push(name);
     // setActiveTools waits for late registrations, including replacements under the same name.
     if (changed || keep.length !== active.length || keep.some((name, i) => name !== active[i])) await pi.setActiveTools(keep);
