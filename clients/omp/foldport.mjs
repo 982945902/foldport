@@ -199,10 +199,13 @@ export function registerFoldport(pi, {
   }
 
   // The selected profile's MCP server advertises only its mounted operations, including after a reload.
+  let mountedSession;
+  const selectedSession = ctx => isOurModel(ctx.model) ? sessionId(ctx) : undefined;
   const selectTools = async (_event, ctx) => {
+    const owner = selectedSession(ctx);
     const available = new Set();
     try {
-      if (isOurModel(ctx.model)) {
+      if (owner) {
         const result = await mcp('profile-tools', 'tools/list', {}, AbortSignal.timeout(3000), ctx);
         for (const { name } of result.tools) if (archiveTools.has(name)) available.add(name);
       }
@@ -212,9 +215,17 @@ export function registerFoldport(pi, {
       const keep = active.filter(name => !archiveTools.has(name) || available.has(name));
       for (const name of available) if (!active.includes(name)) keep.push(name);
       if (keep.length !== active.length || keep.some((name, i) => name !== active[i])) await pi.setActiveTools(keep);
+      mountedSession = owner;
     }
   };
   pi.on('session_start', selectTools);
-  pi.on('model_select', selectTools);
+  // OMP can switch models mid-turn or reset defaultInactive tools during a live extension reload.
+  pi.on('turn_start', (event, ctx) => {
+    const owner = selectedSession(ctx);
+    if (owner !== mountedSession) return selectTools(event, ctx);
+    if (!owner || !mounted.size) return;
+    const active = pi.getActiveTools();
+    for (const name of mounted) if (!active.includes(name)) return selectTools(event, ctx);
+  });
   pi.on('before_agent_start', selectTools);
 }

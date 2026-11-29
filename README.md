@@ -88,6 +88,8 @@ go run ./cmd/foldport-import-bili \
 
 一次导入在目标库中以单个事务提交。Bili 仍在使用时可以重跑，补入新引用或更新同一导入器拥有的旧引用。目标引用发生本地修改或撞名时，本次导入回滚。归档迁入后，在原 OMP 会话选择 Foldport provider 才会切换后续模型请求。`clients/omp/foldport.mjs` 也导出 `registerFoldport(pi, {profile, modelId, baseUrl})`，可在已有 OMP 进程的会话级扩展中注册相同的上游模型。
 
+独立二进制版 OMP 从扩展入口解析宿主 SDK。自定义入口如果导入了 `clients/omp/foldport.mjs`，先运行 `bun build ./entry.mjs --target bun --format esm --external '@oh-my-pi/pi-ai' --external '@oh-my-pi/pi-catalog/build' --outfile ./foldport-session.mjs`，再让 OMP 加载生成的文件。适配器在对话中切换模型时也会按当前配置启用归档工具。
+
 ## 用 OMP 启用 Jev 判定
 
 从本仓启动 Foldport 后，显式加载 [OMP 扩展](clients/omp/foldport.mjs)。它默认连接 `http://127.0.0.1:18643/v1` 并选择 `judged`。扩展通过 MCP 发现当前组合提供的工具，`judged` 提供 `foldport_retrieve`，`migrated` 还提供 `foldport_search` 和 `foldport_expand`。
