@@ -1,0 +1,8 @@
+{
+  "upstream": "http://127.0.0.1:3425",
+  "default_profile": "relay",
+  "storage_groups": ["work", "scratch"],
+  "profiles": {
+    "relay": {"plugins": [{"use": "proxy", "config": {"routes": ["/v1/"]}}]}
+  }
+}
