@@ -14,6 +14,7 @@ import (
 
 	"foldport/internal/archive"
 	"foldport/internal/gateway"
+	"foldport/internal/history"
 )
 
 const archiveKey = "archive"
@@ -84,13 +85,22 @@ func readArchive(a *archivePolicy, op string, w http.ResponseWriter, r *http.Req
 			}
 		}
 		value, err = store.Search(r.Context(), s.Session, query, limit)
-	case "retrieve":
+	case "retrieve", "expand":
 		ref := q.Get("ref")
 		if ref == "" {
 			http.Error(w, "missing ref", 400)
 			return
 		}
-		value, err = store.Get(r.Context(), s.Session, ref)
+		if op == "expand" {
+			var items []json.RawMessage
+			items, err = history.Expand(r.Context(), store, s.Session, ref)
+			value = struct {
+				Ref   string            `json:"ref"`
+				Items []json.RawMessage `json:"items"`
+			}{ref, items}
+		} else {
+			value, err = store.Get(r.Context(), s.Session, ref)
+		}
 	default:
 		err = fmt.Errorf("unknown archive API %q", op)
 	}

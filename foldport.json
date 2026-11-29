@@ -4,14 +4,27 @@
   "storage_groups": ["work", "scratch"],
   "profiles": {
     "relay": {"plugins": [{"use": "proxy", "config": {"routes": ["/v1/"]}}]},
+    "judged": {
+      "plugins": [
+        {"use": "proxy", "config": {"routes": ["GET /v1/models"]}},
+        {"use": "responses"},
+        {"use": "archive", "config": {"retention": "0s"}},
+        {"use": "retrieve"},
+        {"use": "mcp"},
+        {"use": "jev"}
+      ]
+    },
     "notebook": {
       "plugins": [
         {"use": "proxy", "config": {"routes": ["GET /v1/models"]}},
         {"use": "responses", "config": {"context_tokens": 131072}},
         {"use": "archive", "config": {"retention": "0s", "promote_live": true}},
+        {"use": "history", "config": {"trigger_bytes": 32768, "keep_recent": 2, "block_bytes": 4096, "summary_bytes": 768}},
         {"use": "compress", "config": {"defaults": {"min_bytes": 4096, "max_bytes": 1536}}},
         {"use": "search", "config": {"route": "/archive/search"}},
         {"use": "retrieve", "config": {"route": "/archive/get"}},
+        {"use": "expand", "config": {"route": "/archive/expand"}},
+        {"use": "mcp", "config": {"route": "/mcp"}},
         {"use": "dag", "config": {
           "graph": [{"id": "excerpt", "op": "compress"}],
           "planner": {

@@ -29,8 +29,8 @@ func (t *Turn) recognizeRecall(text string) bool {
 	return true
 }
 
-// Apply edits fields of selected tool items only. All untouched values stay
-// RawMessage, including unknown variants and opaque reasoning payloads.
+// Apply committed projections before budgeting additional recall. Opaque input
+// items travel as RawMessage throughout, including when a block is restored.
 func (t *Turn) Apply(inputs workflow.Inputs, contextTokens int) ([]byte, error) {
 	results := t.orderedResults(inputs)
 	if len(results) == 0 {
@@ -70,6 +70,10 @@ func (t *Turn) Apply(inputs workflow.Inputs, contextTokens int) ([]byte, error) 
 		if err != nil {
 			return nil, err
 		}
+	}
+	items, base, err := t.applyExpansions(results, items, base, contextTokens)
+	if err != nil {
+		return nil, err
 	}
 	if (len(entries) == 0 && len(snippets) == 0) || (!t.scalar && items == nil) {
 		return base, nil

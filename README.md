@@ -15,7 +15,7 @@ OpenAI 兼容客户端的 base URL 是 `http://127.0.0.1:18643/v1`。`GET /_fold
 
 ## 为会话选择能力
 
-`profiles` 的键由使用者命名，`plugins` 决定这个名字的全部行为。配置文件中的 `relay` 只转发 `/v1/`。`notebook` 挂载 Responses、归档、三个上下文操作、两个查询端点和规划器。添加或改名只需修改配置。`storage_groups` 单独声明，可供多个配置共用。[示例配置](foldport.json)
+`profiles` 的名字没有内置含义，行为只由 `plugins` 决定。[随仓配置](foldport.json)给了三种组合：`relay` 原样转发，`notebook` 归档并按需折叠、搜索、恢复历史，`judged` 让 OMP 的 Jev 判定哪些工具结果可以不发全文。三个名字都可以改；存储组独立于插件组合。
 
 ```sh
 curl -N http://127.0.0.1:18643/v1/responses \
@@ -35,12 +35,16 @@ curl -N http://127.0.0.1:18643/v1/responses \
 | `proxy` | `routes` 使用 Go ServeMux 模式，例如 `GET /v1/models`。每个实例可覆盖 `upstream`。 |
 | `responses` | `route` 默认 `/v1/responses`。`context_tokens` 供规划和回填预算使用，`max_body_bytes` 限制需要解析的请求。支持普通 JSON 和 gzip。 |
 | `archive` | `retention` 接受 Go duration，`48h` 保留两天，`0s` 永久保存。`promote_live: true` 可在永久保留配置下将同一会话仍有效的旧记录转为永久。 |
-| `compress` | 从已归档的字符串工具结果中保留首尾和诊断行，附上原文引用。`defaults.min_bytes` 和 `defaults.max_bytes` 分别设置启用阈值和每个摘录的字节上限。 |
-| `search` | 在当前会话原文中匹配全部空白分词，按最新记录返回引用和片段。设置 `route` 可同时开放 GET API。 |
+| `history` | 将较早且完整的 Responses 轮次折成带引用的摘录，先提交原始有序 items，再替换请求。`trigger_bytes` 是请求大小阈值，`keep_recent` 保护最近的用户轮次。未知或无法安全拆开的工具调用不折。 |
+| `compress` | `strategy` 可选 `auto`、`json`、`diff`、`log`、`text`。分别选取有代表性的记录、改动片段、诊断行或首尾文本。`defaults.min_bytes` 控制启用阈值，`defaults.max_bytes` 限制包含引用的摘录。 |
+| `search` | 在当前会话仍有效的原文中按命中词数、完整短语、稀有词和词距排序；无法安全用 FTS 定位的词（如中文子串）走字面匹配。DAG 搜索排除刚归档的当前问题。设置 `route` 可开放 GET API。 |
 | `retrieve` | 按 `ref` 或依赖节点的搜索结果取原文。DAG 可按预算选取摘录，GET API 按引用返回完整文本。 |
+| `expand` | 按 `ref` 将整个历史块放回本次模型请求的原位置；超出节点字节预算或上下文预算时保持折叠。可选 GET 路由返回原始 items 数组，不改变会话。 |
+| `mcp` | 在 `POST /mcp`（可改）提供同一会话的只读工具。只公布组合中已挂载的 `foldport_search`、`foldport_retrieve`、`foldport_expand`。原文按 UTF-8 字节分页，使用返回的 `next_offset` 继续。 |
+| `jev` | OMP 原生工具结果的首见判定；依赖 `archive`、`retrieve`、`mcp`。`min_tool_tokens`（默认 4000）是送判阈值，`max_head_chars`（默认 96）限制引用预览，可用 `exclude_tools` 排除工具。 |
 | `dag` | `graph` 是显式节点列表，`planner` 可选。模型仅从此会话组合已注册的操作里选取。每个节点可用 `args` 覆盖操作默认值。 |
 
-Responses 先把输入中的用户及助手文本、字符串工具输出批量提交到会话所在组，再运行 DAG。输入中其他类型的项随请求转发。每组有独立的 `.state/groups/<组名>/archive.sqlite`、WAL 和连接池。已有且仍有效的原文重放只查元数据。新写入和保留期提升须等待该组提交。
+归档组合将收到的用户及助手文本、字符串工具输出批量写入会话所在组；历史折叠另外保存完整的原始 items。每组有独立的 `.state/groups/<组名>/archive.sqlite`、WAL 和连接池。已有且仍有效的原文重放只查元数据。新写入和保留期提升须等该组提交，不阻塞其他组的写锁。
 
 静态图用 `needs` 表达依赖。下例先搜索，再取命中的原文，与两者独立的压缩节点可以同时运行。
 
@@ -63,7 +67,28 @@ curl -G http://127.0.0.1:18643/archive/get \
   -H 'X-Foldport-Session: notebook-demo' --data-urlencode "ref=$REF"
 ```
 
-`REF` 取自搜索命中的 `ref` 字段。会话身份和存储组共同限定可取回的记录。当前实现归档请求中实际送达的文本，保留原始 SSE 传输；客户端用 `previous_response_id` 省略的历史只能从先前已归档的输入中检索。归档检索、原文恢复和工具摘录已接入请求路径。参考项目的分层会话摘要、多模态压缩等能力列在源码盘点中。
+`REF` 取自搜索命中的 `ref` 字段。读取需要同一会话和原存储组；它们用于定位数据，不是公网鉴权。HTTP 查询返回原文，DAG `retrieve` 把摘录作为历史资料交给模型，DAG `expand` 才会把整个块放回原位。
+
+## 用 OMP 启用 Jev 判定
+
+从本仓启动 Foldport 后，显式加载 [OMP 扩展](clients/omp/foldport.mjs)。它默认连接 `http://127.0.0.1:18643/v1`、选择 `judged`、注册模型可执行的 `foldport_retrieve`。不替换其他 provider，也不要求修改 OMP 的全局配置。
+
+```sh
+BILI_JEV_CCR=1 omp --no-extensions -e ./clients/omp/foldport.mjs \
+  --model foldport/auto/gpt-6.2-sol
+```
+
+`BILI_JEV_CCR=1` 设在 **OMP 进程**。判定服务则由 **Foldport 进程**读取：默认 `http://127.0.0.1:3425/v1/systemone`、模型 `group/jev`，可通过 `BILI_JEV_CONFIG` 指向包含 `baseUrl`、`model`、`apiKey` 的配置；默认文件是 `~/.pi/agent/jev-harness.json`。`BILI_JEV_API_KEY` 优先于文件中的密钥。
+
+Jev 决定的是**这次要不要把工具全文交给主模型**，不是模型的 `reasoning_effort`。原生回取工具可用、请求属于同一 OMP 会话、调用与结果完整配对时，才判断末尾首次出现的大输出。每批最多 12 个。只有 `store` 且置信度在 `[0.8, 1]`、原文可读回、判定已落盘，才发引用。超时（1.2 秒）、低置信度、未启用、归档失败都保留全文。已经按全文发过的调用不会在重放时突然变成引用；已保存的引用可跨重启复用。`previous_response_id` 等增量请求不据残缺历史做首见判定。
+
+`FOLDPORT_BASE_URL` 可改为其他回环地址，`FOLDPORT_PROFILE` 可选另一个挂载 Responses、Jev 和 MCP 回取的组合。判断和回取都使用真实的 OMP 会话 ID，不使用共享的 prompt-cache key 或 `--provider-session-id`。原样转发的 `relay` 不是这个扩展的目标。
+
+## 对齐到哪里
+
+已在真实 Responses 请求上验证折叠和原位展开、结构化工具摘录、按会话分页回取、重启后检索。受控 Jev 回包用于验证保留与替换两条分支；真实模型对某个样本是否同意替换是另一件事。可用 `X-Foldport-Jev` 看该请求是 `bypass`、`inline`、`stored` 还是 `unconfirmed`。
+
+当前只在 **Responses** 路径改写上下文。SSE 直接转发，不从上游响应重建客户端没再发送的历史。历史摘要是可逆摘录，不是 Bili 的多层语义摘要；也没有移植 Headroom 的图像压缩或全部协议适配。重启恢复已验证，但没有连续数周的运行数据。
 
 ## 参考项目
 

@@ -14,6 +14,8 @@ import (
 	"unicode/utf8"
 
 	"foldport/internal/archive"
+	"foldport/internal/history"
+	"foldport/internal/jev"
 	"foldport/internal/workflow"
 )
 
@@ -27,20 +29,27 @@ type source struct {
 // Turn owns one request. Built-in operations can run concurrently on it.
 // The request body and results must be treated as immutable by the caller.
 type Turn struct {
-	body     []byte
-	object   map[string]json.RawMessage
-	items    []json.RawMessage
-	scalar   bool
-	question string
-	sources  []source
-	recalled map[string][]string // excerpts already quoted in a replayed request
-	session  string
-	store    *archive.Store
-	ttl      time.Duration
+	body            []byte
+	object          map[string]json.RawMessage
+	items           []json.RawMessage
+	scalar          bool
+	question        string
+	questionIndex   int
+	blocks          []blockInfo
+	sources         []source
+	recalled        map[string][]string // excerpts already quoted in a replayed request
+	session         string
+	store           *archive.Store
+	ttl             time.Duration
+	keepToolOutputs bool
 
 	mu     sync.RWMutex // protects committed refs and issued results
 	issued map[[sha256.Size]byte]*result
 }
+
+// PreserveToolOutputs delegates tool visibility to a native first-view policy.
+// Call before starting the concurrent workflow for this request.
+func (t *Turn) PreserveToolOutputs() { t.keepToolOutputs = true }
 
 func NewTurn(body []byte, session string, store *archive.Store, ttl time.Duration) (*Turn, error) {
 	t := &Turn{body: body, session: session, store: store, ttl: ttl}
@@ -90,6 +99,13 @@ func (t *Turn) inspect(index int, raw json.RawMessage) {
 		return
 	}
 	if text, ok := rawString(item["content"]); ok {
+		if role == "assistant" && history.IsSummary(text) {
+			if ref := history.SummaryRef(raw); ref != "" {
+				_, summary, _ := strings.Cut(text, "\n")
+				t.blocks = append(t.blocks, blockInfo{index, ref, prefix(summary, 256)})
+				return
+			}
+		}
 		t.addMessage(index, role, []string{text})
 		return
 	}
@@ -128,6 +144,7 @@ func (t *Turn) addMessage(index int, role string, texts []string) {
 		}
 	}
 	if len(question) > 0 {
+		t.questionIndex = index
 		t.question = strings.Join(question, "\n")
 	}
 }
@@ -141,7 +158,7 @@ func (t *Turn) Capture(ctx context.Context) error {
 	var originals []archive.Original
 	var pending []int
 	for i, s := range t.sources {
-		if s.ref != "" || s.text == "" || (s.kind == "tool" && isToolExcerpt(s.text)) {
+		if s.ref != "" || s.text == "" || (s.kind == "tool" && (isToolExcerpt(s.text) || jev.IsPointer(s.text))) {
 			continue
 		}
 		originals = append(originals, archive.Original{Kind: s.kind, Text: s.text})
@@ -223,23 +240,25 @@ func (t *Turn) Facts(contextTokens int) json.RawMessage {
 	sort.SliceStable(tools, func(i, j int) bool { return tools[i].Bytes > tools[j].Bytes })
 	estimate := tokenEstimate(t.body)
 	facts, _ := json.Marshal(struct {
-		Question        string     `json:"question"`
-		ContextTokens   int        `json:"context_tokens"`
-		EstimatedTokens int        `json:"estimated_input_tokens"`
-		RemainingTokens int        `json:"remaining_tokens"`
-		ToolCount       int        `json:"tool_count"`
-		Tools           []toolInfo `json:"tool_outputs"`
-	}{prefix(t.question, 1024), contextTokens, estimate, max(0, contextTokens-estimate), len(tools), tools[:min(32, len(tools))]})
+		Question        string      `json:"question"`
+		ContextTokens   int         `json:"context_tokens"`
+		EstimatedTokens int         `json:"estimated_input_tokens"`
+		RemainingTokens int         `json:"remaining_tokens"`
+		ToolCount       int         `json:"tool_count"`
+		Tools           []toolInfo  `json:"tool_outputs"`
+		Blocks          []blockInfo `json:"history_blocks,omitempty"`
+	}{prefix(t.question, 1024), contextTokens, estimate, max(0, contextTokens-estimate), len(tools), tools[:min(32, len(tools))], t.blocks[max(0, len(t.blocks)-16):]})
 	return facts
 }
 
 // Only exact results issued by this turn can change its request. In particular,
 // external DAG operations can return arbitrary JSON, including lookalike envelopes.
 type result struct {
-	Operation    string        `json:"operation"`
-	Replacements []replacement `json:"replacements,omitempty"`
-	Hits         []archive.Hit `json:"hits,omitempty"`
-	Entries      []excerpt     `json:"entries,omitempty"`
+	Operation    string          `json:"operation"`
+	Replacements []replacement   `json:"replacements,omitempty"`
+	Hits         []archive.Hit   `json:"hits,omitempty"`
+	Entries      []excerpt       `json:"entries,omitempty"`
+	Expansion    *blockExpansion `json:"expansion,omitempty"`
 }
 
 type replacement struct {

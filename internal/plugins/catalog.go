@@ -19,9 +19,13 @@ func Registry() gateway.Registry {
 		"proxy":     gateway.Proxy,
 		"archive":   mountArchive,
 		"responses": mountResponses,
+		"history":   mountHistory,
+		"jev":       mountJev,
+		"mcp":       mountMCP,
 		"compress":  contextOperation("compress"),
 		"search":    contextOperation("search"),
 		"retrieve":  contextOperation("retrieve"),
+		"expand":    contextOperation("expand"),
 		"dag":       mountDAG,
 	}
 }
@@ -78,7 +82,7 @@ func contextOperation(name string) gateway.Factory {
 		})
 		if cfg.Route != "" {
 			if name == "compress" || !strings.HasPrefix(cfg.Route, "/") {
-				return nil, errors.New("read routes require a search or retrieve operation and an absolute path")
+				return nil, errors.New("read routes require search, retrieve, or expand and an absolute path")
 			}
 			return nil, m.Handle("GET "+cfg.Route, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { readArchive(policy, name, w, r) }))
 		}

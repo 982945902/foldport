@@ -180,6 +180,12 @@ func initialize(db *sql.DB) error {
 	if _, err := tx.Exec(schema); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(jevSchema); err != nil {
+		return err
+	}
+	if err := initializeSearch(tx); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -212,15 +218,21 @@ func (s *Store) reap(ctx context.Context) {
 		// Release the writer between batches even when reopening a large expired cache.
 		const batch = 64
 		delay := time.Minute
-		res, err := s.db.ExecContext(ctx, `DELETE FROM archive_entries WHERE id IN (
-			SELECT id FROM archive_entries WHERE expires <= ? ORDER BY expires LIMIT ?
-		)`, time.Now().UnixMicro(), batch)
-		if err != nil {
-			if ctx.Err() == nil {
-				log.Printf("archive expiry cleanup: %v", err)
+		cutoff := time.Now().UnixMicro()
+		for _, query := range [...]string{
+			`DELETE FROM archive_entries WHERE id IN (SELECT id FROM archive_entries WHERE expires <= ? ORDER BY expires LIMIT ?)`,
+			`DELETE FROM jev_views WHERE rowid IN (SELECT rowid FROM jev_views WHERE expires <= ? ORDER BY expires LIMIT ?)`,
+		} {
+			res, err := s.db.ExecContext(ctx, query, cutoff, batch)
+			if err != nil {
+				if ctx.Err() == nil {
+					log.Printf("archive expiry cleanup: %v", err)
+				}
+				break
 			}
-		} else if n, _ := res.RowsAffected(); n == batch {
-			delay = 100 * time.Millisecond
+			if n, _ := res.RowsAffected(); n == batch {
+				delay = 100 * time.Millisecond
+			}
 		}
 		timer.Reset(delay)
 	}
@@ -308,6 +320,9 @@ func (s *Store) PutBatch(ctx context.Context, session string, entries []Original
 			// Live rows cannot have been reaped. Promote without binding their bodies.
 			_, err = tx.ExecContext(ctx, `UPDATE archive_entries SET expires=NULL WHERE session=? AND ref=? AND expires IS NOT NULL`, session, ref)
 		} else {
+			if _, err := tx.ExecContext(ctx, invalidateExpiredJevOriginal, session, ref, cutoff); err != nil {
+				return nil, err
+			}
 			e := entries[bodies[ref]]
 			_, err = tx.ExecContext(ctx, `INSERT INTO archive_entries(session,ref,kind,body,expires) VALUES (?,?,?,?,?)
 				ON CONFLICT(session,ref) DO UPDATE SET expires=excluded.expires
@@ -354,49 +369,13 @@ func (s *Store) Get(ctx context.Context, session, ref string) (Entry, error) {
 	return e, err
 }
 
-// Search matches every whitespace-separated term literally anywhere in the body.
-// SQLite folds ASCII case and counts UTF-8 characters for snippet boundaries.
-func (s *Store) Search(ctx context.Context, session, query string, limit int) ([]Hit, error) {
-	terms := strings.Fields(query)
-	if len(terms) == 0 || len(terms) > 32 {
-		return nil, errors.New("archive search requires 1 to 32 terms")
-	}
-	if limit <= 0 {
-		limit = 10
-	} else if limit > 100 {
-		limit = 100
-	}
-	const match = "instr(lower(body), lower(?))"
-	q := `SELECT ref, kind, substr(body, max(1, ` + match + ` - 48), 192) FROM archive_entries
-		WHERE session = ? AND (expires IS NULL OR expires > ?)` + strings.Repeat(" AND "+match+" > 0", len(terms)) + " ORDER BY id DESC LIMIT ?"
-	args := make([]any, 0, len(terms)+4)
-	args = append(args, terms[0], session, time.Now().UnixMicro())
-	for _, term := range terms {
-		args = append(args, term)
-	}
-	args = append(args, limit)
-	rows, err := s.db.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	hits := make([]Hit, 0)
-	for rows.Next() {
-		var hit Hit
-		if err := rows.Scan(&hit.Ref, &hit.Kind, &hit.Snippet); err != nil {
-			return nil, err
-		}
-		hits = append(hits, hit)
-	}
-	return hits, rows.Err()
-}
-
 // Promote makes every live temporary entry for this session permanent. Most
 // requests in a permanent archive can skip the write transaction entirely.
 func (s *Store) Promote(ctx context.Context, session string) error {
 	const live = `session = ? AND expires > ?`
 	var pending bool
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM archive_entries WHERE `+live+`)`, session, time.Now().UnixMicro()).Scan(&pending); err != nil || !pending {
+	cutoff := time.Now().UnixMicro()
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM archive_entries WHERE `+live+`) OR EXISTS(SELECT 1 FROM jev_views WHERE `+live+`)`, session, cutoff, session, cutoff).Scan(&pending); err != nil || !pending {
 		return err
 	}
 	// Begin takes the write lock before sampling the cutoff so lock contention
@@ -406,7 +385,11 @@ func (s *Store) Promote(ctx context.Context, session string) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `UPDATE archive_entries SET expires = NULL WHERE `+live, session, time.Now().UnixMicro()); err != nil {
+	cutoff = time.Now().UnixMicro()
+	if _, err := tx.ExecContext(ctx, `UPDATE archive_entries SET expires = NULL WHERE `+live, session, cutoff); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE jev_views SET expires = NULL WHERE `+live, session, cutoff); err != nil {
 		return err
 	}
 	return tx.Commit()
