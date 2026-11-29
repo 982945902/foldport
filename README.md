@@ -15,7 +15,7 @@ OpenAI 兼容客户端的 base URL 是 `http://127.0.0.1:18643/v1`。`GET /_fold
 
 ## 为会话选择能力
 
-`profiles` 的名字没有内置含义，行为只由 `plugins` 决定。[随仓配置](foldport.json)给了三种组合：`relay` 原样转发，`notebook` 归档并按需折叠、搜索、恢复历史，`judged` 让 OMP 的 Jev 判定哪些工具结果可以不发全文。三个名字都可以改；存储组独立于插件组合。
+`profiles` 的名字由配置决定。随仓的 `relay` 转发请求，`notebook` 归档并按需折叠、搜索和恢复历史，`judged` 为 OMP 启用 Jev 首见判定，`migrated` 组合了 Jev、历史折叠和迁移归档的搜索与回取。存储组可以独立选择。
 
 ```sh
 curl -N http://127.0.0.1:18643/v1/responses \
@@ -69,9 +69,28 @@ curl -G http://127.0.0.1:18643/archive/get \
 
 `REF` 取自搜索命中的 `ref` 字段。读取需要同一会话和原存储组；它们用于定位数据，不是公网鉴权。HTTP 查询返回原文，DAG `retrieve` 把摘录作为历史资料交给模型，DAG `expand` 才会把整个块放回原位。
 
+## 从 Bili 迁入一场 OMP 对话
+
+导入器按 OMP 的真实会话 ID 读取 Bili unified SQLite 的一致快照，将该会话写入 Foldport 已绑定的存储组。下面的命令使用正在运行的 Foldport 和它的实际 `-state` 目录。`PI_SESSION_ID` 取自要迁移的 OMP 会话。
+
+```sh
+curl --fail -sS http://127.0.0.1:18643/mcp \
+  -H 'Content-Type: application/json' \
+  -H "X-Foldport-Session: $PI_SESSION_ID" \
+  -H 'X-Foldport-Profile: migrated' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+go run ./cmd/foldport-import-bili \
+  --source "$HOME/.local/share/billion-context/sessions/index.db" \
+  --state .state --conversation "$PI_SESSION_ID"
+```
+
+`mNNNNN` 保留可验证的原引用，`bN` 返回块摘要，`bN:full` 返回可恢复的完整文本。`bili:message:<seq>` 保存各代消息记录。`foldport_search` 按关键词查归档，`foldport_retrieve` 按引用分页。图片的可用原始字节以 base64 保存。源库缺失的原件和无法解析的引用计入输出统计。使用 egress ledger 作为权威记录的会话需要相应的读取器，当前命令会拒绝导入可能过期的投影。
+
+一次导入在目标库中以单个事务提交。Bili 仍在使用时可以重跑，补入新引用或更新同一导入器拥有的旧引用。目标引用发生本地修改或撞名时，本次导入回滚。归档迁入后，在原 OMP 会话选择 Foldport provider 才会切换后续模型请求。`clients/omp/foldport.mjs` 也导出 `registerFoldport(pi, {profile, modelId, baseUrl})`，可在已有 OMP 进程的会话级扩展中注册相同的上游模型。
+
 ## 用 OMP 启用 Jev 判定
 
-从本仓启动 Foldport 后，显式加载 [OMP 扩展](clients/omp/foldport.mjs)。它默认连接 `http://127.0.0.1:18643/v1`、选择 `judged`、注册模型可执行的 `foldport_retrieve`。不替换其他 provider，也不要求修改 OMP 的全局配置。
+从本仓启动 Foldport 后，显式加载 [OMP 扩展](clients/omp/foldport.mjs)。它默认连接 `http://127.0.0.1:18643/v1` 并选择 `judged`。扩展通过 MCP 发现当前组合提供的工具，`judged` 提供 `foldport_retrieve`，`migrated` 还提供 `foldport_search` 和 `foldport_expand`。
 
 ```sh
 BILI_JEV_CCR=1 omp --no-extensions -e ./clients/omp/foldport.mjs \

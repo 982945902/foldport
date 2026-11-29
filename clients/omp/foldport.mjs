@@ -1,6 +1,5 @@
-// Load explicitly: BILI_JEV_CCR=1 omp -e ./clients/omp/foldport.mjs --model foldport/auto/gpt-6.2-sol -p '...'
-// FOLDPORT_PROFILE (default: judged) must mount Responses at /v1/responses and retrieve via MCP at /mcp.
-// A bare proxy is not a valid profile: it neither consumes host stamps nor serves archived references.
+// For Bili imports set FOLDPORT_PROFILE=migrated, FOLDPORT_MODEL=auto/gpt-6.2-astra and BILI_JEV_CCR=1
+// in OMP and select foldport/auto/gpt-6.2-astra. Responses and MCP use /v1/responses and /mcp by default.
 // These bare SDK imports are resolved by OMP's extension loader, including in the standalone binary.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { streamSimple } from '@oh-my-pi/pi-ai';
@@ -8,7 +7,9 @@ import { buildModel } from '@oh-my-pi/pi-catalog/build';
 
 const provider = 'foldport';
 const api = 'foldport-openai-responses'; // A custom stream must not replace the built-in Responses API.
-const toolName = 'foldport_retrieve';
+const archiveTools = new Set(['foldport_search', 'foldport_retrieve', 'foldport_expand']);
+// OMP runs on Bun. Its built-in fetch stays independent of extensions that wrap globalThis.fetch.
+const localFetch = globalThis.Bun?.fetch.bind(globalThis.Bun) ?? globalThis.fetch;
 const localKey = 'foldport-local-no-auth'; // OMP requires a key when registering a provider.
 
 function loopbackBase(address) {
@@ -29,21 +30,24 @@ function sessionId(ctx) {
 }
 
 // A per-request fallback can use the selected model's tool snapshot without a new agent-start event.
-// Remove only our declaration, never a historical tool call/result in the conversation.
-function hideRetrieval(payload) {
+// Filter declarations only. Prior calls/results stay intact on provider or profile changes.
+function hideArchiveTools(payload, mounted) {
   const container = payload?.toolConfig ?? payload;
   if (!Array.isArray(container?.tools)) return;
-  const isOurs = tool => (tool?.name ?? tool?.function?.name ?? tool?.toolSpec?.name) === toolName;
+  const hidden = tool => {
+    const name = tool?.name ?? tool?.function?.name ?? tool?.toolSpec?.name;
+    return archiveTools.has(name) && !mounted?.has(name);
+  };
   let tools;
   for (let i = container.tools.length - 1; i >= 0; i--) {
     const tool = container.tools[i];
     const key = tool?.functionDeclarations ? 'functionDeclarations' : tool?.type === 'namespace' ? 'tools' : undefined;
     const group = key && tool[key];
-    if (isOurs(tool)) {
+    if (hidden(tool)) {
       (tools ??= container.tools.slice()).splice(i, 1);
-    } else if (Array.isArray(group) && group.some(isOurs)) {
+    } else if (Array.isArray(group) && group.some(hidden)) {
       tools ??= container.tools.slice();
-      const kept = group.filter(declaration => !isOurs(declaration));
+      const kept = group.filter(declaration => !hidden(declaration));
       if (kept.length) tools[i] = { ...tool, [key]: kept };
       else tools.splice(i, 1);
     }
@@ -52,31 +56,38 @@ function hideRetrieval(payload) {
 }
 
 export default function foldport(pi) {
-  const baseUrl = loopbackBase(process.env.FOLDPORT_BASE_URL || 'http://127.0.0.1:18643/v1');
+  registerFoldport(pi);
+}
+
+export function registerFoldport(pi, {
+  profile = process.env.FOLDPORT_PROFILE || 'judged',
+  modelId = process.env.FOLDPORT_MODEL || 'auto/gpt-6.2-sol',
+  baseUrl: address = process.env.FOLDPORT_BASE_URL || 'http://127.0.0.1:18643/v1',
+} = {}) {
+  const baseUrl = loopbackBase(address);
   const responsesUrl = `${baseUrl}/responses`;
   const mcpUrl = new URL('../mcp', `${baseUrl}/`);
-  const profile = process.env.FOLDPORT_PROFILE || 'judged';
-  const modelId = process.env.FOLDPORT_MODEL || 'auto/gpt-6.2-sol';
   const apiKey = process.env.FOLDPORT_API_KEY || localKey;
   const isOurModel = model => model?.provider === provider && model.api === api && model.baseUrl === baseUrl && model.id === modelId;
   const request = new AsyncLocalStorage();
+  let mounted = new Set();
 
   function headersFor(id, initial) {
     const headers = new Headers(initial);
     headers.set('X-Foldport-Session', id);
     headers.set('X-Foldport-Profile', profile);
-    headers.set('X-Bili-Plugin', 'omp');
-    headers.set('X-Bili-Plugin-Conversation', id);
-    headers.set('X-Bili-Host-Recovery-Owner', 'omp');
     return headers;
   }
 
   // The request hook sees the local conversation even with --provider-session-id or a shared cache key.
   // Bind only to our own in-flight serializer, never to a process-wide "current session".
   pi.on('before_provider_request', ({ payload }, ctx) => {
-    if (!isOurModel(ctx.model)) return hideRetrieval(payload);
+    if (!isOurModel(ctx.model)) return hideArchiveTools(payload);
     const binding = request.getStore();
-    if (binding) binding.id = sessionId(ctx);
+    if (!binding) return hideArchiveTools(payload);
+    binding.id = sessionId(ctx);
+    binding.native = mounted.has('foldport_retrieve');
+    return hideArchiveTools(payload, mounted);
   });
 
   pi.registerProvider(provider, {
@@ -98,9 +109,20 @@ export default function foldport(pi) {
         async onPayload(payload, _wireModel, signal) {
           const body = await request.run(binding, () => options.onPayload?.(payload, model, signal)) ?? payload;
           if (!binding.id) throw new Error('Foldport request has no OMP session context');
-          body.biliJevHostSession = binding.id;
-          if (process.env.BILI_JEV_CCR === '1') delete body.biliJevCcr;
-          else body.biliJevCcr = false;
+          // A co-loaded Bili extension can stamp its full-resend envelope in options.onPayload.
+          // The native fetch bypasses its transport, so remove the fields that transport consumes.
+          delete body.biliMsgIds;
+          delete body.biliLedgerSeqs;
+          if (body.biliOmpSyntheticPck === true && body.prompt_cache_key === body.biliJevHostSession) delete body.prompt_cache_key;
+          delete body.biliOmpSyntheticPck;
+          if (binding.native) {
+            body.biliJevHostSession = binding.id;
+            if (process.env.BILI_JEV_CCR === '1') delete body.biliJevCcr;
+            else body.biliJevCcr = false;
+          } else {
+            delete body.biliJevHostSession;
+            delete body.biliJevCcr;
+          }
           return body;
         },
         fetch(input, init) {
@@ -109,52 +131,90 @@ export default function foldport(pi) {
             throw new Error('Refusing to send Foldport session headers outside the configured Responses endpoint');
           }
           const headers = headersFor(binding.id, init.headers);
+          if (binding.native) {
+            headers.set('X-Bili-Plugin', 'omp');
+            headers.set('X-Bili-Plugin-Conversation', binding.id);
+            headers.set('X-Bili-Host-Recovery-Owner', 'omp');
+          }
           if (headers.get('authorization') === `Bearer ${localKey}`) headers.delete('authorization');
-          return fetch(input, { ...init, headers, redirect: 'error' });
+          return localFetch(input, { ...init, headers, proxy: false, redirect: 'error' });
         },
       });
     },
   });
 
-  const z = pi.zod;
-  pi.registerTool({
-    name: toolName, label: 'Retrieve Foldport context',
-    description: 'Read a page of archived context by its Foldport reference from this conversation. Pass next_offset as offset to read the next page.',
-    loadMode: 'essential', defaultInactive: true, approval: 'read', strict: false,
-    parameters: z.object({
-      ref: z.string().min(1),
-      offset: z.number().int().min(0).optional().describe('UTF-8 byte offset; default 0'),
-      max_bytes: z.number().int().min(4).max(65536).optional().describe('Page size in bytes; default 8192'),
-    }),
-    async execute(callId, args, signal, _onUpdate, ctx) {
-      if (!isOurModel(ctx.model)) throw new Error('Foldport retrieval requires the selected Foldport provider');
-      const headers = headersFor(sessionId(ctx), { 'Content-Type': 'application/json', Accept: 'application/json' });
-      const response = await fetch(mcpUrl, {
-        method: 'POST', headers, signal, redirect: 'error',
-        body: JSON.stringify({ jsonrpc: '2.0', id: callId, method: 'tools/call', params: { name: toolName, arguments: args } }),
-      });
-      if (!response.ok) throw new Error(`Foldport MCP returned HTTP ${response.status}`);
-      const rpc = await response.json();
-      if (rpc.jsonrpc !== '2.0' || rpc.id !== callId) throw new Error('Unexpected Foldport MCP response');
-      if (rpc.error) throw new Error(`Foldport MCP: ${rpc.error.message}`);
-      const content = rpc.result?.content;
-      if (!Array.isArray(content) || !content.length || content.some(part => part.type !== 'text' || typeof part.text !== 'string')) {
-        throw new Error('Foldport MCP did not return a text page');
-      }
-      if (rpc.result.isError) throw new Error(content[0].text);
-      return { content, details: {} };
-    },
-  });
+  async function mcp(id, method, params, signal, ctx) {
+    const headers = headersFor(sessionId(ctx), { 'Content-Type': 'application/json', Accept: 'application/json' });
+    const response = await localFetch(mcpUrl, {
+      method: 'POST', headers, signal, proxy: false, redirect: 'error',
+      body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      if (method === 'tools/list' && (response.status === 404 || response.status === 405)) return { tools: [] };
+      throw new Error(`Foldport MCP returned HTTP ${response.status}`);
+    }
+    const rpc = await response.json();
+    if (rpc.jsonrpc !== '2.0' || rpc.id !== id) throw new Error('Unexpected Foldport MCP response');
+    if (rpc.error) throw new Error(`Foldport MCP: ${rpc.error.message}`);
+    return rpc.result;
+  }
 
-  // Never manufacture a wire-only tool: activate OMP's real executor for this model, and remove it on switch.
+  const z = pi.zod;
+  const page = z.object({
+    ref: z.string().min(1),
+    offset: z.number().int().min(0).optional().describe('UTF-8 byte offset; default 0'),
+    max_bytes: z.number().int().min(4).max(65536).optional().describe('Page size in bytes; default 8192'),
+  });
+  for (const tool of [
+    {
+      name: 'foldport_search', label: 'Search Foldport context',
+      description: 'Find originals in this conversation’s archive, including imported Bili messages. Search 1–32 terms and pass a returned ref to foldport_retrieve.',
+      parameters: z.object({ query: z.string().min(1), limit: z.number().int().min(1).max(100).optional() }),
+    },
+    {
+      name: 'foldport_retrieve', label: 'Retrieve Foldport context',
+      description: 'Read archived text by its Foldport or imported Bili reference in this conversation. Pass next_offset as offset to read the next page.',
+      parameters: page,
+    },
+    {
+      name: 'foldport_expand', label: 'Expand Foldport history',
+      description: 'Read the ordered Responses items of a native Foldport history fold. Concatenate pages at next_offset for the complete JSON array.',
+      parameters: page,
+    },
+  ]) {
+    pi.registerTool({
+      ...tool, loadMode: 'essential', defaultInactive: true, approval: 'read', strict: false,
+      async execute(callId, args, signal, _onUpdate, ctx) {
+        if (!isOurModel(ctx.model) || !mounted.has(tool.name)) throw new Error(`${tool.name} is inactive for this model or profile`);
+        const result = await mcp(callId, 'tools/call', { name: tool.name, arguments: args }, signal, ctx);
+        const content = result?.content;
+        if (!Array.isArray(content) || !content.length || content.some(part => part.type !== 'text' || typeof part.text !== 'string')) {
+          throw new Error('Foldport MCP did not return text');
+        }
+        if (result.isError) throw new Error(content[0].text);
+        return { content, details: {} };
+      },
+    });
+  }
+
+  // The selected profile's MCP server advertises only its mounted operations, including after a reload.
   const selectTools = async (_event, ctx) => {
-    const tools = pi.getActiveTools();
-    if (isOurModel(ctx.model)) {
-      if (!tools.includes(toolName)) await pi.setActiveTools([...tools, toolName]);
-    } else if (tools.includes(toolName)) {
-      await pi.setActiveTools(tools.filter(name => name !== toolName));
+    const available = new Set();
+    try {
+      if (isOurModel(ctx.model)) {
+        const result = await mcp('profile-tools', 'tools/list', {}, AbortSignal.timeout(3000), ctx);
+        for (const { name } of result.tools) if (archiveTools.has(name)) available.add(name);
+      }
+    } finally {
+      mounted = available;
+      const active = pi.getActiveTools();
+      const keep = active.filter(name => !archiveTools.has(name) || available.has(name));
+      for (const name of available) if (!active.includes(name)) keep.push(name);
+      if (keep.length !== active.length || keep.some((name, i) => name !== active[i])) await pi.setActiveTools(keep);
     }
   };
   pi.on('session_start', selectTools);
+  pi.on('model_select', selectTools);
   pi.on('before_agent_start', selectTools);
 }
