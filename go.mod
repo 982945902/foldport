@@ -6,6 +6,7 @@ require (
 	github.com/cloudwego/eino v0.9.23
 	github.com/cloudwego/hertz v0.10.6
 	github.com/mattn/go-sqlite3 v1.14.32
+	golang.org/x/text v0.28.0
 )
 
 require (

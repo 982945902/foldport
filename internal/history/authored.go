@@ -1,0 +1,339 @@
+package history
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+
+	"foldport/internal/archive"
+	"foldport/internal/textunit"
+)
+
+type declaration struct {
+	Type         string        `json:"type"`
+	Name         string        `json:"name"`
+	Description  string        `json:"description"`
+	DeferLoading bool          `json:"defer_loading"`
+	Tools        []declaration `json:"tools"`
+}
+
+// Bili can also own a bare compress. Only accept the bare alias with the
+// Foldport declaration, and prefer the collision-free spelling when present.
+func compressionTool(body []byte) string {
+	var r struct {
+		Tools             []declaration   `json:"tools"`
+		ToolChoice        json.RawMessage `json:"tool_choice"`
+		ContextManagement json.RawMessage `json:"context_management"`
+	}
+	if json.Unmarshal(body, &r) != nil || (len(r.ContextManagement) != 0 && string(r.ContextManagement) != "null") {
+		return ""
+	}
+	var forced string
+	switch string(r.ToolChoice) {
+	case "", "null", `"auto"`, `"required"`:
+	default:
+		var choice struct{ Type, Name string }
+		if json.Unmarshal(r.ToolChoice, &choice) != nil || choice.Type != "function" || choice.Name == "" {
+			return ""
+		}
+		forced = choice.Name
+	}
+	var preferred, alias string
+	var visit func([]declaration, string)
+	visit = func(tools []declaration, prefix string) {
+		for _, t := range tools {
+			if t.DeferLoading {
+				continue
+			}
+			if t.Type == "namespace" && t.Name != "" {
+				visit(t.Tools, prefix+t.Name+".")
+				continue
+			}
+			name := prefix + t.Name
+			if t.Type != "function" || (forced != "" && name != forced) {
+				continue
+			}
+			switch t.Name {
+			case "foldport_compress":
+				preferred = name
+			case "compress":
+				if strings.Contains(strings.ToLower(t.Description), "foldport") {
+					alias = name
+				}
+			}
+		}
+	}
+	visit(r.Tools, "")
+	if preferred != "" {
+		return preferred
+	}
+	return alias
+}
+
+// Signed reasoning, users, media, and unknown items stay on the wire. An
+// assistant message or a whole group of interleaved calls/results on either
+// side is independently eligible, even in a single long-running user turn.
+func safeGroups(items []item, p Policy) []block {
+	firstUser := -1
+	callCounts := make(map[string]int)
+	for i, it := range items {
+		if firstUser < 0 {
+			if it.user {
+				firstUser = i
+			} else if it.kind != "instruction" && it.kind != "summary" {
+				return nil // delta without a known user turn
+			}
+		}
+		if it.callID != "" {
+			callCounts[it.callID]++
+		}
+	}
+	if firstUser < 0 || len(items)-p.KeepRecent <= firstUser+1 {
+		return nil
+	}
+	var groups []block
+	pending := make(map[string]bool)
+	first := firstUser + 1
+	for i := first; i < len(items)-p.KeepRecent; i++ {
+		it := items[i]
+		switch {
+		case it.kind == "assistant":
+		case it.kind == "call" && callCounts[it.callID] == 2 && !pending[it.callID]:
+			pending[it.callID] = true
+		case it.kind == "result" && pending[it.callID]:
+			delete(pending, it.callID)
+		default:
+			clear(pending)
+			first = i + 1
+			continue
+		}
+		if len(pending) == 0 {
+			groups = append(groups, block{first: first, past: i + 1})
+			first = i + 1
+		}
+	}
+	// Accumulate the byte gate across disjoint ranges, so reasoning items
+	// between short exchanges do not starve a long tool loop of offers.
+	total := 0
+	out := groups[:0]
+	for lo := 0; lo < len(groups); {
+		hi := lo + 1
+		for hi < len(groups) && groups[hi-1].past == groups[hi].first {
+			hi++
+		}
+		size := items[groups[hi-1].past-1].end - items[groups[lo].first].start
+		if size > minAuthoredBytes {
+			total += size
+			out = append(out, groups[lo:hi]...)
+		}
+		lo = hi
+	}
+	if total < p.BlockBytes {
+		return nil
+	}
+	return out
+}
+
+func foldOffers(ctx context.Context, session string, body []byte, items []item, groups []block) ([]archive.FoldOffer, error) {
+	if len(groups) == 0 {
+		return nil, ctx.Err()
+	}
+	// A numeric index alone is unsafe after a fork. The rolling digest binds
+	// each endpoint to all preceding items and exact internal wire separators.
+	h := sha256.New()
+	fmt.Fprintf(h, "%d:%s:", len(session), session)
+	last := items[0].start
+	var digest [sha256.Size]byte
+	anchor := func(i int) (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		h.Write(body[last:items[i].end])
+		last = items[i].end
+		return fmt.Sprintf("m%05d_%s", i+1, hex.EncodeToString(h.Sum(digest[:0])[:12])), nil
+	}
+	offers := make([]archive.FoldOffer, len(groups))
+	for i, g := range groups {
+		start, err := anchor(g.first)
+		if err != nil {
+			return nil, err
+		}
+		end := start
+		if g.past != g.first+1 {
+			end, err = anchor(g.past - 1)
+			if err != nil {
+				return nil, err
+			}
+		}
+		offers[i] = archive.FoldOffer{
+			First: g.first, Past: g.past, StartRef: start, EndRef: end,
+			Separator: body[items[g.first-1].end:items[g.first].start],
+			Body:      body[items[g.first].start:items[g.past-1].end],
+		}
+	}
+	return offers, nil
+}
+
+func projectAuthored(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, p Policy) ([]byte, error) {
+	var tool string
+	var items []item
+	var offers []archive.FoldOffer
+	if len(body) >= p.TriggerBytes {
+		start, end, err := inputRange(body)
+		if err != nil {
+			return nil, err
+		}
+		if end != 0 {
+			tool = compressionTool(body)
+		}
+		if tool != "" {
+			items, err = readItems(ctx, body, start, end, min(p.SummaryBytes, 48))
+			if err != nil {
+				return nil, err
+			}
+			offers, err = foldOffers(ctx, session, body, items, safeGroups(items, p))
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if store == nil {
+		if len(offers) > 0 {
+			return nil, errors.New("history projection requires an archive")
+		}
+		return body, nil
+	}
+	views, err := store.SyncFoldOffers(ctx, session, ttl, offers)
+	if err != nil {
+		return nil, err
+	}
+	if len(offers) == 0 {
+		return body, nil
+	}
+	var out bytes.Buffer
+	var hint strings.Builder
+	j, last, removed := 0, 0, 0
+	for i := 0; i < len(offers); {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		o := offers[i]
+		if j < len(views) && views[j].First == o.First {
+			v := views[j]
+			lo, hi := items[v.First].start, items[v.Past-1].end
+			out.Write(body[last:lo])
+			out.Write(authoredMessage(v.Ref, v.Topic, v.Summary))
+			last = hi
+			removed += v.Past - v.First - 1
+			for i < len(offers) && offers[i].First < v.Past {
+				i++
+			}
+			j++
+			continue
+		}
+		if hint.Len() == 0 {
+			fmt.Fprintf(&hint, "Use %s for consumed history. Submit one batched content string with a '<start-ref>–<end-ref> optional topic' header and a newline before each summary. Preserve decisions, evidence, and outstanding work. Write at least %d UTF-16 units of summary across the batch and at most %d per summary. Eligible groups use 1-based input item numbers. Combine only touching groups.\n", tool, p.MinSummaryChars, p.MaxSummaryChars)
+		}
+		fmt.Fprintf(&hint, "%s–%s (items %d–%d, %s)\n", o.StartRef, o.EndRef, o.First+1-removed, o.Past-removed, items[o.First].kind)
+		i++
+	}
+	if hint.Len() != 0 {
+		// Append a developer instruction after the last complete input value:
+		// historical message bytes and the adjacency of tool pairs stay intact.
+		at := items[len(items)-1].end
+		out.Write(body[last:at])
+		out.WriteByte(',')
+		msg, _ := json.Marshal(struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		}{"developer", hint.String()})
+		out.Write(msg)
+		last = at
+	}
+	out.Write(body[last:])
+	return out.Bytes(), nil
+}
+
+func authoredMessage(ref, topic, summary string) []byte {
+	text := header + ref + "]\n"
+	if topic != "" {
+		text += topic + "\n"
+	}
+	msg, _ := json.Marshal(struct {
+		Role    string `json:"role"`
+		Content string `json:"content"`
+	}{"assistant", text + summary})
+	return msg
+}
+
+const exampleRef = "fp_AAAAAAAAAAAAAAAAAAAAAA"
+
+var minAuthoredBytes = len(authoredMessage(exampleRef, "", "x"))
+
+const authoredRef = `m[0-9]{5,}_[0-9a-f]{24}`
+
+var rangeHeader = regexp.MustCompile(`^(` + authoredRef + `)[\t ]*[–—-][\t ]*(` + authoredRef + `)(?:[\t ]+(.+))?$`)
+var looksLikeRange = regexp.MustCompile(`^m[0-9]+(?:_[[:alnum:]]+)?[\t ]*[–—-]`)
+
+// Compress accepts the model's single batched content argument. Validate the
+// entire text before acquiring the writer, including the encoded wire cost of
+// each replacement. A native archive ref always has the same 25-byte width.
+func Compress(ctx context.Context, store *archive.Store, session string, ttl time.Duration, policy Policy, content string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := policy.Validate(); err != nil {
+		return nil, err
+	}
+	if policy.Author != "model" || store == nil {
+		return nil, errors.New("authored compression requires a model-authored history archive")
+	}
+	var batch []archive.FoldSubmission
+	var lines strings.Builder
+	total := 0
+	finish := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		f := &batch[len(batch)-1]
+		f.Summary = strings.TrimSpace(lines.String())
+		n := textunit.Len(f.Summary)
+		if n == 0 || n > policy.MaxSummaryChars {
+			return fmt.Errorf("each summary must contain 1–%d UTF-16 units", policy.MaxSummaryChars)
+		}
+		total += n
+		f.MessageBytes = len(authoredMessage("fp_AAAAAAAAAAAAAAAAAAAAAA", f.Topic, f.Summary))
+		lines.Reset()
+		return nil
+	}
+	for rest := strings.TrimSpace(content); rest != ""; {
+		line, tail, _ := strings.Cut(rest, "\n")
+		rest = tail
+		h := strings.TrimSpace(line)
+		if m := rangeHeader.FindStringSubmatch(h); m != nil {
+			if err := finish(); err != nil {
+				return nil, err
+			}
+			batch = append(batch, archive.FoldSubmission{StartRef: m[1], EndRef: m[2], Topic: strings.TrimSpace(m[3])})
+		} else if len(batch) == 0 || looksLikeRange.MatchString(h) {
+			return nil, errors.New("expected an eligible start-ref–end-ref header followed by its summary on the next line")
+		} else {
+			lines.WriteString(line)
+			lines.WriteByte('\n')
+		}
+	}
+	if err := finish(); err != nil {
+		return nil, err
+	}
+	if total < policy.MinSummaryChars {
+		return nil, fmt.Errorf("the submitted summaries need at least %d UTF-16 units in total", policy.MinSummaryChars)
+	}
+	return store.CommitHistoryFolds(ctx, session, ttl, batch)
+}

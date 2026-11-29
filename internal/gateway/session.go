@@ -44,6 +44,11 @@ func Selected(r *http.Request) Selection {
 }
 
 func sessionID(h http.Header) string {
+	// Extensionless OMP children may carry an upstream routing ID shared with
+	// their parent. It must never select or create a local archive binding.
+	if h.Get("X-Foldport-Stateless") == "1" {
+		return ""
+	}
 	if s := strings.TrimSpace(h.Get("X-Foldport-Session")); s != "" {
 		return s
 	}

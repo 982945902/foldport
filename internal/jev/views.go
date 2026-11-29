@@ -160,7 +160,7 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 		want[i].CallID = x.id // explicit FULL unless positively verified below
 	}
 	if !v.armed {
-		_, err := store.CommitJevViews(ctx, session, ttl, want)
+		_, err := store.CommitJevViews(ctx, session, ttl, want, nil)
 		return v, err
 	}
 	ids := make([]string, len(want))
@@ -169,7 +169,7 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 	}
 	prior, err := store.JevViews(ctx, session, ids)
 	if err != nil {
-		_, demoteErr := store.CommitJevViews(ctx, session, ttl, want)
+		_, demoteErr := store.CommitJevViews(ctx, session, ttl, want, nil)
 		return Views{}, errors.Join(err, demoteErr)
 	}
 	verified := make(map[int]archive.Original)
@@ -198,6 +198,7 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 			verified[i] = o
 		}
 	}
+	var titles map[string]string
 	if len(candidates) > 0 {
 		accepted := judge(ctx, r.task, candidates)
 		var entries []archive.Original
@@ -216,13 +217,20 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 				confirmed = refs[j] != "" && sameEntry(ctx, store, session, refs[j], entries[j])
 			}
 			if confirmed {
+				titles = make(map[string]string, len(selected))
 				for j, i := range selected {
 					want[i].Proof, want[i].Ref = r.results[i].proof(verified[i]), refs[j]
+					x := r.results[i]
+					title := preview(x, "", policy.MaxHeadChars)
+					if title == "" {
+						title = x.tool
+					}
+					titles[x.id] = title
 				}
 			}
 		}
 	}
-	actual, err := store.CommitJevViews(ctx, session, ttl, want)
+	actual, err := store.CommitJevViews(ctx, session, ttl, want, titles)
 	if err != nil {
 		return Views{}, err
 	}

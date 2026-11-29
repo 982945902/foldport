@@ -109,6 +109,8 @@ func inspect(raw json.RawMessage, budget int) item {
 	role, _ := stringField(fields["role"])
 	isMessage := fields["type"] == nil || typ == "message"
 	it := item{user: isMessage && role == "user"}
+	// Even opaque or incomplete entries can claim an ID used by a candidate pair.
+	it.callID, _ = stringField(fields["call_id"])
 	if isMessage && (role == "system" || role == "developer") {
 		it.kind = "instruction"
 		return it

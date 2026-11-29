@@ -13,6 +13,7 @@ import (
 
 	"foldport/internal/archive"
 	"foldport/internal/gateway"
+	"foldport/internal/history"
 	"foldport/internal/jev"
 )
 
@@ -82,6 +83,14 @@ func (h *responses) judgedBody(w http.ResponseWriter, r *http.Request, s gateway
 	views, err := jev.Prepare(ctx, store, s.Session, ttl, original, *h.jev, host.OptedIn(r.Header))
 	if err == nil && !views.Armed() {
 		w.Header().Set("X-Foldport-Jev", "bypass")
+		if h.history != nil && h.history.Author == "model" {
+			// A model can fold history with Jev opted out. Leave tool views intact.
+			projected, err := history.Project(ctx, store, s.Session, ttl, original, *h.history)
+			if err == nil {
+				return projected
+			}
+			log.Printf("history projection unavailable in group %s: %v", s.Group, err)
+		}
 		return original
 	}
 	if err == nil {

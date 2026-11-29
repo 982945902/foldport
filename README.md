@@ -4,7 +4,7 @@ Foldport 是独立的 Go 模型代理。客户端连接一个地址，每个会�
 
 ## 本机运行
 
-需要 Go 1.23 或更高版本、CGO 和 C 编译器。随仓配置使用本机 Magpie `127.0.0.1:3425`。
+需要 Go 1.23 或更高版本、CGO 和 C 编译器。中文检索使用 ICU 分词。macOS 使用系统的 `libicucore`，其他平台需要 `pkg-config` 能找到 `icu-i18n` 开发包。随仓配置使用本机 Magpie `127.0.0.1:3425`。
 
 ```sh
 go build -o bin/foldport ./cmd/foldport
@@ -37,12 +37,12 @@ curl -N http://127.0.0.1:18643/v1/responses \
 | `proxy` | `routes` 使用 Go ServeMux 模式，例如 `GET /v1/models`。每个实例可覆盖 `upstream`。 |
 | `responses` | `route` 默认 `/v1/responses`。`context_tokens` 供规划和回填预算使用，`max_body_bytes` 限制需要解析的请求。支持普通 JSON 和 gzip。 |
 | `archive` | `retention` 接受 Go duration，`48h` 保留两天，`0s` 永久保存。`promote_live: true` 可在永久保留配置下将同一会话仍有效的旧记录转为永久。 |
-| `history` | 将较早且完整的 Responses 轮次折成带引用的摘录，先提交原始有序 items，再替换请求。`trigger_bytes` 是请求大小阈值，`keep_recent` 保护最近的用户轮次。未知或无法安全拆开的工具调用不折。 |
+| `history` | 默认将完整的旧轮次折成摘录。`author: "model"` 向当前模型列出可折叠范围，由模型调用原生 `compress` 批量提交自己写的摘要。两种模式都保存原始有序 items。`trigger_bytes` 控制开始处理的请求大小。模型模式保留用户消息、签名推理、不可拆开的工具调用和最近 `keep_recent` 个 items。 |
 | `compress` | `strategy` 可选 `auto`、`json`、`diff`、`log`、`text`。分别选取有代表性的记录、改动片段、诊断行或首尾文本。`defaults.min_bytes` 控制启用阈值，`defaults.max_bytes` 限制包含引用的摘录。 |
 | `search` | 在当前会话仍有效的原文中按命中词数、完整短语、稀有词和词距排序；无法安全用 FTS 定位的词（如中文子串）走字面匹配。DAG 搜索排除刚归档的当前问题。设置 `route` 可开放 GET API。 |
 | `retrieve` | 按 `ref` 或依赖节点的搜索结果取原文。DAG 可按预算选取摘录，GET API 按引用返回完整文本。 |
 | `expand` | 按 `ref` 将整个历史块放回本次模型请求的原位置；超出节点字节预算或上下文预算时保持折叠。可选 GET 路由返回原始 items 数组，不改变会话。 |
-| `mcp` | 在 `POST /mcp`（可改）提供同一会话的只读工具。只公布组合中已挂载的 `foldport_search`、`foldport_retrieve`、`foldport_expand`。原文按 UTF-8 字节分页，使用返回的 `next_offset` 继续。 |
+| `mcp` | 在 `POST /mcp` 公布本组合挂载的归档工具。`history.author=model` 配合回取或展开提供 `compress`，`search` 配合 `retrieve` 提供 `search_context`。`foldport_search` 搜整个会话归档，`foldport_retrieve` 和 `foldport_expand` 按 UTF-8 字节分页。 |
 | `jev` | OMP 原生工具结果的首见判定；依赖 `archive`、`retrieve`、`mcp`。`min_tool_tokens`（默认 4000）是送判阈值，`max_head_chars`（默认 96）限制引用预览，可用 `exclude_tools` 排除工具。 |
 | `dag` | `graph` 是显式节点列表，`planner` 可选。模型仅从此会话组合已注册的操作里选取。每个节点可用 `args` 覆盖操作默认值。 |
 
@@ -94,7 +94,7 @@ go run ./cmd/foldport-import-bili \
 
 ## 用 OMP 启用 Jev 判定
 
-从本仓启动 Foldport 后，显式加载 [OMP 扩展](clients/omp/foldport.mjs)。它默认连接 `http://127.0.0.1:18643/v1` 并选择 `judged`。扩展通过 MCP 发现当前组合提供的工具，`judged` 提供 `foldport_retrieve`，`migrated` 还提供 `foldport_search` 和 `foldport_expand`。
+从本仓启动 Foldport 后，显式加载 OMP 扩展。它默认连接 `http://127.0.0.1:18643/v1` 并选择 `judged`。扩展从 MCP 发现可用工具。选 `FOLDPORT_PROFILE=migrated` 可让当前模型调用 `compress` 和 `search_context`；如果同名工具已由其他扩展注册，Foldport 使用 `foldport_compress` 和 `foldport_search_context`。 [OMP 扩展](clients/omp/foldport.mjs)
 
 ```sh
 BILI_JEV_CCR=1 omp --no-extensions -e ./clients/omp/foldport.mjs \
@@ -107,11 +107,17 @@ Jev 决定的是**这次要不要把工具全文交给主模型**，不是模型
 
 `FOLDPORT_BASE_URL` 可改为其他回环地址，`FOLDPORT_PROFILE` 可选另一个挂载 Responses、Jev 和 MCP 回取的组合。判断和回取都使用真实的 OMP 会话 ID，不使用共享的 prompt-cache key 或 `--provider-session-id`。原样转发的 `relay` 不是这个扩展的目标。
 
+`migrated` 会在较长请求的末尾列出可提交的起止引用。模型用一个 `content` 参数提交一批范围，每个范围下方写摘要。默认每批摘要合计至少 50 个 UTF-16 单元，每段最多 20,000 个，可用 `min_summary_chars`、`max_summary_chars` 调整。原文和摘要提交成功后，后续请求在原位置看到摘要；用 `foldport_expand` 可分页读回这段原始 items。
+
+`search_context` 先查本会话的折叠摘要。启用 Jev 时，搜索也会在首见判定保存的工具原文里取匹配片段，和摘要一起用 BM25 排序，再补入字面匹配和折叠原文命中。结果含匹配片段、引用和回取工具。查询在本地完成。通过导入命令更新旧迁移会话，可以补齐 Bili 工具输出的命令标题。
+
+继承 provider 的 OMP 子代理如果没有加载会话扩展，会通过同一 Responses 端点转发请求。只有取得真实会话 ID 的适配器才开放该会话的归档工具。
+
 ## 对齐到哪里
 
 已在真实 Responses 请求上验证折叠和原位展开、结构化工具摘录、按会话分页回取、重启后检索。受控 Jev 回包用于验证保留与替换两条分支；真实模型对某个样本是否同意替换是另一件事。可用 `X-Foldport-Jev` 看该请求是 `bypass`、`inline`、`stored` 还是 `unconfirmed`。
 
-当前只在 **Responses** 路径改写上下文。SSE 直接转发，不从上游响应重建客户端没再发送的历史。历史摘要是可逆摘录，不是 Bili 的多层语义摘要；也没有移植 Headroom 的图像压缩或全部协议适配。重启恢复已验证，但没有连续数周的运行数据。
+当前上下文改写覆盖 **Responses**。SSE 直接转发。模型摘要基于宿主重新发送的完整历史和可验证范围；多层递归压缩、Headroom 图像压缩以及其他上游协议还有差距。重启恢复已验证，连续数周运行的数据仍待积累。
 
 ## 参考项目
 

@@ -57,7 +57,7 @@ func (r *reader) ccr(column sql.NullString) error {
 			if !ok || !validDigest(hash, []byte(body)) {
 				return errors.New("missing or corrupt legacy CCR original")
 			}
-			if err := r.emit(ref, "ccr", body); err != nil {
+			if err := r.emitCCR(ref, body, store.ByRef[ref]); err != nil {
 				return err
 			}
 			used[hash] = true
@@ -74,7 +74,9 @@ func (r *reader) ccr(column sql.NullString) error {
 			if err := rows.Scan(&ref, &metaHash, &orig); err != nil {
 				return err
 			}
-			var pointer struct { Hash string `json:"hash"` }
+			var pointer struct {
+				Hash string `json:"hash"`
+			}
 			if err := object(store.ByRef[ref], &pointer); err != nil || pointer.Hash != metaHash {
 				return errors.New("slim CCR ledger and envelope disagree")
 			}
@@ -101,7 +103,7 @@ func (r *reader) ccr(column sql.NullString) error {
 				r.stats.CCRStubs++
 				return nil
 			}
-			if err := r.emit(ref, "ccr", string(body)); err != nil {
+			if err := r.emitCCR(ref, string(body), metadata); err != nil {
 				return err
 			}
 			r.stats.CCRRefs++
@@ -128,6 +130,28 @@ func (r *reader) ccr(column sql.NullString) error {
 		r.stats.CCROrphanBodies++
 	}
 	return nil
+}
+
+// Preserve the branch's command → tool name → kind search title. The original
+// keeps its public message ref, including when an older import is refreshed.
+func (r *reader) emitCCR(ref, body string, metadata []byte) error {
+	var m struct {
+		Command, ToolName *string
+		Kind              string
+	}
+	if err := json.Unmarshal(metadata, &m); err != nil {
+		return err
+	}
+	title := m.Kind
+	if m.Command != nil {
+		title = *m.Command
+	} else if m.ToolName != nil {
+		title = *m.ToolName
+	}
+	if err := r.emit(ref, "ccr", body); err != nil {
+		return err
+	}
+	return r.emit(ref+":ccr-title", "ccr-title", title)
 }
 
 func originalHash(ref string, metadata []byte) (string, error) {

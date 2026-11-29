@@ -7,7 +7,8 @@ import { buildModel } from '@oh-my-pi/pi-catalog/build';
 
 const provider = 'foldport';
 const api = 'foldport-openai-responses'; // A custom stream must not replace the built-in Responses API.
-const archiveTools = new Set(['foldport_search', 'foldport_retrieve', 'foldport_expand']);
+const pageTools = ['foldport_search', 'foldport_retrieve', 'foldport_expand'];
+const contextNames = ['compress', 'search_context'];
 // OMP runs on Bun. Its built-in fetch stays independent of extensions that wrap globalThis.fetch.
 const localFetch = globalThis.Bun?.fetch.bind(globalThis.Bun) ?? globalThis.fetch;
 const localKey = 'foldport-local-no-auth'; // OMP requires a key when registering a provider.
@@ -31,12 +32,15 @@ function sessionId(ctx) {
 
 // A per-request fallback can use the selected model's tool snapshot without a new agent-start event.
 // Filter declarations only. Prior calls/results stay intact on provider or profile changes.
-function hideArchiveTools(payload, mounted) {
+function hideArchiveTools(payload, owned, mounted, aliases) {
   const container = payload?.toolConfig ?? payload;
   if (!Array.isArray(container?.tools)) return;
   const hidden = tool => {
     const name = tool?.name ?? tool?.function?.name ?? tool?.toolSpec?.name;
-    return archiveTools.has(name) && !mounted?.has(name);
+    if (aliases?.has(name)) return true;
+    if (!owned.has(name) || mounted?.has(name)) return false;
+    const description = tool?.description ?? tool?.function?.description ?? tool?.toolSpec?.description ?? '';
+    return !contextNames.includes(name) || description.includes('Foldport');
   };
   let tools;
   for (let i = container.tools.length - 1; i >= 0; i--) {
@@ -70,11 +74,20 @@ export function registerFoldport(pi, {
   const apiKey = process.env.FOLDPORT_API_KEY || localKey;
   const isOurModel = model => model?.provider === provider && model.api === api && model.baseUrl === baseUrl && model.id === modelId;
   const request = new AsyncLocalStorage();
+  const owned = new Set(pageTools);
+  const nativeNames = new Map(pageTools.map(name => [name, name]));
+  let aliases = new Set();
   let mounted = new Set();
 
   function headersFor(id, initial) {
     const headers = new Headers(initial);
-    headers.set('X-Foldport-Session', id);
+    if (id) headers.set('X-Foldport-Session', id);
+    else {
+      for (const key of [...headers.keys()]) {
+        if (/^x-(bili|foldport)-/i.test(key)) headers.delete(key);
+      }
+      headers.set('X-Foldport-Stateless', '1');
+    }
     headers.set('X-Foldport-Profile', profile);
     return headers;
   }
@@ -82,12 +95,12 @@ export function registerFoldport(pi, {
   // The request hook sees the local conversation even with --provider-session-id or a shared cache key.
   // Bind only to our own in-flight serializer, never to a process-wide "current session".
   pi.on('before_provider_request', ({ payload }, ctx) => {
-    if (!isOurModel(ctx.model)) return hideArchiveTools(payload);
+    if (!isOurModel(ctx.model)) return hideArchiveTools(payload, owned);
     const binding = request.getStore();
-    if (!binding) return hideArchiveTools(payload);
+    if (!binding) return hideArchiveTools(payload, owned);
     binding.id = sessionId(ctx);
     binding.native = mounted.has('foldport_retrieve');
-    return hideArchiveTools(payload, mounted);
+    return hideArchiveTools(payload, owned, mounted, aliases);
   });
 
   pi.registerProvider(provider, {
@@ -108,7 +121,8 @@ export function registerFoldport(pi, {
         maxInFlightRequests: {}, beforeDispatch: undefined,
         async onPayload(payload, _wireModel, signal) {
           const body = await request.run(binding, () => options.onPayload?.(payload, model, signal)) ?? payload;
-          if (!binding.id) throw new Error('Foldport request has no OMP session context');
+          // A child can inherit this provider without loading the extension. Only the
+          // session hook can authorize archive access; the provider routing ID cannot.
           // A co-loaded Bili extension can stamp its full-resend envelope in options.onPayload.
           // The native fetch bypasses its transport, so remove the fields that transport consumes.
           delete body.biliMsgIds;
@@ -123,11 +137,11 @@ export function registerFoldport(pi, {
             delete body.biliJevHostSession;
             delete body.biliJevCcr;
           }
-          return body;
+          return hideArchiveTools(body, owned, binding.id ? mounted : undefined, binding.id ? aliases : undefined) ?? body;
         },
         fetch(input, init) {
           const url = input instanceof Request ? input.url : String(input);
-          if (!binding.id || url !== responsesUrl || init?.method !== 'POST') {
+          if (url !== responsesUrl || init?.method !== 'POST') {
             throw new Error('Refusing to send Foldport session headers outside the configured Responses endpoint');
           }
           const headers = headersFor(binding.id, init.headers);
@@ -145,6 +159,7 @@ export function registerFoldport(pi, {
 
   async function mcp(id, method, params, signal, ctx) {
     const headers = headersFor(sessionId(ctx), { 'Content-Type': 'application/json', Accept: 'application/json' });
+    headers.set('X-Foldport-Jev-Ccr', process.env.BILI_JEV_CCR === '1' ? '1' : '0');
     const response = await localFetch(mcpUrl, {
       method: 'POST', headers, signal, proxy: false, redirect: 'error',
       body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
@@ -166,7 +181,7 @@ export function registerFoldport(pi, {
     offset: z.number().int().min(0).optional().describe('UTF-8 byte offset; default 0'),
     max_bytes: z.number().int().min(4).max(65536).optional().describe('Page size in bytes; default 8192'),
   });
-  for (const tool of [
+  const definitions = [
     {
       name: 'foldport_search', label: 'Search Foldport context',
       description: 'Find originals in this conversation’s archive, including imported Bili messages. Search 1–32 terms and pass a returned ref to foldport_retrieve.',
@@ -182,11 +197,24 @@ export function registerFoldport(pi, {
       description: 'Read the ordered Responses items of a native Foldport history fold. Concatenate pages at next_offset for the complete JSON array.',
       parameters: page,
     },
-  ]) {
+    {
+      name: 'compress', label: 'Compress Foldport conversation history',
+      description: 'Use Foldport to save your own summary of consumed history. Submit the offered start and end references and the summary in one content string. The recorded original remains available through foldport_expand.',
+      parameters: z.object({ content: z.string().min(1) }),
+    },
+    {
+      name: 'search_context', label: 'Search compressed Foldport context',
+      description: 'Search Foldport summaries, folded originals and this conversation’s eligible Jev tool outputs. Hits include the retrieval tool and exact reference.',
+      parameters: z.object({ query: z.string().min(1), limit: z.number().int().min(1).optional() }),
+    },
+  ];
+  function register(tool, name) {
+    owned.add(name);
+    nativeNames.set(tool.name, name);
     pi.registerTool({
-      ...tool, loadMode: 'essential', defaultInactive: true, approval: 'read', strict: false,
+      ...tool, name, loadMode: 'essential', defaultInactive: true, approval: tool.name === 'compress' ? 'write' : 'read', strict: false,
       async execute(callId, args, signal, _onUpdate, ctx) {
-        if (!isOurModel(ctx.model) || !mounted.has(tool.name)) throw new Error(`${tool.name} is inactive for this model or profile`);
+        if (!isOurModel(ctx.model) || !mounted.has(name)) throw new Error(`${name} is inactive for this model or profile`);
         const result = await mcp(callId, 'tools/call', { name: tool.name, arguments: args }, signal, ctx);
         const content = result?.content;
         if (!Array.isArray(content) || !content.length || content.some(part => part.type !== 'text' || typeof part.text !== 'string')) {
@@ -197,6 +225,7 @@ export function registerFoldport(pi, {
       },
     });
   }
+  for (const tool of definitions) if (!contextNames.includes(tool.name)) register(tool, tool.name);
 
   // The selected profile's MCP server advertises only its mounted operations, including after a reload.
   let mountedSession;
@@ -204,15 +233,26 @@ export function registerFoldport(pi, {
   const selectTools = async (_event, ctx) => {
     const owner = selectedSession(ctx);
     const available = new Set();
+    const conflicts = new Set();
     try {
       if (owner) {
         const result = await mcp('profile-tools', 'tools/list', {}, AbortSignal.timeout(3000), ctx);
-        for (const { name } of result.tools) if (archiveTools.has(name)) available.add(name);
+        const catalog = new Set(pi.getAllTools().map(tool => tool.name));
+        for (const { name } of result.tools) {
+          let native = nativeNames.get(name);
+          if (!native && contextNames.includes(name)) {
+            native = catalog.has(name) ? `foldport_${name}` : name;
+            register(definitions.find(tool => tool.name === name), native);
+          }
+          if (native) available.add(native);
+          if (native && native !== name) conflicts.add(name);
+        }
       }
     } finally {
       mounted = available;
+      aliases = conflicts;
       const active = pi.getActiveTools();
-      const keep = active.filter(name => !archiveTools.has(name) || available.has(name));
+      const keep = active.filter(name => !owned.has(name) || available.has(name));
       for (const name of available) if (!active.includes(name)) keep.push(name);
       if (keep.length !== active.length || keep.some((name, i) => name !== active[i])) await pi.setActiveTools(keep);
       mountedSession = owner;

@@ -53,6 +53,10 @@ func mountResponses(m *gateway.Mount, raw json.RawMessage) (io.Closer, error) {
 }
 
 func (h *responses) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Foldport-Stateless") == "1" {
+		h.relay.ServeHTTP(w, r)
+		return
+	}
 	native := r.Header.Get("X-Bili-Host-Recovery-Owner") != "" || r.Header.Get("X-Bili-Plugin") == "omp"
 	if !native && h.archive == nil && h.dag == nil && h.jev == nil {
 		h.relay.ServeHTTP(w, r)

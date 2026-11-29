@@ -17,19 +17,28 @@ import (
 const BlockKind = "history_block"
 
 type Policy struct {
-	TriggerBytes int `json:"trigger_bytes"`
-	KeepRecent   int `json:"keep_recent"`
-	BlockBytes   int `json:"block_bytes"`
-	SummaryBytes int `json:"summary_bytes"`
+	Author          string `json:"author,omitempty"`
+	TriggerBytes    int    `json:"trigger_bytes"`
+	KeepRecent      int    `json:"keep_recent"`
+	BlockBytes      int    `json:"block_bytes"`
+	SummaryBytes    int    `json:"summary_bytes"`
+	MinSummaryChars int    `json:"min_summary_chars"`
+	MaxSummaryChars int    `json:"max_summary_chars"`
 }
 
 func DefaultPolicy() Policy {
-	return Policy{TriggerBytes: 32768, KeepRecent: 2, BlockBytes: 4096, SummaryBytes: 768}
+	return Policy{TriggerBytes: 32768, KeepRecent: 2, BlockBytes: 4096, SummaryBytes: 768, MinSummaryChars: 50, MaxSummaryChars: 20000}
 }
 
 func (p Policy) Validate() error {
+	if p.Author != "" && p.Author != "model" {
+		return errors.New("history author must be model or omitted")
+	}
 	if p.TriggerBytes <= 0 || p.KeepRecent <= 0 || p.BlockBytes <= 0 || p.SummaryBytes <= 0 {
 		return errors.New("history trigger_bytes, keep_recent, block_bytes and summary_bytes must be positive")
+	}
+	if p.Author == "model" && (p.MinSummaryChars < 1 || p.MaxSummaryChars < p.MinSummaryChars) {
+		return errors.New("model-authored history requires 1 <= min_summary_chars <= max_summary_chars")
 	}
 	return nil
 }
@@ -48,6 +57,9 @@ func Project(ctx context.Context, store *archive.Store, session string, ttl time
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if policy.Author == "model" {
+		return projectAuthored(ctx, store, session, ttl, body, policy)
 	}
 	if len(body) < policy.TriggerBytes {
 		return body, nil

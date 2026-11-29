@@ -21,6 +21,8 @@ import (
 // only the gateway's regular conversation binding can select an archive.
 type mcpServer struct {
 	archive *archivePolicy
+	history *history.Policy
+	jev     bool
 	tools   []mcpTool
 }
 
@@ -62,6 +64,14 @@ func mountMCP(m *gateway.Mount, raw json.RawMessage) (io.Closer, error) {
 			if ops[strings.TrimPrefix(t.Name, "foldport_")] != nil {
 				h.tools = append(h.tools, t)
 			}
+		}
+		h.history, _ = m.Lookup("history").(*history.Policy)
+		h.jev = m.Lookup("jev") != nil
+		if h.history != nil && h.history.Author == "model" && (ops["expand"] != nil || ops["retrieve"] != nil) {
+			h.tools = append(h.tools, mcpTool{"compress", "Commit the current model's summaries of offered history ranges in one batch.", json.RawMessage(`{"type":"object","properties":{"content":{"type":"string","minLength":1}},"required":["content"],"additionalProperties":false}`)})
+		}
+		if ops["search"] != nil && ops["retrieve"] != nil {
+			h.tools = append(h.tools, mcpTool{"search_context", "Search compressed summaries, folded originals and eligible archived tool outputs in this conversation.", json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1}},"required":["query"],"additionalProperties":false}`)})
 		}
 		if len(h.tools) == 0 {
 			return errors.New("mcp requires at least one of search, retrieve or expand")
@@ -175,7 +185,7 @@ func (h *mcpServer) dispatch(r *http.Request, req rpcRequest) (any, *rpcError) {
 			if !ok {
 				return nil, &rpcError{-32603, "storage group unavailable"}
 			}
-			value, err := mcpRead(r.Context(), store, s.Session, p.Name, p.Args)
+			value, err := h.call(r, store, s.Session, p.Name, p.Args)
 			text := ""
 			if err == nil {
 				var b []byte
@@ -190,6 +200,35 @@ func (h *mcpServer) dispatch(r *http.Request, req rpcRequest) (any, *rpcError) {
 		return nil, &rpcError{-32602, "tool not mounted"}
 	default:
 		return nil, &rpcError{-32601, "method not found"}
+	}
+}
+
+func (h *mcpServer) call(r *http.Request, store *archive.Store, session, name string, args json.RawMessage) (any, error) {
+	switch name {
+	case "compress":
+		var a struct {
+			Content string `json:"content"`
+		}
+		if err := gateway.Decode(args, &a); err != nil {
+			return nil, err
+		}
+		refs, err := history.Compress(r.Context(), store, session, h.archive.ttl, *h.history, a.Content)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"refs": refs}, nil
+	case "search_context":
+		a := struct {
+			Query string `json:"query"`
+			Limit int    `json:"limit"`
+		}{Limit: 5}
+		if err := gateway.Decode(args, &a); err != nil {
+			return nil, err
+		}
+		includeJev := h.jev && r.Header.Get("X-Foldport-Jev-Ccr") == "1"
+		return store.SearchContext(r.Context(), session, a.Query, a.Limit, includeJev)
+	default:
+		return mcpRead(r.Context(), store, session, name, args)
 	}
 }
 

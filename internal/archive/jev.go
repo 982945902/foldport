@@ -29,17 +29,19 @@ CREATE TABLE IF NOT EXISTS jev_views (
 );
 CREATE INDEX IF NOT EXISTS jev_expiry ON jev_views(expires) WHERE expires IS NOT NULL;
 CREATE INDEX IF NOT EXISTS jev_original ON jev_views(session, ref) WHERE ref <> '';
+CREATE TABLE IF NOT EXISTS jev_search_originals (
+    session TEXT NOT NULL, ref TEXT NOT NULL, title TEXT NOT NULL,
+    PRIMARY KEY(session,ref)
+);
+INSERT OR IGNORE INTO jev_search_originals(session,ref,title)
+    SELECT DISTINCT v.session,v.ref,'tool' FROM jev_views v
+    JOIN archive_entries e ON e.session=v.session AND e.ref=v.ref WHERE v.ref<>'';
+CREATE TRIGGER IF NOT EXISTS jev_search_original_removed BEFORE DELETE ON archive_entries BEGIN
+    DELETE FROM jev_search_originals WHERE session=OLD.session AND ref=OLD.ref;
+END;
 CREATE TRIGGER IF NOT EXISTS jev_original_removed BEFORE DELETE ON archive_entries BEGIN
     UPDATE jev_views SET ref='', proof='' WHERE session=OLD.session AND ref=OLD.ref AND ref<>'';
 END;`
-
-// PutBatch refreshes expired originals in place, without firing the DELETE
-// trigger. Invalidate their live decisions in the same transaction, before
-// renewal; a later capture under even the very same ref isn't the first view.
-const invalidateExpiredJevOriginal = `UPDATE jev_views SET ref='', proof=''
-    WHERE session=?1 AND ref=?2 AND ref<>'' AND EXISTS (
-        SELECT 1 FROM archive_entries WHERE session=?1 AND ref=?2 AND expires<=?3
-    )`
 
 // All requested IDs share one SQLite snapshot even for histories larger than
 // SQLite's bind-variable limit. The join never loads the original's body.
@@ -106,7 +108,7 @@ func (s *Store) JevViews(ctx context.Context, session string, callIDs []string) 
 // CommitJevViews merges first views atomically. A live FULL is absorbing;
 // disagreement about either proof or ref, even within a batch, becomes FULL.
 // Temporary retention stays fixed on replay; a zero TTL promotes a live row.
-func (s *Store) CommitJevViews(ctx context.Context, session string, ttl time.Duration, want []JevView) (map[string]JevView, error) {
+func (s *Store) CommitJevViews(ctx context.Context, session string, ttl time.Duration, want []JevView, titles map[string]string) (map[string]JevView, error) {
 	if len(want) == 0 {
 		return nil, ctx.Err()
 	}
@@ -180,6 +182,15 @@ func (s *Store) CommitJevViews(ctx context.Context, session string, ttl time.Dur
 	for _, v := range proposed {
 		if _, err := upsert.ExecContext(ctx, session, v.CallID, v.Proof, v.Ref, expires, cutoff); err != nil {
 			return nil, err
+		}
+		if title, ok := titles[v.CallID]; ok && v.Ref != "" {
+			// Keep the searchable original even if a later replay must show FULL.
+			_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO jev_search_originals(session,ref,title)
+				SELECT session,ref,? FROM jev_views WHERE session=? AND call_id=? AND ref=? AND proof=?`,
+				title, session, v.CallID, v.Ref, v.Proof)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {

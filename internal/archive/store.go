@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"hash"
 	"log"
 	"net/url"
 	"os"
@@ -183,6 +184,9 @@ func initialize(db *sql.DB) error {
 	if _, err := tx.Exec(jevSchema); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(foldSchema); err != nil {
+		return err
+	}
 	if err := initializeSearch(tx); err != nil {
 		return err
 	}
@@ -222,6 +226,7 @@ func (s *Store) reap(ctx context.Context) {
 		for _, query := range [...]string{
 			`DELETE FROM archive_entries WHERE id IN (SELECT id FROM archive_entries WHERE expires <= ? ORDER BY expires LIMIT ?)`,
 			`DELETE FROM jev_views WHERE rowid IN (SELECT rowid FROM jev_views WHERE expires <= ? ORDER BY expires LIMIT ?)`,
+			`DELETE FROM history_offers WHERE rowid IN (SELECT rowid FROM history_offers WHERE expires <= ? ORDER BY expires LIMIT ?)`,
 		} {
 			res, err := s.db.ExecContext(ctx, query, cutoff, batch)
 			if err != nil {
@@ -241,6 +246,20 @@ func (s *Store) reap(ctx context.Context) {
 type Original struct {
 	Kind string
 	Text string
+}
+
+func originalRef(ctx context.Context, h hash.Hash, buf []byte, session string, e Original) (string, error) {
+	h.Reset()
+	fmt.Fprintf(h, "%d:%s%d:%s", len(session), session, len(e.Kind), e.Kind)
+	for text := e.Text; len(text) != 0; {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		n := copy(buf, text)
+		h.Write(buf[:n])
+		text = text[n:]
+	}
+	return "fp_" + base64.RawURLEncoding.EncodeToString(h.Sum(buf[:0])[:16]), ctx.Err()
 }
 
 // PutBatch preserves input order and commits the entire capture before publishing
@@ -264,20 +283,10 @@ func (s *Store) PutBatch(ctx context.Context, session string, entries []Original
 		if strings.TrimSpace(e.Kind) == "" {
 			return nil, errors.New("archive entry kind is empty")
 		}
-		if err := ctx.Err(); err != nil {
+		ref, err := originalRef(ctx, h, buf[:], session, e)
+		if err != nil {
 			return nil, err
 		}
-		h.Reset()
-		fmt.Fprintf(h, "%d:%s%d:%s", len(session), session, len(e.Kind), e.Kind)
-		for text := e.Text; len(text) != 0; {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			n := copy(buf[:], text)
-			h.Write(buf[:n])
-			text = text[n:]
-		}
-		ref := "fp_" + base64.RawURLEncoding.EncodeToString(h.Sum(buf[:0])[:16])
 		refs[i] = ref
 		if _, found := bodies[ref]; !found {
 			unique = append(unique, ref)
@@ -320,7 +329,8 @@ func (s *Store) PutBatch(ctx context.Context, session string, entries []Original
 			// Live rows cannot have been reaped. Promote without binding their bodies.
 			_, err = tx.ExecContext(ctx, `UPDATE archive_entries SET expires=NULL WHERE session=? AND ref=? AND expires IS NOT NULL`, session, ref)
 		} else {
-			if _, err := tx.ExecContext(ctx, invalidateExpiredJevOriginal, session, ref, cutoff); err != nil {
+			// Retire the old lifetime and its view/search metadata before reusing the ref.
+			if _, err := tx.ExecContext(ctx, `DELETE FROM archive_entries WHERE session=? AND ref=? AND expires<=?`, session, ref, cutoff); err != nil {
 				return nil, err
 			}
 			e := entries[bodies[ref]]
@@ -375,7 +385,7 @@ func (s *Store) Promote(ctx context.Context, session string) error {
 	const live = `session = ? AND expires > ?`
 	var pending bool
 	cutoff := time.Now().UnixMicro()
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM archive_entries WHERE `+live+`) OR EXISTS(SELECT 1 FROM jev_views WHERE `+live+`)`, session, cutoff, session, cutoff).Scan(&pending); err != nil || !pending {
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM archive_entries WHERE `+live+`) OR EXISTS(SELECT 1 FROM jev_views WHERE `+live+`) OR EXISTS(SELECT 1 FROM history_offers WHERE `+live+`)`, session, cutoff, session, cutoff, session, cutoff).Scan(&pending); err != nil || !pending {
 		return err
 	}
 	// Begin takes the write lock before sampling the cutoff so lock contention
@@ -390,6 +400,9 @@ func (s *Store) Promote(ctx context.Context, session string) error {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE jev_views SET expires = NULL WHERE `+live, session, cutoff); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE history_offers SET expires = NULL WHERE `+live, session, cutoff); err != nil {
 		return err
 	}
 	return tx.Commit()

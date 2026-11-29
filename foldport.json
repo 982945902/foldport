@@ -19,7 +19,7 @@
         {"use": "proxy", "config": {"routes": ["GET /v1/models"]}},
         {"use": "responses"},
         {"use": "archive", "config": {"retention": "0s"}},
-        {"use": "history"},
+        {"use": "history", "config": {"author": "model"}},
         {"use": "search"},
         {"use": "retrieve"},
         {"use": "expand"},
