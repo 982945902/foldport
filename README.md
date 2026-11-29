@@ -38,7 +38,7 @@ curl -N http://127.0.0.1:18643/v1/responses \
 |---|---|
 | `proxy`、`responses` | `proxy` 直接转发。`responses` 解码 JSON 或 gzip，调用路由绑定的工作流，再向上游转发；支持 `context_tokens` 和 `max_body_bytes`。 |
 | `archive` | 分组存储服务 `archive.store` 和 `archive.capture` 算子。`retention: "0s"` 表示永久保留，`promote_live` 可提升当前会话仍有效的旧引用。 |
-| `history` | `history.project` 投影可验证的历史块。`author: "model"` 配合回取或展开能力提供模型工具 `compress`。`migrated` 保留最近 32 个输入项，请求体和可折叠历史合计均达到 512 KiB 才提示。 |
+| `history` | `history.project` 投影可验证的历史块。`author: "model"` 配合回取或展开能力提供模型工具 `compress`。`migrated` 保留最近 32 个输入项。请求体和可折叠历史总量都达到 2 MiB 时，才向模型提示可提交的范围。 |
 | `jev` | `jev.prepare` 给出 `owned` 和 `armed`，`jev.render` 应用已确认的首见决定；具名子图 `jev.first_view` 组合两步。随仓 `migrated` 在两步之间显式插入归档和历史投影。 |
 | `compress` | `excerpt.compress` 根据 `defaults` 的 `strategy`、`min_bytes`、`max_bytes` 生成可回取的工具摘录。 |
 | `search`、`retrieve`、`expand` | `recall.search`、`recall.retrieve`、`history.expand` 提供 DAG 操作及各自的读取接口。搜索与回取一起启用时还提供 `recall.lookup` 子图和 `search_context` 工具。 |

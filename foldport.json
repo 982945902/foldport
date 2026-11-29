@@ -34,7 +34,7 @@
         {"use": "proxy"},
         {"use": "responses"},
         {"use": "archive", "config": {"retention": "0s"}},
-        {"use": "history", "config": {"author": "model", "trigger_bytes": 524288, "keep_recent": 32, "block_bytes": 524288}},
+        {"use": "history", "config": {"author": "model", "trigger_bytes": 2097152, "keep_recent": 32, "block_bytes": 2097152}},
         {"use": "search"},
         {"use": "retrieve"},
         {"use": "expand"},
