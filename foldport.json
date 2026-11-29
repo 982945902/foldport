@@ -3,6 +3,26 @@
   "default_profile": "relay",
   "storage_groups": ["work", "scratch"],
   "profiles": {
-    "relay": {"plugins": [{"use": "proxy", "config": {"routes": ["/v1/"]}}]}
+    "relay": {"plugins": [{"use": "proxy", "config": {"routes": ["/v1/"]}}]},
+    "notebook": {
+      "plugins": [
+        {"use": "proxy", "config": {"routes": ["GET /v1/models"]}},
+        {"use": "responses", "config": {"context_tokens": 131072}},
+        {"use": "archive", "config": {"retention": "0s", "promote_live": true}},
+        {"use": "compress", "config": {"defaults": {"min_bytes": 4096, "max_bytes": 1536}}},
+        {"use": "search", "config": {"route": "/archive/search"}},
+        {"use": "retrieve", "config": {"route": "/archive/get"}},
+        {"use": "dag", "config": {
+          "graph": [{"id": "excerpt", "op": "compress"}],
+          "planner": {
+            "url": "http://127.0.0.1:3425/v1/chat/completions",
+            "model": "auto/gpt-6.2-sol",
+            "max_stages": 2,
+            "max_nodes": 6,
+            "timeout_ms": 20000
+          }
+        }}
+      ]
+    }
   }
 }

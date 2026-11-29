@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"foldport/internal/gateway"
+	"foldport/internal/plugins"
 )
 
 func main() {
@@ -30,7 +31,7 @@ func run() error {
 	if flag.NArg() != 0 {
 		return errors.New("unexpected positional arguments")
 	}
-	gatewayServer, err := gateway.Open(*config, *state, gateway.Registry{"proxy": gateway.Proxy})
+	gatewayServer, err := gateway.Open(*config, *state, plugins.Registry())
 	if err != nil {
 		return err
 	}
