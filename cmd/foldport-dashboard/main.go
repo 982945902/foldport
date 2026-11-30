@@ -5,6 +5,7 @@ import (
 	"embed"
 	"encoding/json"
 	"flag"
+	"io"
 	"io/fs"
 	"log"
 	"net"
@@ -47,6 +48,8 @@ func main() {
 		writeJSON(w, d.snapshot())
 	})
 	mux.HandleFunc("GET /api/sessions/{key}", d.serveDetail)
+	mux.HandleFunc("GET /api/profiles", d.serveProfiles)
+	mux.HandleFunc("POST /api/profiles", d.serveProfiles)
 	server := &http.Server{
 		Addr: *listen, ReadHeaderTimeout: 3 * time.Second, WriteTimeout: 15 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -64,6 +67,50 @@ func main() {
 	}
 	log.Printf("Foldport dashboard listening on http://%s", *listen)
 	log.Fatal(server.ListenAndServe())
+}
+
+var profileClient = http.Client{
+	Timeout:       4 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+func (d *dashboard) serveProfiles(w http.ResponseWriter, r *http.Request) {
+	if d.health == "" {
+		http.Error(w, "proxy endpoint is disabled", http.StatusServiceUnavailable)
+		return
+	}
+	var body io.Reader
+	if r.Method == http.MethodPost {
+		if r.Header.Get("Origin") != "http://"+r.Host {
+			http.Error(w, "same-origin request required", http.StatusForbidden)
+			return
+		}
+		body = http.MaxBytesReader(w, r.Body, 1024)
+	}
+	// The startup validation restricts this URL to a loopback HTTP endpoint.
+	target, _ := url.Parse(d.health)
+	target.Path, target.RawPath, target.RawQuery, target.Fragment, target.ForceQuery = "/_foldport/profiles", "", "", "", false
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), body)
+	if err != nil {
+		http.Error(w, "invalid proxy endpoint", http.StatusServiceUnavailable)
+		return
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", r.Header.Get("Content-Type"))
+	}
+	response, err := profileClient.Do(req)
+	if err != nil {
+		http.Error(w, "proxy settings unavailable", http.StatusBadGateway)
+		return
+	}
+	defer response.Body.Close()
+	if response.StatusCode == http.StatusNotFound || response.StatusCode >= 300 && response.StatusCode < 400 {
+		http.Error(w, "proxy settings unavailable", http.StatusBadGateway)
+		return
+	}
+	w.Header().Set("Content-Type", response.Header.Get("Content-Type"))
+	w.WriteHeader(response.StatusCode)
+	_, _ = io.Copy(w, response.Body)
 }
 
 func loopback(host string) bool {

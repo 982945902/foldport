@@ -3,10 +3,14 @@ const numbers = new Intl.NumberFormat('zh-CN');
 const percentages = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 1 });
 const time = new Intl.DateTimeFormat('zh-CN', { timeStyle: 'medium' });
 const pageSize = 18;
+const profileLabels = new Map([
+  ['migrated', 'migrated · 模型调用 compress'], ['summary', 'summary · 后台自动摘要'],
+]);
 const foldPage = 8;
 const state = {
   data: null, page: 0, selected: new URL(location.href).searchParams.get('session'),
   source: 'native', detail: null, detailRequest: null, limit: foldPage,
+  settings: null, settingsRevision: 0, savingSettings: false, settingsAvailable: false,
 };
 
 const text = (id, value) => { $(id).textContent = value; };
@@ -33,6 +37,103 @@ function status(session) {
 
 function sessionName(session) {
   return session.title || (session.id || session.key).slice(0, 16);
+}
+
+function sessionProfile(session) {
+  const override = state.settings?.sessions?.[session.key];
+  if (override) return [override, '会话覆盖'];
+  if (state.settings?.global) return [state.settings.global, '全局默认'];
+  return [session.profile || state.settings?.default, session.profile ? '客户端绑定' : '代理默认'];
+}
+
+function profileStatus(scope, message, failed = false) {
+  const status = $(`${scope}-profile-status`);
+  status.dataset.error = failed;
+  status.textContent = message;
+}
+
+function renderProfileForms() {
+  const settings = state.settings;
+  const session = state.data?.sessions.find(row => row.key === state.selected);
+  for (const scope of ['global', 'session']) {
+    const select = $(`${scope}-profile`);
+    const global = scope === 'global';
+    const key = global ? '' : session?.key;
+    const saved = (global ? settings?.global : settings?.sessions?.[key]) || '';
+    const pending = select.dataset.key === key && select.value !== select.dataset.saved ? select.value : saved;
+    const names = settings?.options || [];
+    const version = names.join(',');
+    if (select.dataset.options !== version) {
+      select.replaceChildren(new Option(global ? '由客户端决定' : '跟随全局', ''),
+        ...names.map(name => new Option(profileLabels.get(name) ?? name, name)));
+      select.dataset.options = version;
+    }
+    select.dataset.key = key ?? '';
+    select.dataset.saved = saved;
+    select.value = names.includes(pending) ? pending : (pending ? saved : '');
+    const disabled = !state.settingsAvailable || key === undefined || state.savingSettings;
+    select.disabled = disabled;
+    $(`${scope}-settings`).querySelector('button').disabled = disabled;
+  }
+  text('global-profile-info', settings?.global
+    ? `当前为 ${settings.global}，应用到跟随全局的会话。`
+    : '跟随客户端选择，已有会话继续使用原绑定。');
+  const [profile, source] = session ? sessionProfile(session) : [];
+  text('session-profile-info', profile ? `实际使用 ${profile} · ${source}` : '');
+}
+
+async function requestSettings(update) {
+  const response = await fetch('/api/profiles', update && {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(update),
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json();
+}
+
+async function refreshSettings() {
+  if (state.savingSettings) return;
+  const revision = ++state.settingsRevision;
+  try {
+    const settings = await requestSettings();
+    if (revision !== state.settingsRevision) return;
+    state.settings = settings;
+    if (!state.settingsAvailable) profileStatus('global', '');
+    state.settingsAvailable = true;
+  } catch {
+    if (revision !== state.settingsRevision) return;
+    state.settingsAvailable = false;
+    profileStatus('global', '暂时无法读取代理配置。', true);
+  }
+  renderProfileForms();
+  renderTable();
+}
+
+async function saveSettings(event, scope) {
+  event.preventDefault();
+  if (state.savingSettings || !state.settingsAvailable) return;
+  const form = event.currentTarget;
+  const key = scope === 'session' ? state.selected : '';
+  if (scope === 'session' && !key) return;
+  const profile = new FormData(form).get('profile');
+  if (typeof profile !== 'string') return;
+  state.settingsRevision++;
+  state.savingSettings = true;
+  profileStatus(scope, '正在保存…');
+  renderProfileForms();
+  const stillSelected = () => scope === 'global' || key === state.selected;
+  try {
+    state.settings = await requestSettings({ session: key, profile });
+    if (stillSelected()) {
+      $(`${scope}-profile`).dataset.saved = profile;
+      profileStatus(scope, '已保存，从后续请求生效。');
+    }
+  } catch (error) {
+    if (stillSelected()) profileStatus(scope, `保存失败（${error.message}），可刷新确认当前配置。`, true);
+  } finally {
+    state.savingSettings = false;
+    renderProfileForms();
+    renderTable();
+  }
 }
 
 function renderOverview() {
@@ -68,7 +169,7 @@ function renderTable() {
   const group = $('group').value;
   const matches = state.data.sessions.filter(s =>
     (filter === 'all' || filter === status(s)) && (group === 'all' || group === s.group) &&
-    (!query || [s.title, s.id, s.key, s.project, s.profile, s.model].some(value => value?.toLocaleLowerCase().includes(query))));
+    (!query || [s.title, s.id, s.key, s.project, sessionProfile(s)[0], s.model].some(value => value?.toLocaleLowerCase().includes(query))));
   const pages = Math.max(1, Math.ceil(matches.length / pageSize));
   state.page = Math.min(state.page, pages - 1);
   $('empty').hidden = matches.length > 0;
@@ -77,7 +178,7 @@ function renderTable() {
   $('prev').disabled = state.page === 0;
   $('next').disabled = state.page + 1 >= pages;
   const rows = matches.slice(state.page * pageSize, (state.page + 1) * pageSize);
-  const version = JSON.stringify([rows, state.selected, state.data.ompObserved]);
+  const version = JSON.stringify([rows.map(s => [s, ...sessionProfile(s)]), state.selected, state.data.ompObserved]);
   if (version === tableVersion) return;
   tableVersion = version;
   const body = $('sessions');
@@ -107,7 +208,8 @@ function renderTable() {
     const statusCell = document.createElement('td');
     statusCell.append(indicator);
     const route = element('td', session.group);
-    if (session.profile) route.append(element('div', session.profile, 'meta'));
+    const [profile, source] = sessionProfile(session);
+    if (profile) route.append(element('div', `${profile} · ${source}`, 'meta'));
     tr.append(name, statusCell, route, element('td', numbers.format(session.native), 'numeric'));
     return tr;
   }));
@@ -120,12 +222,14 @@ function selectSession(key) {
     state.detail = null;
     state.source = 'native';
     state.limit = foldPage;
+    profileStatus('session', '');
   }
   const url = new URL(location.href);
   if (key) url.searchParams.set('session', key);
   else url.searchParams.delete('session');
   if (url.href !== location.href) history.replaceState(null, '', url);
   renderTable();
+  renderProfileForms();
   void loadDetail();
 }
 
@@ -136,7 +240,7 @@ function renderDetail(session, detail) {
   text('detail-group', session.group);
   text('detail-name', sessionName(session));
   text('detail-id', session.id || `绑定键 ${session.key}`);
-  text('detail-route', [session.profile, labels[status(session)], session.pid && `PID ${session.pid}`,
+  text('detail-route', [labels[status(session)], session.pid && `PID ${session.pid}`,
     session.model && `最近路由 ${session.model}`, session.project].filter(Boolean).join(' · '));
   text('entry-count', numbers.format(detail.archiveEntries));
   text('jev-count', `${numbers.format(detail.jevFull)} / ${numbers.format(detail.jevPointer)}`);
@@ -145,6 +249,7 @@ function renderDetail(session, detail) {
   text('native', `Foldport (${detail.native.length})`);
   text('imported', `Bili 迁入 (${detail.imported.length})`);
   renderFolds();
+  renderProfileForms();
 }
 
 function renderFolds() {
@@ -210,6 +315,7 @@ async function loadDetail() {
 async function refresh() {
   if ($('refresh').disabled) return;
   $('refresh').disabled = true;
+  void refreshSettings();
   try {
     const response = await fetch('/api/sessions');
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -246,6 +352,7 @@ for (const source of ['native', 'imported']) $(source).addEventListener('click',
   renderFolds();
 });
 $('more').addEventListener('click', () => { state.limit += foldPage; renderFolds(); });
+for (const scope of ['global', 'session']) $(`${scope}-settings`).addEventListener('submit', event => { void saveSettings(event, scope); });
 $('refresh').addEventListener('click', refresh);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) void refresh(); });
 function scheduleRefresh() {

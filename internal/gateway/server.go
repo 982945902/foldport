@@ -35,12 +35,17 @@ type Server struct {
 	reload        sync.Mutex
 	mu            sync.Mutex
 	current       *generation
+	profiles      profileSettings
 	retired       sync.WaitGroup
 	closed        bool
 }
 
 func Open(config, state string, registry pluginrt.Registry) (*Server, error) {
-	s := &Server{config: config, state: state, registry: registry}
+	settings, err := loadProfileSettings(state)
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{config: config, state: state, registry: registry, profiles: settings}
 	if err := s.Reload(); err != nil {
 		return nil, err
 	}
@@ -55,6 +60,10 @@ func (s *Server) Reload() error {
 	}
 	g, err := build(s.config, s.state, s.registry)
 	if err != nil {
+		return err
+	}
+	if err := s.profiles.validate(g); err != nil {
+		g.close()
 		return err
 	}
 	for _, p := range g.profiles {
@@ -76,8 +85,13 @@ func (s *Server) Reload() error {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == profileSettingsEndpoint {
+		s.serveProfileSettings(w, r)
+		return
+	}
 	s.mu.Lock()
 	g := s.current
+	settings := s.profiles
 	if g != nil {
 		g.active.Add(1)
 	}
@@ -92,7 +106,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"ok":true,"generation":%d}`, g.number)
 		return
 	}
-	sel, status, err := g.selectSession(s.state, r.Header)
+	sel, status, err := g.selectSession(s.state, r.Header, settings)
 	if err != nil {
 		if status >= 500 {
 			log.Print(err)

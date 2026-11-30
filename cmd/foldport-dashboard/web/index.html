@@ -30,6 +30,12 @@
       <div><dt>有归档的会话</dt><dd id="archived">—</dd></div>
       <div><dt>Foldport 历史折叠</dt><dd id="folds">—</dd></div>
     </dl>
+    <form id="global-settings" class="panel profile-settings" action="/api/profiles" method="post" aria-labelledby="global-settings-title">
+      <h2 id="global-settings-title"><label for="global-profile">全局默认 Profile</label></h2>
+      <div class="profile-actions"><select id="global-profile" name="profile" disabled></select><button type="submit" disabled>保存全局配置</button></div>
+      <p id="global-profile-info" class="meta"></p>
+      <p id="global-profile-status" class="meta" role="status"></p>
+    </form>
     <div class="workspace">
       <section class="panel" aria-labelledby="sessions-title">
         <header class="panel-head"><h2 id="sessions-title">会话</h2><span id="results" class="meta" aria-live="polite"></span></header>
@@ -54,6 +60,12 @@
         <p id="detail-message" class="empty" role="status">选择一个会话查看压缩数据。</p>
         <div id="detail" hidden>
           <div class="session-summary"><h3 id="detail-name"></h3><p id="detail-id" class="mono"></p><p id="detail-route" class="meta"></p></div>
+          <form id="session-settings" class="profile-settings" action="/api/profiles" method="post" aria-labelledby="session-settings-title">
+            <h3 id="session-settings-title"><label for="session-profile">会话 Profile</label></h3>
+            <div class="profile-actions"><select id="session-profile" name="profile" disabled></select><button type="submit" disabled>保存会话配置</button></div>
+            <p id="session-profile-info" class="meta"></p>
+            <p id="session-profile-status" class="meta" role="status"></p>
+          </form>
           <dl class="detail-metrics" aria-label="会话归档统计">
             <div><dt>归档记录</dt><dd id="entry-count">—</dd></div>
             <div><dt>Jev 全文 / 引用</dt><dd id="jev-count">—</dd></div>

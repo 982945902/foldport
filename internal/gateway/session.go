@@ -75,10 +75,25 @@ func (g *generation) chooseGroup(id string) string {
 	return group
 }
 
-func (g *generation) selectSession(dir string, h http.Header) (Selection, int, error) {
+func (g *generation) selectSession(dir string, h http.Header, settings profileSettings) (Selection, int, error) {
 	id, group, profile := sessionID(h), h.Get("X-Foldport-Storage-Group"), h.Get("X-Foldport-Profile")
-	if len(id) > 1024 || (group != "" && !g.groups[group]) || (profile != "" && g.profiles[profile] == nil) {
-		return Selection{}, 400, errors.New("unknown profile, unknown group, or oversized session ID")
+	if len(id) > 1024 || (group != "" && !g.groups[group]) {
+		return Selection{}, 400, errors.New("unknown storage group or oversized session ID")
+	}
+	var key, managed string
+	if id != "" {
+		digest := sha256.Sum256([]byte(id))
+		key = hex.EncodeToString(digest[:])
+		managed = settings.Sessions[key]
+		if managed == "" {
+			managed = settings.Global
+		}
+	}
+	if profile != "" && g.profiles[profile] == nil {
+		if managed == "" {
+			return Selection{}, 400, errors.New("unknown profile")
+		}
+		profile = ""
 	}
 	s := Selection{Session: id, Group: group, Profile: profile}
 	if s.Group == "" {
@@ -90,13 +105,14 @@ func (g *generation) selectSession(dir string, h http.Header) (Selection, int, e
 	if id == "" {
 		return s, 0, nil
 	}
-	digest := sha256.Sum256([]byte(id))
-	key := hex.EncodeToString(digest[:])
 	path := filepath.Join(dir, "sessions", key[:2], key+".json")
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		err = writeBinding(path, s, true)
+		err = writeState(path, s, true)
 		if err == nil {
+			if managed != "" {
+				s.Profile = managed
+			}
 			return s, 0, nil
 		}
 		if errors.Is(err, os.ErrExist) {
@@ -112,9 +128,13 @@ func (g *generation) selectSession(dir string, h http.Header) (Selection, int, e
 	if !g.groups[s.Group] || (group != "" && group != s.Group) {
 		return s, 409, fmt.Errorf("session is bound to storage group %q", s.Group)
 	}
+	if managed != "" {
+		s.Profile = managed
+		return s, 0, nil
+	}
 	if profile != "" && s.Profile != profile {
 		s.Profile = profile
-		if err := writeBinding(path, s, false); err != nil {
+		if err := writeState(path, s, false); err != nil {
 			return s, 500, err
 		}
 	}
@@ -125,8 +145,8 @@ func (g *generation) selectSession(dir string, h http.Header) (Selection, int, e
 }
 
 // A hard link publishes the first binding without replacing a concurrent winner.
-// Later profile changes atomically replace the file and retain the original group.
-func writeBinding(path string, s Selection, first bool) error {
+// Later writes atomically replace the file.
+func writeState(path string, value any, first bool) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
@@ -136,7 +156,7 @@ func writeBinding(path string, s Selection, first bool) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	err = json.NewEncoder(f).Encode(s)
+	err = json.NewEncoder(f).Encode(value)
 	if err == nil {
 		err = f.Sync()
 	}
