@@ -65,6 +65,8 @@ curl -N http://127.0.0.1:18643/v1/responses \
 
 使用 OMP 扩展时设 `FOLDPORT_PROFILE=summary`，可用 Magpie 的 `group/foldport-summary` 后台生成摘要。默认目标是主模型窗口的一半，可用 `history.config.summarizer.auto_target_tokens` 调整。当投影后的文本超出目标至少 4,096 token，且预计可省至少 4,096 token 时启动。每批最多 4 段，每段默认最多 24 KiB，输出上限为 768 token，每批超时 20 秒。摘要生成失败或估算收益不足时退避 10 分钟。Foldport 保留当前用户轮次，后续请求匹配原范围时才落盘和回放摘要。已提交的折叠可通过 `search_context`、`foldport_retrieve` 或 `foldport_expand` 找回。
 
+Foldport 在实际启动后台摘要的 Responses 响应中发送 `X-Foldport-Summary: started`。交互式 OMP 收到后在底栏显示本轮触发提示，下一轮清除。
+
 两种模式优先使用 OMP 报告的模型窗口。未收到窗口时使用 Responses 的 `context_tokens`，默认为 131,072。token 计量是本地估算，图片和文件的传输载荷不计入文本量。
 
 顶层 `sqlite` 以存储组名为键。`synchronous` 支持 `FULL`（默认）和 `NORMAL`。随仓配置的 `scratch` 使用 `NORMAL`，`work` 使用 `FULL`。在 WAL 模式下，`NORMAL` 保持数据库一致性，但断电或系统崩溃可能回滚最近的已提交事务。可选的 `cache_kib` 按连接设置页缓存，`0` 沿用 SQLite 默认值。两组继续使用现有的保留策略。

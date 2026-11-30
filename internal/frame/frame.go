@@ -9,6 +9,8 @@ import (
 	"foldport/internal/pluginrt"
 )
 
+const SummaryStatusHeader = "X-Foldport-Summary"
+
 type key struct{}
 
 // Body writers run in graph order. Original is the envelope after transport sidebands are stripped.

@@ -98,6 +98,17 @@ export function registerFoldport(pi, {
   let selection;
   let catalog;
   let revision = 0;
+  let summaryTurn = 0;
+  let summaryVisible = false;
+
+  function clearSummaryStatus(_event, ctx) {
+    summaryTurn++;
+    if (!summaryVisible) return;
+    summaryVisible = false;
+    if (ctx.hasUI) ctx.ui.setStatus('foldport-summary', undefined);
+  }
+  pi.on('turn_start', clearSummaryStatus);
+  pi.on('session_switch', clearSummaryStatus);
 
   function headersFor(id, initial) {
     const headers = new Headers(initial);
@@ -119,6 +130,8 @@ export function registerFoldport(pi, {
     const binding = request.getStore();
     if (!binding) return filterTools(payload, registered);
     binding.id = sessionId(ctx);
+    binding.summaryTurn = summaryTurn;
+    binding.ui = ctx.hasUI ? ctx.ui : undefined;
     binding.selection = selection?.owner === binding.id ? selection : undefined;
     return filterTools(payload, registered, binding.selection);
   });
@@ -161,7 +174,7 @@ export function registerFoldport(pi, {
           }
           return body;
         },
-        fetch(input, init) {
+        async fetch(input, init) {
           const url = input instanceof Request ? input.url : String(input);
           if (url !== responsesUrl || init?.method !== 'POST') {
             throw new Error('Refusing to send Foldport session headers outside the configured Responses endpoint');
@@ -176,7 +189,13 @@ export function registerFoldport(pi, {
             }
           }
           if (headers.get('authorization') === `Bearer ${localKey}`) headers.delete('authorization');
-          return localFetch(input, { ...init, headers, proxy: false, redirect: 'error' });
+          const response = await localFetch(input, { ...init, headers, proxy: false, redirect: 'error' });
+          if (binding.ui && binding.summaryTurn === summaryTurn && !summaryVisible &&
+              response.headers.get('X-Foldport-Summary') === 'started') {
+            summaryVisible = true;
+            binding.ui.setStatus('foldport-summary', 'Foldport · 本轮已触发后台摘要');
+          }
+          return response;
         },
       });
     },

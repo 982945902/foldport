@@ -149,30 +149,33 @@ func TestAutomaticTokenGateBatchesEligibleRanges(t *testing.T) {
 	t.Cleanup(func() { _ = s.Close() })
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	project := func(session string, oldWords, tailWords, imageBytes int) []byte {
+	project := func(session string, oldWords, tailWords, imageBytes int, wantStart bool) []byte {
 		t.Helper()
 		body := fmt.Appendf(nil, `{"input":[{"role":"user","content":"start"},{"role":"assistant","content":%q},{"role":"user","content":"other"},{"role":"assistant","content":%q},{"role":"user","content":[{"type":"input_text","text":%q},{"type":"input_image","image_url":%q}]},{"role":"assistant","content":"recent protected tail"}]}`, strings.Repeat("one ", oldWords), strings.Repeat("two ", oldWords), strings.Repeat("now ", tailWords), "data:image/jpeg;base64,"+strings.Repeat("A", imageBytes))
-		out, err := s.Project(ctx, store, session, 0, body, p)
+		out, started, err := s.Project(ctx, store, session, 0, body, p)
 		if err != nil {
 			t.Fatal(err)
 		}
+		if started != wantStart {
+			t.Fatalf("%s: background job started=%t, want %t", session, started, wantStart)
+		}
 		return out
 	}
-	project("no-benefit", 1800, 17000, 0)
-	project("image-heavy", 3000, 200, 300000)
-	project("small-overage", 3000, 6200, 0)
+	project("no-benefit", 1800, 17000, 0, false)
+	project("image-heavy", 3000, 200, 300000, false)
+	project("small-overage", 3000, 6200, 0, false)
 	s.wg.Wait()
 	if len(requests) != 0 {
 		t.Fatal("summary ran without enough text overage or reclaimable tokens")
 	}
-	if out := project("match", 3000, 12000, 0); bytes.Contains(out, []byte(summary)) {
+	if out := project("match", 3000, 12000, 0, true); bytes.Contains(out, []byte(summary)) {
 		t.Fatal("first request should forward while the job runs")
 	}
 	s.wg.Wait()
 	if len(requests) != 2 {
 		t.Fatalf("want separate calls for two matching spans, got %d", len(requests))
 	}
-	if out := project("match", 3000, 12000, 0); bytes.Count(out, []byte(summary)) != 2 || !bytes.Contains(out, []byte("recent protected tail")) {
+	if out := project("match", 3000, 12000, 0, false); bytes.Count(out, []byte(summary)) != 2 || !bytes.Contains(out, []byte("recent protected tail")) {
 		t.Fatal("expected both summaries while retaining the active user turn")
 	}
 }

@@ -38,19 +38,18 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 	if err != nil {
 		return err
 	}
-	project := folds.Project
+	var summarizer *folds.Summarizer
 	var nudges folds.Nudges
 	canRecover := h.Service("archive.expand") != nil || h.Service("archive.retrieve") != nil
 	if cfg.Summarizer != nil {
 		if p.Author != "model" || !canRecover {
 			return errors.New("independent history summarization requires author=model and archive recovery")
 		}
-		s, err := folds.NewSummarizer(*cfg.Summarizer, p)
+		summarizer, err = folds.NewSummarizer(*cfg.Summarizer, p)
 		if err != nil {
 			return err
 		}
-		h.OnDispose(s.Close)
-		project = s.Project
+		h.OnDispose(summarizer.Close)
 	}
 	err = h.Kernel(pluginrt.Kernel{
 		Name: "history.project", Description: "Project recoverable history folds into the current Responses turn.", WritesTurn: true,
@@ -63,10 +62,20 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 			if err != nil {
 				return nil, err
 			}
-			body, err := project(ctx, store, c.Session, a.TTL, f.Body, p.WithWindow(f.ContextTokens, &nudges))
+			policy := p.WithWindow(f.ContextTokens, &nudges)
+			var body []byte
+			var started bool
+			if summarizer == nil {
+				body, err = folds.Project(ctx, store, c.Session, a.TTL, f.Body, policy)
+			} else {
+				body, started, err = summarizer.Project(ctx, store, c.Session, a.TTL, f.Body, policy)
+			}
 			if err != nil {
 				log.Printf("history projection in group %s: %v", c.Group, err)
 				return nil, pluginrt.Errorf(http.StatusServiceUnavailable, "archive commit failed")
+			}
+			if started {
+				f.Header.Set(frame.SummaryStatusHeader, "started")
 			}
 			f.Body = body
 			return json.RawMessage(`{}`), nil

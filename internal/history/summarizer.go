@@ -138,11 +138,11 @@ func (s *Summarizer) ready(owner summaryOwner, consume bool) *summaryJob {
 
 // No backlog of copied requests. When the worker limit is reached, the next
 // eligible request can try again without waiting for an unrelated session.
-func (s *Summarizer) start(owner summaryOwner, inputs []summaryInput, p Policy) {
+func (s *Summarizer) start(owner summaryOwner, inputs []summaryInput, p Policy) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ctx.Err() != nil || s.active >= summaryParallelism {
-		return
+		return false
 	}
 	now := time.Now()
 	for key, job := range s.jobs {
@@ -151,7 +151,7 @@ func (s *Summarizer) start(owner summaryOwner, inputs []summaryInput, p Policy) 
 		}
 	}
 	if s.jobs[owner] != nil || len(s.jobs) >= summarySlots {
-		return
+		return false
 	}
 	job := &summaryJob{}
 	s.jobs[owner] = job
@@ -161,6 +161,7 @@ func (s *Summarizer) start(owner summaryOwner, inputs []summaryInput, p Policy) 
 		inputs[i].source = bytes.Clone(inputs[i].source)
 	}
 	go s.generate(job, inputs, p)
+	return true
 }
 
 func (s *Summarizer) generate(job *summaryJob, inputs []summaryInput, p Policy) {

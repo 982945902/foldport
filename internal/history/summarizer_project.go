@@ -10,22 +10,22 @@ import (
 	"foldport/internal/archive"
 )
 
-func (s *Summarizer) Project(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, p Policy) ([]byte, error) {
+func (s *Summarizer) Project(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, p Policy) (projected []byte, started bool, err error) {
 	owner := summaryOwner{store, session}
 	tokenTrigger := p.TokenTrigger && p.window > 0
 	if !tokenTrigger && len(body) < p.TriggerBytes && s.ready(owner, false) == nil {
 		stored, err := store.HasFoldHistory(ctx, session)
 		if err != nil || !stored {
-			return body, err
+			return body, false, err
 		}
 	}
 	start, end, err := inputRange(body)
 	if err != nil || end == 0 {
-		return body, err
+		return body, false, err
 	}
 	items, err := readItems(ctx, body, start, end, 0, false)
 	if err != nil {
-		return body, err
+		return body, false, err
 	}
 	eligibility := p
 	eligibility.BlockBytes = 1 // Apply the savings threshold to a selected range, not the placement scan.
@@ -38,11 +38,11 @@ func (s *Summarizer) Project(ctx context.Context, store *archive.Store, session 
 	}
 	units, err := foldOffers(ctx, session, body, items, safeGroups(items, eligibility), false)
 	if err != nil {
-		return body, err
+		return body, false, err
 	}
 	views, err := store.MatchHistoryFolds(ctx, session, units)
 	if err != nil {
-		return body, err
+		return body, false, err
 	}
 	available := selectUnfolded(units, views)
 
@@ -62,7 +62,7 @@ func (s *Summarizer) Project(ctx context.Context, store *archive.Store, session 
 			available = slices.Delete(available, first, past)
 		}
 	}
-	projected := replaceHistoryViews(body, items, views)
+	projected = replaceHistoryViews(body, items, views)
 	if tokenTrigger {
 		target := s.cfg.AutoTargetTokens
 		if target == 0 {
@@ -73,15 +73,15 @@ func (s *Summarizer) Project(ctx context.Context, store *archive.Store, session 
 		if target < p.window && overage >= minAutoSavings {
 			inputs, savings := summaryInputs(body, items, available, p.BlockBytes, s.cfg.MaxInputBytes, s.cfg.MaxOutputTokens, overage)
 			if savings >= minAutoSavings {
-				s.start(owner, inputs, p)
+				started = s.start(owner, inputs, p)
 			}
 		}
 	} else if len(projected) >= p.TriggerBytes {
 		if span := nextSummaryRange(available, items, p.BlockBytes, s.cfg.MaxInputBytes); len(span) != 0 {
-			s.start(owner, []summaryInput{summarySource(body, items, span)}, p)
+			started = s.start(owner, []summaryInput{summarySource(body, items, span)}, p)
 		}
 	}
-	return projected, nil
+	return projected, started, nil
 }
 
 func pendingRange(units []archive.FoldOffer, job summaryPart) (int, int) {

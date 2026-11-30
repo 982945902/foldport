@@ -59,19 +59,23 @@ func TestSummarizerProjectsCompletedHistory(t *testing.T) {
 	body := []byte(`{"input":[{"role":"user","content":"first"},` + string(old) + `,{"role":"user","content":"current"},{"role":"assistant","content":` + fmt.Sprintf("%q", protected) + `}]}`)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	project := func(session string, wire []byte) []byte {
+	project := func(session string, wire []byte, wantStart bool) []byte {
 		t.Helper()
-		out, err := s.Project(ctx, store, session, 0, wire, p)
+		out, started, err := s.Project(ctx, store, session, 0, wire, p)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if started != wantStart {
+			t.Fatalf("%s: background job started=%t, want %t", session, started, wantStart)
 		}
 		return out
 	}
 	for _, session := range []string{"match", "fork"} {
-		if got := project(session, body); !bytes.Equal(got, body) {
+		if got := project(session, body, true); !bytes.Equal(got, body) {
 			t.Fatalf("%s: first request changed while summary call was blocked", session)
 		}
 	}
+	project("match", body, false)
 	for range 2 {
 		select {
 		case source := <-sources:
@@ -85,14 +89,14 @@ func TestSummarizerProjectsCompletedHistory(t *testing.T) {
 	stopBlocking()
 	s.wg.Wait()
 	fork := bytes.Replace(body, []byte("ORIGINAL"), []byte("REVISED"), 1)
-	if got := project("fork", fork); !bytes.Equal(got, fork) {
+	if got := project("fork", fork, true); !bytes.Equal(got, fork) {
 		t.Fatal("a summary was projected onto revised history")
 	}
-	got := project("match", body)
+	got := project("match", body, false)
 	if !bytes.Contains(got, []byte(summary)) || bytes.Contains(got, old) || !bytes.Contains(got, []byte(protected)) {
 		t.Fatalf("unexpected projection: %s", got)
 	}
-	if again := project("match", body); !bytes.Equal(again, got) {
+	if again := project("match", body, false); !bytes.Equal(again, got) {
 		t.Fatalf("committed projection changed: %s", again)
 	}
 	var wire struct{ Input []json.RawMessage }
