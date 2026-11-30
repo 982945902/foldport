@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Foldport · 会话与上下文</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <div class="brand"><span class="mark" aria-hidden="true"></span>Foldport</div>
+      <div class="top-actions">
+        <span id="health" class="health" data-state="loading">正在连接</span>
+        <button id="refresh" type="button">刷新</button>
+      </div>
+    </div>
+  </header>
+  <main class="shell">
+    <section class="heading" aria-labelledby="page-title">
+      <div><h1 id="page-title">会话与上下文</h1><p>查看会话绑定、OMP 进程和历史压缩。</p></div>
+      <p id="updated" class="updated" role="status">正在读取本机状态…</p>
+    </section>
+    <p id="notice" class="notice" hidden role="status"></p>
+    <dl class="metrics" aria-label="会话概览">
+      <div><dt>已绑定会话</dt><dd id="bound">—</dd></div>
+      <div><dt>OMP 运行中</dt><dd id="running">—</dd></div>
+      <div><dt>有归档的会话</dt><dd id="archived">—</dd></div>
+      <div><dt>Foldport 历史折叠</dt><dd id="folds">—</dd></div>
+    </dl>
+    <div class="workspace">
+      <section class="panel" aria-labelledby="sessions-title">
+        <header class="panel-head"><h2 id="sessions-title">会话</h2><span id="results" class="meta" aria-live="polite"></span></header>
+        <div class="filters">
+          <input id="query" type="search" placeholder="搜索标题、项目或 ID" aria-label="搜索会话">
+          <select id="status" aria-label="筛选会话状态">
+            <option value="all">全部状态</option><option value="open">OMP 运行中</option><option value="closed">OMP 未打开</option><option value="unknown">未观测</option><option value="bound">仅有绑定或归档</option>
+          </select>
+          <select id="group" aria-label="筛选存储组"><option value="all">全部存储组</option></select>
+        </div>
+        <div class="table-scroll" role="region" tabindex="0" aria-labelledby="sessions-title">
+          <table class="sessions">
+            <thead><tr><th scope="col">会话</th><th scope="col">状态</th><th scope="col">存储组 / Profile</th><th scope="col" class="numeric">原生折叠</th></tr></thead>
+            <tbody id="sessions"></tbody>
+          </table>
+        </div>
+        <p id="empty" class="empty" hidden>没有符合当前筛选条件的会话。</p>
+        <footer class="pager"><button id="prev" type="button" disabled>上一页</button><span id="page" class="meta">—</span><button id="next" type="button" disabled>下一页</button></footer>
+      </section>
+      <section class="panel details" aria-labelledby="detail-title">
+        <header class="panel-head"><h2 id="detail-title">上下文详情</h2><span id="detail-group" class="group" hidden></span></header>
+        <p id="detail-message" class="empty" role="status">选择一个会话查看压缩数据。</p>
+        <div id="detail" hidden>
+          <div class="session-summary"><h3 id="detail-name"></h3><p id="detail-id" class="mono"></p><p id="detail-route" class="meta"></p></div>
+          <dl class="detail-metrics" aria-label="会话归档统计">
+            <div><dt>归档记录</dt><dd id="entry-count">—</dd></div>
+            <div><dt>Jev 全文 / 引用</dt><dd id="jev-count">—</dd></div>
+            <div><dt>Bili 工具归档</dt><dd id="bili-count">—</dd></div>
+            <div><dt>Bili 检查点</dt><dd id="checkpoint-count">—</dd></div>
+          </dl>
+          <div class="folds">
+            <div class="switch" role="group" aria-label="压缩块来源">
+              <button type="button" id="native" aria-pressed="true">Foldport</button><button type="button" id="imported" aria-pressed="false">Bili 迁入</button>
+            </div>
+            <p id="fold-note" class="meta"></p>
+            <ul id="fold-list" aria-label="已归档压缩块"></ul>
+            <button id="more" type="button" hidden>显示更多</button>
+          </div>
+        </div>
+      </section>
+    </div>
+    <footer class="footnote">OMP 运行中指本机进程持有会话文件。字节对比来自已归档压缩块，实时模型窗口和逐请求压缩率暂无记录。</footer>
+  </main>
+</body>
+</html>

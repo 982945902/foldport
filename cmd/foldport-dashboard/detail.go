@@ -1,0 +1,115 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"log"
+	"net/http"
+	"path/filepath"
+	"regexp"
+	"time"
+)
+
+type fold struct {
+	Ref           string `json:"ref"`
+	Topic         string `json:"topic"`
+	SummaryBytes  int64  `json:"summaryBytes"`
+	OriginalBytes *int64 `json:"originalBytes"`
+	Original      string `json:"original"`
+	State         string `json:"state,omitempty"`
+}
+
+type detail struct {
+	ArchiveEntries int64  `json:"archiveEntries"`
+	ImportedViews  int64  `json:"importedViews"`
+	Checkpoints    int64  `json:"checkpoints"`
+	JevFull        int64  `json:"jevFull"`
+	JevPointer     int64  `json:"jevPointer"`
+	Native         []fold `json:"native"`
+	Imported       []fold `json:"imported"`
+}
+
+var storageGroup = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+
+func (d *dashboard) serveDetail(w http.ResponseWriter, r *http.Request) {
+	s := d.find(r.PathValue("key"))
+	if s == nil || !storageGroup.MatchString(s.Group) {
+		http.NotFound(w, r)
+		return
+	}
+	out := detail{Native: []fold{}, Imported: []fold{}}
+	if s.Archive {
+		path := filepath.Join(d.state, "groups", s.Group, "archive.sqlite")
+		if err := readDetail(r.Context(), path, s.ID, &out); err != nil {
+			log.Printf("dashboard detail: %v", err)
+			http.Error(w, "archive detail unavailable", http.StatusServiceUnavailable)
+			return
+		}
+	}
+	writeJSON(w, out)
+}
+
+func readDetail(ctx context.Context, path, id string, out *detail) error {
+	db, err := openReader(path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().UnixMicro()
+	err = tx.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(kind='bili-ccr'),0), coalesce(sum(kind='bili-checkpoint-state'),0)
+		FROM archive_entries WHERE session=?1 AND (expires IS NULL OR expires>?2)`, id, now).
+		Scan(&out.ArchiveEntries, &out.ImportedViews, &out.Checkpoints)
+	if err != nil {
+		return err
+	}
+	err = tx.QueryRowContext(ctx, `SELECT coalesce(sum(e.id IS NULL),0), count(e.id)
+		FROM jev_views v LEFT JOIN archive_entries e ON e.session=v.session AND e.ref=v.ref
+		AND v.ref<>'' AND (e.expires IS NULL OR e.expires>?2)
+		WHERE v.session=?1 AND (v.expires IS NULL OR v.expires>?2)`, id, now).
+		Scan(&out.JevFull, &out.JevPointer)
+	if err != nil {
+		return err
+	}
+	out.Native, err = readFolds(ctx, tx, nativeFolds, id, now)
+	if err != nil {
+		return err
+	}
+	out.Imported, err = readFolds(ctx, tx, importedFolds, id, now)
+	return err
+}
+
+const nativeFolds = `SELECT e.ref,s.topic,length(cast(s.summary AS blob)),length(cast(e.body AS blob)),e.kind,''
+	FROM history_summaries s JOIN archive_entries e ON e.session=s.session AND e.ref=s.ref
+	WHERE s.session=?1 AND e.kind='history_block' AND (e.expires IS NULL OR e.expires>?2)
+	ORDER BY s.rowid DESC`
+
+const importedFolds = `SELECT s.ref,coalesce(json_extract(m.body,'$.topic'),''),length(cast(s.body AS blob)),
+	length(cast(o.body AS blob)),coalesce(o.kind,''),
+	CASE json_type(m.body,'$.active') WHEN 'true' THEN 'active' WHEN 'false' THEN 'inactive' ELSE '' END
+	FROM archive_entries s
+	LEFT JOIN archive_entries m ON m.session=s.session AND m.ref=s.ref||':metadata' AND m.kind='bili-block-record'
+	LEFT JOIN archive_entries o ON o.session=s.session AND o.ref=s.ref||':full' AND o.kind IN ('bili-original','bili-reconstructed')
+	AND (o.expires IS NULL OR o.expires>?2)
+	WHERE s.session=?1 AND s.kind='bili-summary' AND (s.expires IS NULL OR s.expires>?2) ORDER BY s.id DESC`
+
+func readFolds(ctx context.Context, tx *sql.Tx, query, id string, now int64) ([]fold, error) {
+	rows, err := tx.QueryContext(ctx, query, id, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []fold{}
+	for rows.Next() {
+		var f fold
+		if err := rows.Scan(&f.Ref, &f.Topic, &f.SummaryBytes, &f.OriginalBytes, &f.Original, &f.State); err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}

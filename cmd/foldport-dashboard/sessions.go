@@ -1,0 +1,421 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	_ "github.com/mattn/go-sqlite3"
+)
+
+type dashboard struct {
+	state, omp, routes, health string
+	mu                         sync.Mutex
+	refreshing                 bool
+	cached                     overview
+	bindings                   map[string]bindingShard // Owned by the refresh worker.
+}
+
+type overview struct {
+	At            time.Time  `json:"at"`
+	Proxy         string     `json:"proxy"`
+	Generation    uint64     `json:"generation,omitempty"`
+	OMPObserved   bool       `json:"ompObserved"`
+	BindingsReady bool       `json:"bindingsReady"`
+	Issues        []string   `json:"issues"`
+	Sessions      []*session `json:"sessions"`
+}
+
+type session struct {
+	Key     string `json:"key"`
+	ID      string `json:"id,omitempty"`
+	Title   string `json:"title,omitempty"`
+	Project string `json:"project,omitempty"`
+	Group   string `json:"group"`
+	Profile string `json:"profile,omitempty"`
+	PID     int    `json:"pid,omitempty"`
+	Model   string `json:"model,omitempty"`
+	Native  int    `json:"native"`
+	Archive bool   `json:"archive"`
+	OMP     bool   `json:"omp"`
+}
+
+const snapshotInterval = 15 * time.Second
+
+// Requests share the last complete inventory while one worker refreshes it.
+// A closed dashboard does not keep scanning the archive in the background.
+func (d *dashboard) snapshot() overview {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.refreshing && time.Since(d.cached.At) >= snapshotInterval {
+		d.refreshing = true
+		go d.refresh()
+	}
+	if d.cached.At.IsZero() {
+		return overview{Proxy: "loading", Issues: []string{}, Sessions: []*session{}}
+	}
+	return d.cached
+}
+
+func (d *dashboard) refresh() {
+	d.mu.Lock()
+	previous := d.cached
+	d.mu.Unlock()
+	if previous.At.IsZero() {
+		previous = d.collect(nil, false, nil)
+		d.publish(previous)
+	}
+	bindings := d.readBindings(len(previous.Sessions))
+	out := d.collect(bindings, true, &previous)
+	d.mu.Lock()
+	d.cached = out
+	d.refreshing = false
+	d.mu.Unlock()
+}
+
+func (d *dashboard) publish(out overview) {
+	d.mu.Lock()
+	d.cached = out
+	d.mu.Unlock()
+}
+
+type bindingShard struct {
+	mtime time.Time
+	rows  []session
+}
+
+func (d *dashboard) readBindings(capacity int) map[string]*session {
+	root := filepath.Join(d.state, "sessions")
+	dirs, err := os.ReadDir(root)
+	if err == nil {
+		shards := make(map[string]bindingShard, len(dirs))
+		// Foldport publishes binding files with link or rename, which updates
+		// the parent directory. Unchanged shards need only a metadata lookup.
+		for _, dir := range dirs {
+			name := dir.Name()
+			if !dir.IsDir() || len(name) != 2 {
+				continue
+			}
+			shard := d.bindings[name]
+			if info, err := dir.Info(); err == nil && !shard.mtime.Equal(info.ModTime()) {
+				shard = readBindingShard(filepath.Join(root, name), name, info.ModTime(), shard)
+			}
+			shards[name] = shard
+		}
+		d.bindings = shards
+	} else if !os.IsNotExist(err) {
+		log.Printf("dashboard bindings: %v", err)
+	} else {
+		d.bindings = nil
+	}
+	bindings := make(map[string]*session, capacity)
+	for _, shard := range d.bindings {
+		for _, row := range shard.rows {
+			binding := row
+			bindings[binding.Key] = &binding
+		}
+	}
+	return bindings
+}
+
+func readBindingShard(path, name string, mtime time.Time, previous bindingShard) bindingShard {
+	files, err := os.ReadDir(path)
+	if err != nil {
+		return previous
+	}
+	shard := bindingShard{mtime: mtime, rows: make([]session, 0, len(files))}
+	for _, file := range files {
+		key, ok := strings.CutSuffix(file.Name(), ".json")
+		if !ok || len(key) != 64 || key[:2] != name {
+			continue
+		}
+		var binding struct{ Group, Profile string }
+		if readMetadata(filepath.Join(path, file.Name()), &binding) != nil {
+			shard.mtime = time.Time{} // Retry this shard on the next refresh.
+			continue
+		}
+		if storageGroup.MatchString(binding.Group) && binding.Profile != "" {
+			shard.rows = append(shard.rows, session{Key: key, Group: binding.Group, Profile: binding.Profile})
+		}
+	}
+	return shard
+}
+
+func (d *dashboard) collect(byKey map[string]*session, bindingsReady bool, previous *overview) overview {
+	ctx := context.Background()
+	if byKey == nil {
+		byKey = make(map[string]*session)
+	}
+	groups, err := filepath.Glob(filepath.Join(d.state, "groups", "*", "archive.sqlite"))
+	out := overview{BindingsReady: bindingsReady, Issues: []string{}, Sessions: []*session{}}
+	if err != nil || len(groups) == 0 {
+		out.Issues = append(out.Issues, "未找到分组归档库")
+	}
+	out.Proxy, out.Generation = proxyHealth(ctx, d.health)
+	if !bindingsReady {
+		out.Issues = append(out.Issues, "正在读取会话绑定，归档可先查看")
+	}
+	for _, path := range groups {
+		group := filepath.Base(filepath.Dir(path))
+		readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err := archiveSessions(readCtx, path, group, byKey)
+		cancel()
+		if err != nil {
+			log.Printf("dashboard archive %s: %v", group, err)
+			out.Issues = append(out.Issues, "存储组 "+group+" 的归档状态暂时不可读")
+			if previous != nil {
+				for _, row := range previous.Sessions {
+					if row.Group != group || !row.Archive {
+						continue
+					}
+					s := byKey[row.Key]
+					if s == nil {
+						s = &session{Key: row.Key, Group: group}
+						byKey[row.Key] = s
+					}
+					s.ID, s.Archive, s.Native = row.ID, true, row.Native
+				}
+			}
+		}
+	}
+	if d.omp != "" {
+		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := ompMetadata(readCtx, d.omp, byKey)
+		cancel()
+		if err != nil {
+			log.Printf("dashboard OMP metadata: %v", err)
+			out.Issues = append(out.Issues, "OMP 标题或项目索引暂时不可读")
+		}
+		out.OMPObserved = openOMP(ctx, byKey)
+		if !out.OMPObserved {
+			out.Issues = append(out.Issues, "OMP 进程状态暂时不可读")
+		}
+	}
+	if d.routes != "" {
+		receipts, _ := filepath.Glob(filepath.Join(d.routes, "*.json"))
+		for _, path := range receipts {
+			var receipt struct {
+				Owner, Model, Provider string
+				PID                    int
+			}
+			if readMetadata(path, &receipt) != nil || receipt.Provider != "foldport" {
+				continue
+			}
+			s := byKey[sessionKey(receipt.Owner)]
+			if s != nil {
+				s.ID, s.OMP = receipt.Owner, true
+				if s.PID != 0 && s.PID == receipt.PID {
+					s.Model = receipt.Model
+				}
+			}
+		}
+	}
+	for _, s := range byKey {
+		out.Sessions = append(out.Sessions, s)
+	}
+	slices.SortFunc(out.Sessions, func(a, b *session) int {
+		if (a.PID != 0) != (b.PID != 0) {
+			if a.PID != 0 {
+				return -1
+			}
+			return 1
+		}
+		if n := strings.Compare(b.ID, a.ID); n != 0 {
+			return n
+		}
+		return strings.Compare(a.Key, b.Key)
+	})
+	out.At = time.Now()
+	return out
+}
+
+func sessionKey(id string) string {
+	hash := sha256.Sum256([]byte(id))
+	return hex.EncodeToString(hash[:])
+}
+
+func readMetadata(path string, value any) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return json.NewDecoder(io.LimitReader(f, 8192)).Decode(value)
+}
+
+func openReader(path string) (*sql.DB, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro&_query_only=on&_busy_timeout=1500"}
+	return sql.Open("sqlite3", u.String())
+}
+
+func archiveSessions(ctx context.Context, path, group string, byKey map[string]*session) error {
+	db, err := openReader(path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	// Seek to the next session in the covering index instead of scanning all
+	// archive entries, which are mostly rows from the same few hundred sessions.
+	rows, err := db.QueryContext(ctx, `WITH RECURSIVE owners(session) AS (
+		SELECT min(session) FROM archive_entries
+		UNION ALL SELECT (SELECT min(e.session) FROM archive_entries e WHERE e.session>owners.session)
+		FROM owners WHERE session IS NOT NULL
+	) SELECT session, 0 FROM owners WHERE session IS NOT NULL
+	UNION ALL SELECT s.session, count(*) FROM history_summaries s JOIN archive_entries e ON e.session=s.session AND e.ref=s.ref
+	WHERE e.kind='history_block' AND (e.expires IS NULL OR e.expires>?) GROUP BY s.session`, time.Now().UnixMicro())
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var folds int
+		if err := rows.Scan(&id, &folds); err != nil {
+			return err
+		}
+		key := sessionKey(id)
+		s := byKey[key]
+		if s == nil {
+			s = &session{Key: key, Group: group}
+			byKey[key] = s
+		}
+		if s.Group == group {
+			s.ID, s.Archive = id, true
+			s.Native += folds
+		}
+	}
+	return rows.Err()
+}
+
+func ompMetadata(ctx context.Context, dir string, byKey map[string]*session) error {
+	history, err := openReader(filepath.Join(dir, "history.db"))
+	if err != nil {
+		return err
+	}
+	defer history.Close()
+	rows, err := history.QueryContext(ctx, `SELECT session_id, title FROM session_titles WHERE typeof(title)='text'`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, title string
+		if err := rows.Scan(&id, &title); err != nil {
+			return err
+		}
+		if s := byKey[sessionKey(id)]; s != nil {
+			s.ID, s.Title, s.OMP = id, title, true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	transcripts, err := openReader(filepath.Join(dir, "transcripts.db"))
+	if err != nil {
+		return err
+	}
+	defer transcripts.Close()
+	files, err := transcripts.QueryContext(ctx, `SELECT session_id, cwd FROM files WHERE session_id IS NOT NULL AND cwd IS NOT NULL ORDER BY indexed`)
+	if err != nil {
+		return err
+	}
+	defer files.Close()
+	for files.Next() {
+		var id, cwd string
+		if err := files.Scan(&id, &cwd); err != nil {
+			return err
+		}
+		if s := byKey[sessionKey(id)]; s != nil {
+			s.ID, s.Project, s.OMP = id, cwd, true
+		}
+	}
+	return files.Err()
+}
+
+var sessionFile = regexp.MustCompile(`^n.*/agent/sessions/[^/]+/[^/]+_([0-9a-fA-F-]{36})\.jsonl$`)
+
+func openOMP(ctx context.Context, byKey map[string]*session) bool {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var stderr strings.Builder
+	cmd := exec.CommandContext(ctx, "lsof", "-nP", "-c", "omp", "-Fpn")
+	cmd.Stderr = &stderr
+	data, err := cmd.Output()
+	if err != nil {
+		exit, ok := err.(*exec.ExitError)
+		if ctx.Err() != nil || !ok || exit.ExitCode() != 1 || stderr.Len() != 0 {
+			return false
+		}
+		// lsof exits with 1 for a selector that matches no processes.
+	}
+	var pid int
+	for rest := string(data); rest != ""; {
+		var line string
+		line, rest, _ = strings.Cut(rest, "\n")
+		if strings.HasPrefix(line, "p") {
+			pid, _ = strconv.Atoi(line[1:])
+			continue
+		}
+		if m := sessionFile.FindStringSubmatch(line); m != nil {
+			if s := byKey[sessionKey(m[1])]; s != nil {
+				s.ID, s.OMP, s.PID = m[1], true, pid
+			}
+		}
+	}
+	return true
+}
+
+func proxyHealth(ctx context.Context, address string) (string, uint64) {
+	if address == "" {
+		return "disabled", 0
+	}
+	client := http.Client{
+		Timeout:       time.Second,
+		Transport:     &http.Transport{DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+	if err != nil {
+		return "offline", 0
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return "offline", 0
+	}
+	defer res.Body.Close()
+	var health struct{ Generation uint64 }
+	if res.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&health) != nil {
+		return "offline", 0
+	}
+	return "online", health.Generation
+}
+
+func (d *dashboard) find(key string) *session {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, s := range d.cached.Sessions {
+		if s.Key == key {
+			return s
+		}
+	}
+	return nil
+}

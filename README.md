@@ -15,6 +15,16 @@ go build -o bin/foldport ./cmd/foldport
 
 OpenAI 兼容客户端的 base URL 是 `http://127.0.0.1:18643/v1`。`GET /_foldport/health` 返回当前配置的 `generation`。修改配置后向 Foldport 进程发送 `SIGHUP`。新配置通过路由注册、能力依赖和静态图校验后接收新请求，正在传输的流继续使用原配置。`SIGTERM` 排空请求并关闭存储。
 
+## 会话看板
+
+```sh
+GOMAXPROCS=1 go run -p 1 ./cmd/foldport-dashboard -state .state -omp-agent "$HOME/.omp/agent"
+```
+
+打开 `http://127.0.0.1:18645`。看板只监听本机，独立于代理进程，以只读方式打开归档库。会话列表可按存储组和 OMP 状态筛选，详情显示 Foldport 历史折叠、Bili 迁入压缩块、Jev 原文与引用数。配置 `-omp-agent` 后，标题与项目来自 OMP 索引，进程状态来自 `lsof` 持有的会话文件。代理端口有改动时，用 `-health` 指定实际 `/_foldport/health` 地址。压缩块的字节数来自已归档的摘要和原文，逐请求的压缩率和模型上下文占用没有持久化。
+
+首次打开时后台读取会话目录。后续刷新即刻返回最近的状态快照，并按需在后台更新；关闭页面后停止发起新的扫描。
+
 ## 为会话选择能力
 
 `profiles` 的名字由配置决定。随仓的 `relay` 转发请求，`notebook` 归档并按需折叠、搜索和恢复历史，`judged` 为 OMP 启用 Jev 首见判定，`migrated` 组合了 Jev、历史折叠和迁移归档的搜索与回取。存储组可以独立选择。
