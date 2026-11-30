@@ -64,6 +64,49 @@ func TestTokenNudgeOffersBelowLegacyByteGate(t *testing.T) {
 	}
 }
 
+func TestTokenNudgeSeparatesRangesAcrossProtectedItems(t *testing.T) {
+	store := triggerStore(t)
+	p := DefaultPolicy()
+	p.Author, p.TokenTrigger, p.KeepRecent = "model", true, 3
+	p = p.WithWindow(50000, &Nudges{})
+	ctx := context.Background()
+	const session = "protected-gap"
+	const protected = "User instruction between the ranges"
+	old := strings.Repeat("old ", 3000)
+	body := fmt.Appendf(nil, `{"tools":[{"type":"function","name":"compress","description":"Foldport history"}],"input":[{"role":"user","content":"start"},{"role":"assistant","content":%q},{"role":"assistant","content":"end of first range"},{"role":"user","content":%q},{"role":"assistant","content":%q},{"role":"assistant","content":"end of second range"},{"role":"user","content":%q},{"role":"assistant","content":"keep"},{"role":"user","content":"recent"}]}`, old, protected, old, strings.Repeat("now ", 32000))
+	project := func() []byte {
+		t.Helper()
+		out, err := Project(ctx, store, session, 0, body, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	offers := regexp.MustCompile(`(`+authoredRef+`)–(`+authoredRef+`)`).FindAllSubmatch(project(), -1)
+	if len(offers) != 2 {
+		t.Fatalf("want exactly two contiguous offers, got %v", len(offers))
+	}
+	const summary = "A retained handoff with enough evidence to explain the prior coding decision and pending verification."
+	combined := string(offers[0][1]) + "–" + string(offers[1][2]) + "\n" + summary
+	if _, err := Compress(ctx, store, session, 0, p, combined); err == nil || !strings.Contains(err.Error(), "ineligible item at input position 4") {
+		t.Fatalf("crossing the protected user item should point out the gap: %v", err)
+	}
+	batch := string(offers[0][0]) + "\n" + summary + "\n" + string(offers[1][0]) + "\n" + summary
+	refs, err := Compress(ctx, store, session, 0, p, batch)
+	if err != nil || len(refs) != 2 {
+		t.Fatalf("submit the two offered ranges in one call: %v, %v", refs, err)
+	}
+	for _, ref := range refs {
+		items, err := Expand(ctx, store, session, ref)
+		if err != nil || len(items) != 2 || !bytes.Contains(items[0], []byte(old)) {
+			t.Fatalf("expected two original items per range: %d, %v", len(items), err)
+		}
+	}
+	if out := project(); bytes.Count(out, []byte(summary)) != 2 || !bytes.Contains(out, []byte(protected)) || bytes.Contains(out, []byte(old)) {
+		t.Fatal("both summaries should replay and the intervening user message should remain intact")
+	}
+}
+
 func TestNudgeCadenceAndColdHistory(t *testing.T) {
 	var n Nudges
 	owner := summaryOwner{session: "growth"}

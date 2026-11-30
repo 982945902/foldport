@@ -454,6 +454,9 @@ func foldOriginal(ctx context.Context, tx *sql.Tx, session string, f foldSelecti
 		if err := rows.Scan(&first, &past, &sep, &raw, &expires); err != nil {
 			return "", deadline, err
 		}
+		if first > next {
+			return "", deadline, fmt.Errorf("%w: crosses an ineligible item at input position %d; use both endpoints from one offered line for each summary", errStaleFold, next+1)
+		}
 		if first != next || past > f.past || len(raw) == 0 {
 			return "", deadline, errStaleFold
 		}

@@ -154,7 +154,7 @@ Jev 决定的是**这次要不要把工具全文交给主模型**，不是模型
 
 `FOLDPORT_BASE_URL` 可改为其他回环地址，`FOLDPORT_PROFILE` 可选另一个挂载 Responses、Jev 和 MCP 回取的组合。判断和回取都使用真实的 OMP 会话 ID，不使用共享的 prompt-cache key 或 `--provider-session-id`。原样转发的 `relay` 不是这个扩展的目标。
 
-`migrated` 会在较长请求的末尾列出可提交的起止引用。模型用一个 `content` 参数提交一批范围，每个范围下方写摘要。默认每批摘要合计至少 50 个 UTF-16 单元，每段最多 20,000 个，可用 `min_summary_chars`、`max_summary_chars` 调整。原文和摘要提交成功后，后续请求在原位置看到摘要；用 `foldport_expand` 可分页读回这段原始 items。
+`migrated` 会在触发压缩时列出可提交的起止引用，每行是一段连续范围。每份摘要从同一行复制两个完整引用。多段可以放在同一个 `content` 参数里，每个范围下方各写一份摘要。默认每批摘要合计至少 50 个 UTF-16 单元，每段最多 20,000 个，可用 `min_summary_chars`、`max_summary_chars` 调整。原文和摘要提交成功后，后续请求在原位置看到摘要。用 `foldport_expand` 可分页读回这段原始 items。
 
 `search_context` 先查本会话的折叠摘要。启用 Jev 时，搜索也会在首见判定保存的工具原文里取匹配片段，和摘要一起用 BM25 排序，再补入字面匹配和折叠原文命中。结果含匹配片段、引用和回取工具。查询在本地完成。通过导入命令更新旧迁移会话，可以补齐 Bili 工具输出的命令标题。
 

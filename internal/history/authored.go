@@ -319,10 +319,14 @@ func renderAuthored(ctx context.Context, body []byte, items []item, views []arch
 		}
 		o := offers[i]
 		if hint.Len() == 0 {
-			fmt.Fprintf(&hint, "Use %s for consumed history. Copy the full start and end refs from the offered ranges below, including their hash suffixes. Submit one batched content string with a '<start-ref>–<end-ref> optional topic' header and a newline before each summary. Item numbers are only for locating the source. Preserve decisions, evidence, and outstanding work. Write at least %d UTF-16 units of summary across the batch and at most %d per summary. Combine only touching groups.\n", tool, p.MinSummaryChars, p.MaxSummaryChars)
+			fmt.Fprintf(&hint, "Use %s for consumed history. Copy the full start and end refs from the same offered line, including their hash suffixes. Submit one batched content string with a '<start-ref>–<end-ref> optional topic' header and a newline before each summary. Each line is a separate contiguous range; submit separate summaries for separate lines. Item numbers are only for locating the source. Preserve decisions, evidence, and outstanding work. Write at least %d UTF-16 units of summary across the batch and at most %d per summary.\n", tool, p.MinSummaryChars, p.MaxSummaryChars)
 		}
-		fmt.Fprintf(&hint, "%s–%s (items %d–%d, %s)\n", o.StartRef, o.EndRef, o.First+1-removed, o.Past-removed, items[o.First].kind)
 		i++
+		for i < len(offers) && o.Past == offers[i].First {
+			o.Past, o.EndRef = offers[i].Past, offers[i].EndRef
+			i++
+		}
+		fmt.Fprintf(&hint, "%s–%s (items %d–%d)\n", o.StartRef, o.EndRef, o.First+1-removed, o.Past-removed)
 	}
 	if hint.Len() != 0 {
 		// Append a developer instruction after the last complete input value:
