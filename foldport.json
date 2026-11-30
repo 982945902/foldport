@@ -56,6 +56,35 @@
         "POST /mcp": {"endpoint": "mcp"}
       }
     },
+    "summary": {
+      "plugins": [
+        {"use": "proxy"},
+        {"use": "responses"},
+        {"use": "archive", "config": {"retention": "0s"}},
+        {"use": "history", "config": {
+          "author": "model", "trigger_bytes": 262144, "keep_recent": 32, "block_bytes": 8192,
+          "summarizer": {"url": "http://127.0.0.1:3425/v1/chat/completions", "model": "group/foldport-summary", "disable_thinking": true}
+        }},
+        {"use": "search"},
+        {"use": "retrieve"},
+        {"use": "expand"},
+        {"use": "mcp"},
+        {"use": "jev"}
+      ],
+      "workflows": {
+        "chat": {"nodes": [
+          {"id": "prepare", "op": "jev.prepare"},
+          {"id": "capture", "op": "archive.capture", "needs": ["prepare"], "when": {"node": "prepare", "field": "armed"}},
+          {"id": "history", "op": "history.project", "needs": ["prepare", "capture"], "when": {"node": "prepare", "field": "owned"}},
+          {"id": "render", "op": "jev.render", "needs": ["prepare", "history"], "when": {"node": "prepare", "field": "armed"}}
+        ], "output": "render"}
+      },
+      "routes": {
+        "GET /v1/models": {"endpoint": "proxy"},
+        "POST /v1/responses": {"endpoint": "responses", "workflow": "chat"},
+        "POST /mcp": {"endpoint": "mcp"}
+      }
+    },
     "notebook": {
       "plugins": [
         {"use": "proxy"},

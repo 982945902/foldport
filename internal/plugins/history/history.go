@@ -4,6 +4,7 @@ package history
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 
@@ -21,10 +22,14 @@ var Plugin = pluginrt.Plugin{
 }
 
 func setup(h pluginrt.Host, raw json.RawMessage) error {
-	p := folds.DefaultPolicy()
-	if err := pluginrt.Decode(raw, &p); err != nil {
+	cfg := struct {
+		folds.Policy
+		Summarizer *folds.SummarizerConfig `json:"summarizer,omitempty"`
+	}{Policy: folds.DefaultPolicy()}
+	if err := pluginrt.Decode(raw, &cfg); err != nil {
 		return err
 	}
+	p := cfg.Policy
 	p.QuietReceipts = h.Service(toolresult.QuietService) != nil
 	if err := p.Validate(); err != nil {
 		return err
@@ -32,6 +37,19 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 	a, err := scoped.Resolve(h)
 	if err != nil {
 		return err
+	}
+	project := folds.Project
+	canRecover := h.Service("archive.expand") != nil || h.Service("archive.retrieve") != nil
+	if cfg.Summarizer != nil {
+		if p.Author != "model" || !canRecover {
+			return errors.New("independent history summarization requires author=model and archive recovery")
+		}
+		s, err := folds.NewSummarizer(*cfg.Summarizer, p)
+		if err != nil {
+			return err
+		}
+		h.OnDispose(s.Close)
+		project = s.Project
 	}
 	err = h.Kernel(pluginrt.Kernel{
 		Name: "history.project", Description: "Project recoverable history folds into the current Responses turn.", WritesTurn: true,
@@ -44,7 +62,7 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 			if err != nil {
 				return nil, err
 			}
-			body, err := folds.Project(ctx, store, c.Session, a.TTL, f.Body, p)
+			body, err := project(ctx, store, c.Session, a.TTL, f.Body, p)
 			if err != nil {
 				log.Printf("history projection in group %s: %v", c.Group, err)
 				return nil, pluginrt.Errorf(http.StatusServiceUnavailable, "archive commit failed")
@@ -53,7 +71,7 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 			return json.RawMessage(`{}`), nil
 		},
 	})
-	if err != nil || p.Author != "model" || (h.Service("archive.expand") == nil && h.Service("archive.retrieve") == nil) {
+	if err != nil || p.Author != "model" || !canRecover || cfg.Summarizer != nil {
 		return err
 	}
 	if err := h.Kernel(pluginrt.Kernel{
@@ -82,7 +100,7 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 	}
 	return h.Tool(pluginrt.Tool{
 		Approval: "write",
-		Name:     "compress", Description: "Commit the current model's summaries of offered history ranges in one batch.",
+		Name:     "compress", Description: "Commit summaries of current Foldport history offers. Copy the full hashed start and end refs from a Foldport offer. Call only when the current request includes an offer.",
 		Target: "history.compress", InputSchema: json.RawMessage(`{"type":"object","properties":{"content":{"type":"string","minLength":1}},"required":["content"],"additionalProperties":false}`),
 	})
 }

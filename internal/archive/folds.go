@@ -83,13 +83,21 @@ func (s *Store) HasFoldHistory(ctx context.Context, session string) (bool, error
 	return exists, err
 }
 
-// Match live summaries against authenticated endpoints on this request, without
-// staging its bodies in SQLite. Legacy summaries can cover now-protected tools.
-func matchSummaries(ctx context.Context, tx *sql.Tx, session string, now int64, units []FoldOffer) ([]FoldView, error) {
+// MatchHistoryFolds projects committed summaries onto this request without staging originals.
+func (s *Store) MatchHistoryFolds(ctx context.Context, session string, units []FoldOffer) ([]FoldView, error) {
+	return matchSummaries(ctx, s.db, session, time.Now().UnixMicro(), units)
+}
+
+type foldReader interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+// Match authenticated endpoints without staging bodies. Legacy summaries can cover now-protected tools.
+func matchSummaries(ctx context.Context, db foldReader, session string, now int64, units []FoldOffer) ([]FoldView, error) {
 	if len(units) == 0 {
 		return nil, nil
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT s.start_ref,s.end_ref,s.ref,s.topic,s.summary
+	rows, err := db.QueryContext(ctx, `SELECT s.start_ref,s.end_ref,s.ref,s.topic,s.summary
 	    FROM history_summaries s JOIN archive_entries e ON e.session=s.session AND e.ref=s.ref
 	    WHERE s.session=? AND e.kind='history_block' AND (e.expires IS NULL OR e.expires>?)`, session, now)
 	if err != nil {

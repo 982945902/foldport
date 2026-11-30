@@ -27,7 +27,7 @@ GOMAXPROCS=1 go run -p 1 ./cmd/foldport-dashboard -state .state -omp-agent "$HOM
 
 ## 为会话选择能力
 
-`profiles` 的名字由配置决定。随仓的 `relay` 转发请求，`notebook` 归档并按需折叠、搜索和恢复历史，`judged` 为 OMP 启用 Jev 首见判定，`migrated` 组合了 Jev、历史折叠和迁移归档的搜索与回取。存储组可以独立选择。
+`profiles` 的名字由配置决定。随仓的 `relay` 转发请求，`notebook` 归档并按需折叠、搜索和恢复历史，`judged` 为 OMP 启用 Jev 首见判定，`migrated` 组合了 Jev、历史折叠和迁移归档的搜索与回取。`summary` 使用独立模型在后台生成历史摘要。存储组可以独立选择。
 
 ```sh
 curl -N http://127.0.0.1:18643/v1/responses \
@@ -58,6 +58,8 @@ curl -N http://127.0.0.1:18643/v1/responses \
 | `mcp` | 暴露当前 profile 实际注册的工具。每个工具声明参数和目标算子或子图。OMP 从同一份 `tools/list` 生成原生工具。 |
 
 归档组合将收到的用户及助手文本、字符串工具输出批量写入会话所在组；历史折叠另外保存完整的原始 items。每组有独立的 `.state/groups/<组名>/archive.sqlite`、WAL 和连接池。已有且仍有效的原文重放只查元数据。新写入和保留期提升须等该组提交，不阻塞其他组的写锁。
+
+使用 OMP 扩展时设 `FOLDPORT_PROFILE=summary`，可启用 Magpie 的 `group/foldport-summary`。`history.config.summarizer` 指定 Chat Completions 的 `url` 和 `model`。可选 `api_key_env`、`disable_thinking`、`timeout_ms`、`max_input_bytes` 和 `max_output_tokens`。默认每次最多发 24 KiB 的历史，输出上限为 768 token，单次超时 20 秒。随仓 `summary` 在投影后的请求达到 256 KiB 且能找到至少 8 KiB 的合格范围时发起摘要，保护最新用户轮次和最近 32 个输入项。已完成的摘要只有在后续请求仍匹配原范围时才写入归档并回放。摘要请求超时或返回无效内容时保留原文。已提交的折叠可通过 `search_context`、`foldport_retrieve` 或 `foldport_expand` 找回。
 
 顶层 `sqlite` 以存储组名为键。`synchronous` 支持 `FULL`（默认）和 `NORMAL`。随仓配置的 `scratch` 使用 `NORMAL`，`work` 使用 `FULL`。在 WAL 模式下，`NORMAL` 保持数据库一致性，但断电或系统崩溃可能回滚最近的已提交事务。可选的 `cache_kib` 按连接设置页缓存，`0` 沿用 SQLite 默认值。两组继续使用现有的保留策略。
 

@@ -312,7 +312,7 @@ func projectAuthored(ctx context.Context, store *archive.Store, session string, 
 		}
 		o := offers[i]
 		if hint.Len() == 0 {
-			fmt.Fprintf(&hint, "Use %s for consumed history. Submit one batched content string with a '<start-ref>–<end-ref> optional topic' header and a newline before each summary. Preserve decisions, evidence, and outstanding work. Write at least %d UTF-16 units of summary across the batch and at most %d per summary. Eligible groups use 1-based input item numbers. Combine only touching groups.\n", tool, p.MinSummaryChars, p.MaxSummaryChars)
+			fmt.Fprintf(&hint, "Use %s for consumed history. Copy the full start and end refs from the offered ranges below, including their hash suffixes. Submit one batched content string with a '<start-ref>–<end-ref> optional topic' header and a newline before each summary. Item numbers are only for locating the source. Preserve decisions, evidence, and outstanding work. Write at least %d UTF-16 units of summary across the batch and at most %d per summary. Combine only touching groups.\n", tool, p.MinSummaryChars, p.MaxSummaryChars)
 		}
 		fmt.Fprintf(&hint, "%s–%s (items %d–%d, %s)\n", o.StartRef, o.EndRef, o.First+1-removed, o.Past-removed, items[o.First].kind)
 		i++
@@ -396,7 +396,7 @@ func Compress(ctx context.Context, store *archive.Store, session string, ttl tim
 			}
 			batch = append(batch, archive.FoldSubmission{StartRef: m[1], EndRef: m[2], Topic: strings.TrimSpace(m[3])})
 		} else if len(batch) == 0 || looksLikeRange.MatchString(h) {
-			return nil, errors.New("expected an eligible start-ref–end-ref header followed by its summary on the next line")
+			return nil, errors.New("copy both full hashed refs (mNNNNN_<hash>) from a current Foldport history offer, then start the summary on the next line. If there is no current offer, continue without calling compress")
 		} else {
 			lines.WriteString(line)
 			lines.WriteByte('\n')

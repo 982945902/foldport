@@ -1,0 +1,148 @@
+package history
+
+import (
+	"bytes"
+	"context"
+	"log"
+	"slices"
+	"time"
+
+	"foldport/internal/archive"
+)
+
+func (s *Summarizer) Project(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, p Policy) ([]byte, error) {
+	owner := summaryOwner{store, session}
+	if len(body) < p.TriggerBytes && s.ready(owner, false) == nil {
+		stored, err := store.HasFoldHistory(ctx, session)
+		if err != nil || !stored {
+			return body, err
+		}
+	}
+	start, end, err := inputRange(body)
+	if err != nil || end == 0 {
+		return body, err
+	}
+	items, err := readItems(ctx, body, start, end, 0, false)
+	if err != nil {
+		return body, err
+	}
+	eligibility := p
+	eligibility.BlockBytes = 1 // Apply the savings threshold to a selected range, not the placement scan.
+	eligibility.QuietReceipts = false
+	for i := len(items) - 1; i >= 0; i-- {
+		if items[i].user {
+			eligibility.KeepRecent = max(p.KeepRecent, len(items)-i)
+			break
+		}
+	}
+	units, err := foldOffers(ctx, session, body, items, safeGroups(items, eligibility), false)
+	if err != nil {
+		return body, err
+	}
+	views, err := store.MatchHistoryFolds(ctx, session, units)
+	if err != nil {
+		return body, err
+	}
+	available := make([]archive.FoldOffer, 0, len(units))
+	j := 0
+	for _, u := range units {
+		for j < len(views) && views[j].Past <= u.First {
+			j++
+		}
+		if j == len(views) || u.Past <= views[j].First {
+			available = append(available, u)
+		}
+	}
+
+	if ready := s.ready(owner, true); ready != nil {
+		if first, past := pendingRange(available, ready); past > first {
+			selected := available[first:past]
+			view, err := publishSummary(ctx, store, session, ttl, selected, ready)
+			if err != nil {
+				log.Printf("history summarizer %s: summary publication failed: %v", s.cfg.Model, err)
+			} else {
+				position, _ := slices.BinarySearchFunc(views, view.First, func(v archive.FoldView, first int) int { return v.First - first })
+				views = slices.Insert(views, position, view)
+				available = slices.Delete(available, first, past)
+			}
+		}
+	}
+	projected := replaceHistoryViews(body, items, views)
+	if len(projected) >= p.TriggerBytes {
+		if span := nextSummaryRange(available, items, p.BlockBytes, s.cfg.MaxInputBytes); len(span) != 0 {
+			first, last := span[0], span[len(span)-1]
+			s.start(owner, first.StartRef, last.EndRef, body[items[first.First].start:items[last.Past-1].end], p)
+		}
+	}
+	return projected, nil
+}
+
+func pendingRange(units []archive.FoldOffer, job *summaryJob) (int, int) {
+	for i, unit := range units {
+		if unit.StartRef != job.start {
+			continue
+		}
+		for j := i; j < len(units); j++ {
+			if j > i && units[j-1].Past != units[j].First {
+				break
+			}
+			if units[j].EndRef == job.end {
+				return i, j + 1
+			}
+		}
+		break
+	}
+	return 0, 0
+}
+
+func publishSummary(ctx context.Context, store *archive.Store, session string, ttl time.Duration, units []archive.FoldOffer, job *summaryJob) (archive.FoldView, error) {
+	v := archive.FoldView{First: units[0].First, Past: units[len(units)-1].Past, Summary: job.summary}
+	// Stage only the exact span this result will replace. SyncFoldOffers may
+	// reuse its input slice for the outstanding offers it returns.
+	if _, _, err := store.SyncFoldOffers(ctx, session, ttl, slices.Clone(units), true, 0); err != nil {
+		return v, err
+	}
+	refs, err := store.CommitHistoryFolds(ctx, session, ttl, []archive.FoldSubmission{{
+		StartRef: job.start, EndRef: job.end, Summary: job.summary,
+		MessageBytes: len(authoredMessage(exampleRef, "", job.summary)),
+	}})
+	if err != nil {
+		return v, err
+	}
+	v.Ref = refs[0]
+	return v, nil
+}
+
+func nextSummaryRange(units []archive.FoldOffer, items []item, minimum, maximum int) []archive.FoldOffer {
+	first := 0
+	for i, u := range units {
+		if len(u.Body) > maximum {
+			first = i + 1 // A call and its result must stay together.
+			continue
+		}
+		end := items[u.Past-1].end
+		if i > first && (units[i-1].Past != u.First || end-items[units[first].First].start > maximum) {
+			first = i
+		}
+		if end-items[units[first].First].start >= minimum {
+			return units[first : i+1]
+		}
+	}
+	return nil
+}
+
+func replaceHistoryViews(body []byte, items []item, views []archive.FoldView) []byte {
+	if len(views) == 0 {
+		return body
+	}
+	var out bytes.Buffer
+	last := 0
+	for _, v := range views {
+		lo, hi := items[v.First].start, items[v.Past-1].end
+		out.Write(body[last:lo])
+		out.Write(authoredMessage(v.Ref, v.Topic, v.Summary))
+		last = hi
+	}
+	out.Write(body[last:])
+	return out.Bytes()
+}
