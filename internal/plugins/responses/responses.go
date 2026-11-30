@@ -61,7 +61,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !stateless && h.route.Workflow != "" {
 		call := pluginrt.FromContext(ctx)
 		host.Attach(call)
-		f := frame.Attach(call, body, h.contextTokens)
+		window := h.contextTokens
+		if host.Owns(r.Header, call.Session) {
+			if n, err := strconv.ParseInt(r.Header.Get("X-Foldport-Context-Tokens"), 10, 32); err == nil && n > 0 {
+				window = int(n)
+			}
+		}
+		f := frame.Attach(call, body, window)
 		func() {
 			defer f.Finish()
 			_, err = h.route.Profile.Invoke(ctx, call, h.route.Workflow, nil, nil)

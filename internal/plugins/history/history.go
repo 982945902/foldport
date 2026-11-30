@@ -39,6 +39,7 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 		return err
 	}
 	project := folds.Project
+	var nudges folds.Nudges
 	canRecover := h.Service("archive.expand") != nil || h.Service("archive.retrieve") != nil
 	if cfg.Summarizer != nil {
 		if p.Author != "model" || !canRecover {
@@ -62,7 +63,7 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 			if err != nil {
 				return nil, err
 			}
-			body, err := project(ctx, store, c.Session, a.TTL, f.Body, p)
+			body, err := project(ctx, store, c.Session, a.TTL, f.Body, p.WithWindow(f.ContextTokens, &nudges))
 			if err != nil {
 				log.Printf("history projection in group %s: %v", c.Group, err)
 				return nil, pluginrt.Errorf(http.StatusServiceUnavailable, "archive commit failed")
@@ -90,6 +91,9 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 			refs, err := folds.Compress(ctx, store, c.Session, a.TTL, p, input.Content)
 			if err != nil {
 				return nil, err
+			}
+			if p.TokenTrigger && len(refs) > 0 {
+				nudges.Reset(store, c.Session)
 			}
 			return json.Marshal(struct {
 				Refs []string `json:"refs"`

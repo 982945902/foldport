@@ -171,6 +171,9 @@ export function registerFoldport(pi, {
             headers.set('X-Bili-Plugin', 'omp');
             headers.set('X-Bili-Plugin-Conversation', binding.id);
             headers.set('X-Bili-Host-Recovery-Owner', 'omp');
+            if (Number.isSafeInteger(model.contextWindow) && model.contextWindow > 0) {
+              headers.set('X-Foldport-Context-Tokens', String(model.contextWindow));
+            }
           }
           if (headers.get('authorization') === `Bearer ${localKey}`) headers.delete('authorization');
           return localFetch(input, { ...init, headers, proxy: false, redirect: 'error' });

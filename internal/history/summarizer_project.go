@@ -12,7 +12,8 @@ import (
 
 func (s *Summarizer) Project(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, p Policy) ([]byte, error) {
 	owner := summaryOwner{store, session}
-	if len(body) < p.TriggerBytes && s.ready(owner, false) == nil {
+	tokenTrigger := p.TokenTrigger && p.window > 0
+	if !tokenTrigger && len(body) < p.TriggerBytes && s.ready(owner, false) == nil {
 		stored, err := store.HasFoldHistory(ctx, session)
 		if err != nil || !stored {
 			return body, err
@@ -43,41 +44,47 @@ func (s *Summarizer) Project(ctx context.Context, store *archive.Store, session 
 	if err != nil {
 		return body, err
 	}
-	available := make([]archive.FoldOffer, 0, len(units))
-	j := 0
-	for _, u := range units {
-		for j < len(views) && views[j].Past <= u.First {
-			j++
-		}
-		if j == len(views) || u.Past <= views[j].First {
-			available = append(available, u)
-		}
-	}
+	available := selectUnfolded(units, views)
 
 	if ready := s.ready(owner, true); ready != nil {
-		if first, past := pendingRange(available, ready); past > first {
-			selected := available[first:past]
-			view, err := publishSummary(ctx, store, session, ttl, selected, ready)
+		for _, part := range ready.parts {
+			first, past := pendingRange(available, part)
+			if past <= first {
+				continue
+			}
+			view, err := publishSummary(ctx, store, session, ttl, available[first:past], part)
 			if err != nil {
 				log.Printf("history summarizer %s: summary publication failed: %v", s.cfg.Model, err)
-			} else {
-				position, _ := slices.BinarySearchFunc(views, view.First, func(v archive.FoldView, first int) int { return v.First - first })
-				views = slices.Insert(views, position, view)
-				available = slices.Delete(available, first, past)
+				continue
 			}
+			position, _ := slices.BinarySearchFunc(views, view.First, func(v archive.FoldView, first int) int { return v.First - first })
+			views = slices.Insert(views, position, view)
+			available = slices.Delete(available, first, past)
 		}
 	}
 	projected := replaceHistoryViews(body, items, views)
-	if len(projected) >= p.TriggerBytes {
+	if tokenTrigger {
+		target := s.cfg.AutoTargetTokens
+		if target == 0 {
+			target = p.window / 2
+		}
+		target = max(8192, target)
+		overage := textTokens(projected) - target
+		if target < p.window && overage >= minAutoSavings {
+			inputs, savings := summaryInputs(body, items, available, p.BlockBytes, s.cfg.MaxInputBytes, s.cfg.MaxOutputTokens, overage)
+			if savings >= minAutoSavings {
+				s.start(owner, inputs, p)
+			}
+		}
+	} else if len(projected) >= p.TriggerBytes {
 		if span := nextSummaryRange(available, items, p.BlockBytes, s.cfg.MaxInputBytes); len(span) != 0 {
-			first, last := span[0], span[len(span)-1]
-			s.start(owner, first.StartRef, last.EndRef, body[items[first.First].start:items[last.Past-1].end], p)
+			s.start(owner, []summaryInput{summarySource(body, items, span)}, p)
 		}
 	}
 	return projected, nil
 }
 
-func pendingRange(units []archive.FoldOffer, job *summaryJob) (int, int) {
+func pendingRange(units []archive.FoldOffer, job summaryPart) (int, int) {
 	for i, unit := range units {
 		if unit.StartRef != job.start {
 			continue
@@ -95,7 +102,7 @@ func pendingRange(units []archive.FoldOffer, job *summaryJob) (int, int) {
 	return 0, 0
 }
 
-func publishSummary(ctx context.Context, store *archive.Store, session string, ttl time.Duration, units []archive.FoldOffer, job *summaryJob) (archive.FoldView, error) {
+func publishSummary(ctx context.Context, store *archive.Store, session string, ttl time.Duration, units []archive.FoldOffer, job summaryPart) (archive.FoldView, error) {
 	v := archive.FoldView{First: units[0].First, Past: units[len(units)-1].Past, Summary: job.summary}
 	// Stage only the exact span this result will replace. SyncFoldOffers may
 	// reuse its input slice for the outstanding offers it returns.
@@ -111,6 +118,32 @@ func publishSummary(ctx context.Context, store *archive.Store, session string, t
 	}
 	v.Ref = refs[0]
 	return v, nil
+}
+
+func summarySource(body []byte, items []item, units []archive.FoldOffer) summaryInput {
+	first, last := units[0], units[len(units)-1]
+	return summaryInput{first.StartRef, last.EndRef, body[items[first.First].start:items[last.Past-1].end]}
+}
+
+func summaryInputs(body []byte, items []item, units []archive.FoldOffer, minimum, maximum, outputTokens, wanted int) ([]summaryInput, int) {
+	var inputs []summaryInput
+	savings := 0
+	for lo := 0; lo < len(units) && len(inputs) < autoFoldBatchSize && savings < wanted; {
+		first := items[units[lo].First].start
+		hi := lo + 1
+		for hi < len(units) && units[hi-1].Past == units[hi].First && items[units[hi].Past-1].end-first <= maximum {
+			hi++
+		}
+		input := summarySource(body, items, units[lo:hi])
+		if size := len(input.source); size >= minimum && size <= maximum {
+			if gain := tokenWeight(input.source)/4 - outputTokens; gain > 0 {
+				inputs = append(inputs, input)
+				savings += gain
+			}
+		}
+		lo = hi
+	}
+	return inputs, savings
 }
 
 func nextSummaryRange(units []archive.FoldOffer, items []item, minimum, maximum int) []archive.FoldOffer {

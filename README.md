@@ -48,7 +48,7 @@ curl -N http://127.0.0.1:18643/v1/responses \
 |---|---|
 | `proxy`、`responses` | `proxy` 直接转发。`responses` 解码 JSON 或 gzip，调用路由绑定的工作流，再向上游转发；支持 `context_tokens` 和 `max_body_bytes`。 |
 | `archive` | 分组存储服务 `archive.store` 和 `archive.capture` 算子。`retention: "0s"` 表示永久保留，`promote_live` 可提升当前会话仍有效的旧引用。 |
-| `history` | `history.project` 投影可验证的历史块。`author: "model"` 配合回取或展开能力提供模型工具 `compress`。`migrated` 保留最近 32 个输入项。请求体和可折叠历史总量都达到 2 MiB 时，才向模型提示可提交的范围。 |
+| `history` | `history.project` 投影可验证的历史块。`author: "model"` 配合回取或展开能力可提供工具 `compress`。`token_trigger` 按窗口使用率和可折叠内容触发。 |
 | `jev` | `jev.prepare` 给出 `owned` 和 `armed`，`jev.render` 应用已确认的首见决定；具名子图 `jev.first_view` 组合两步。随仓 `migrated` 在两步之间显式插入归档和历史投影。 |
 | `compress` | `excerpt.compress` 根据 `defaults` 的 `strategy`、`min_bytes`、`max_bytes` 生成可回取的工具摘录。 |
 | `quiet_history` | 可选。历史插件按新增的可折叠内容决定何时提示模型，已完成的静默命令和归档工具回执直接通过。 |
@@ -59,7 +59,11 @@ curl -N http://127.0.0.1:18643/v1/responses \
 
 归档组合将收到的用户及助手文本、字符串工具输出批量写入会话所在组；历史折叠另外保存完整的原始 items。每组有独立的 `.state/groups/<组名>/archive.sqlite`、WAL 和连接池。已有且仍有效的原文重放只查元数据。新写入和保留期提升须等该组提交，不阻塞其他组的写锁。
 
-使用 OMP 扩展时设 `FOLDPORT_PROFILE=summary`，可启用 Magpie 的 `group/foldport-summary`。`history.config.summarizer` 指定 Chat Completions 的 `url` 和 `model`。可选 `api_key_env`、`disable_thinking`、`timeout_ms`、`max_input_bytes` 和 `max_output_tokens`。默认每次最多发 24 KiB 的历史，输出上限为 768 token，单次超时 20 秒。随仓 `summary` 在投影后的请求达到 256 KiB 且能找到至少 8 KiB 的合格范围时发起摘要，保护最新用户轮次和最近 32 个输入项。已完成的摘要只有在后续请求仍匹配原范围时才写入归档并回放。摘要请求超时或返回无效内容时保留原文。已提交的折叠可通过 `search_context`、`foldport_retrieve` 或 `foldport_expand` 找回。
+`migrated` 使用估算的文本 token。常规提示要求自基准增长至少 22,500 token、可折叠历史达到 50,000 token。刚接触已有长历史时，窗口使用率达到 45% 且已有 50,000 token 可折叠即可提示。窗口使用率达到 75% 后按可折叠量提示，下限为 5,000 token 与窗口 1% 中较大的一项。保留用户消息、最近 3 个输入项和约 5,000 token。
+
+使用 OMP 扩展时设 `FOLDPORT_PROFILE=summary`，可用 Magpie 的 `group/foldport-summary` 后台生成摘要。默认目标是主模型窗口的一半，可用 `history.config.summarizer.auto_target_tokens` 调整。当投影后的文本超出目标至少 4,096 token，且预计可省至少 4,096 token 时启动。每批最多 4 段，每段默认最多 24 KiB，输出上限为 768 token，每批超时 20 秒。摘要生成失败或估算收益不足时退避 10 分钟。Foldport 保留当前用户轮次，后续请求匹配原范围时才落盘和回放摘要。已提交的折叠可通过 `search_context`、`foldport_retrieve` 或 `foldport_expand` 找回。
+
+两种模式优先使用 OMP 报告的模型窗口。未收到窗口时使用 Responses 的 `context_tokens`，默认为 131,072。token 计量是本地估算，图片和文件的传输载荷不计入文本量。
 
 顶层 `sqlite` 以存储组名为键。`synchronous` 支持 `FULL`（默认）和 `NORMAL`。随仓配置的 `scratch` 使用 `NORMAL`，`work` 使用 `FULL`。在 WAL 模式下，`NORMAL` 保持数据库一致性，但断电或系统崩溃可能回滚最近的已提交事务。可选的 `cache_kib` 按连接设置页缓存，`0` 沿用 SQLite 默认值。两组继续使用现有的保留策略。
 

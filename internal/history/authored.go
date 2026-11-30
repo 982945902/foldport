@@ -235,6 +235,9 @@ func foldOffers(ctx context.Context, session string, body []byte, items []item, 
 }
 
 func projectAuthored(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, p Policy) ([]byte, error) {
+	if p.TokenTrigger && p.window > 0 && p.nudges != nil && store != nil {
+		return projectTokenNudge(ctx, store, session, ttl, body, p)
+	}
 	large := len(body) >= p.TriggerBytes
 	if p.QuietReceipts && !large {
 		if store == nil {
@@ -290,6 +293,10 @@ func projectAuthored(ctx context.Context, store *archive.Store, session string, 
 	if err != nil {
 		return nil, err
 	}
+	return renderAuthored(ctx, body, items, views, offers, tool, p)
+}
+
+func renderAuthored(ctx context.Context, body []byte, items []item, views []archive.FoldView, offers []archive.FoldOffer, tool string, p Policy) ([]byte, error) {
 	if len(offers) == 0 && len(views) == 0 {
 		return body, nil
 	}

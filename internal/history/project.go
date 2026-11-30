@@ -25,7 +25,10 @@ type Policy struct {
 	SummaryBytes    int    `json:"summary_bytes"`
 	MinSummaryChars int    `json:"min_summary_chars"`
 	MaxSummaryChars int    `json:"max_summary_chars"`
+	TokenTrigger    bool   `json:"token_trigger,omitempty"`
 	QuietReceipts   bool   `json:"-"` // enabled by the optional quiet_history plugin
+	window          int
+	nudges          *Nudges
 }
 
 func DefaultPolicy() Policy {
@@ -35,6 +38,9 @@ func DefaultPolicy() Policy {
 func (p Policy) Validate() error {
 	if p.Author != "" && p.Author != "model" {
 		return errors.New("history author must be model or omitted")
+	}
+	if p.TokenTrigger && p.Author != "model" {
+		return errors.New("token_trigger requires author=model")
 	}
 	if p.TriggerBytes <= 0 || p.KeepRecent <= 0 || p.BlockBytes <= 0 || p.SummaryBytes <= 0 {
 		return errors.New("history trigger_bytes, keep_recent, block_bytes and summary_bytes must be positive")

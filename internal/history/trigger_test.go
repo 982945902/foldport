@@ -1,0 +1,135 @@
+package history
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"foldport/internal/archive"
+)
+
+func triggerStore(t *testing.T) *archive.Store {
+	t.Helper()
+	groups, err := archive.OpenGroups(t.TempDir(), []string{"test"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = groups.Close() })
+	store, _ := groups.Store("test")
+	return store
+}
+
+func TestTokenNudgeOffersBelowLegacyByteGate(t *testing.T) {
+	store := triggerStore(t)
+	p := DefaultPolicy()
+	p.Author, p.TokenTrigger, p.KeepRecent, p.TriggerBytes = "model", true, 3, 2<<20
+	p = p.WithWindow(50000, &Nudges{})
+	ctx := context.Background()
+	project := func(recent, archived, session string) []byte {
+		t.Helper()
+		body := fmt.Appendf(nil, `{"tools":[{"type":"function","name":"compress","description":"Foldport history"}],"input":[{"role":"user","content":"start"},{"role":"assistant","content":%q},{"role":"user","content":%q},{"role":"assistant","content":"keep"},{"role":"user","content":"recent"}]}`, archived, recent)
+		out, err := Project(ctx, store, session, 0, body, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	const marker = "Copy the full start and end refs"
+	old := strings.Repeat("old ", 6000)
+	if out := project(strings.Repeat("new ", 20000), old, "pressure"); bytes.Contains(out, []byte(marker)) {
+		t.Fatal("unexpected nudge below the window pressure threshold")
+	}
+	recent := strings.Repeat("new ", 32000)
+	if out := project(recent, strings.Repeat("old ", 3000), "small"); bytes.Contains(out, []byte(marker)) {
+		t.Fatal("unexpected nudge below the reclaimable threshold")
+	}
+	out := project(recent, old, "pressure")
+	rangeRefs := regexp.MustCompile(authoredRef + "–" + authoredRef).Find(out)
+	if len(rangeRefs) == 0 || !bytes.Contains(out, []byte(marker)) {
+		t.Fatal("window pressure should offer history well below the former 2 MiB gate")
+	}
+	const summary = "A retained handoff with enough evidence to explain the prior coding decision and pending verification."
+	if _, err := Compress(ctx, store, "pressure", 0, p, string(rangeRefs)+"\n"+summary); err != nil {
+		t.Fatal(err)
+	}
+	out = project(recent, old, "pressure")
+	if !bytes.Contains(out, []byte(summary)) || bytes.Contains(out, []byte(old)) || bytes.Contains(out, []byte(marker)) {
+		t.Fatal("prior summary should replay without another offer")
+	}
+}
+
+func TestNudgeCadenceAndColdHistory(t *testing.T) {
+	var n Nudges
+	owner := summaryOwner{session: "growth"}
+	for _, c := range []struct {
+		tokens, pending int
+		want            bool
+	}{
+		{50000, 30000, false},
+		{72499, 50000, false},
+		{72500, 49999, false},
+		{72500, 50000, true},
+		{85000, 65000, false},
+		{95000, 65000, true},
+	} {
+		if got := n.offer(owner, 250000, c.tokens, c.pending); got != c.want {
+			t.Fatalf("tokens=%d pending=%d: nudge=%v, want %v", c.tokens, c.pending, got, c.want)
+		}
+	}
+	if !n.offer(summaryOwner{session: "recovered"}, 200000, 90000, 50000) {
+		t.Fatal("a restored session with enough eligible history should get an offer")
+	}
+}
+
+func TestAutomaticTokenGateBatchesEligibleRanges(t *testing.T) {
+	store := triggerStore(t)
+	const summary = "The retry cap was fixed in retry.go, with a targeted test passing and pre verification still pending."
+	requests := make(chan struct{}, 4)
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests <- struct{}{}
+		fmt.Fprintf(w, `{"choices":[{"message":{"content":%q},"finish_reason":"stop"}]}`, summary)
+	}))
+	t.Cleanup(model.Close)
+	p := DefaultPolicy()
+	p.Author, p.TokenTrigger = "model", true
+	p = p.WithWindow(24000, nil)
+	s, err := NewSummarizer(SummarizerConfig{URL: model.URL, Model: "summary-test"}, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	project := func(session string, oldWords, tailWords, imageBytes int) []byte {
+		t.Helper()
+		body := fmt.Appendf(nil, `{"input":[{"role":"user","content":"start"},{"role":"assistant","content":%q},{"role":"user","content":"other"},{"role":"assistant","content":%q},{"role":"user","content":[{"type":"input_text","text":%q},{"type":"input_image","image_url":%q}]},{"role":"assistant","content":"recent protected tail"}]}`, strings.Repeat("one ", oldWords), strings.Repeat("two ", oldWords), strings.Repeat("now ", tailWords), "data:image/jpeg;base64,"+strings.Repeat("A", imageBytes))
+		out, err := s.Project(ctx, store, session, 0, body, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	project("no-benefit", 1800, 17000, 0)
+	project("image-heavy", 3000, 200, 300000)
+	project("small-overage", 3000, 6200, 0)
+	s.wg.Wait()
+	if len(requests) != 0 {
+		t.Fatal("summary ran without enough text overage or reclaimable tokens")
+	}
+	if out := project("match", 3000, 12000, 0); bytes.Contains(out, []byte(summary)) {
+		t.Fatal("first request should forward while the job runs")
+	}
+	s.wg.Wait()
+	if len(requests) != 2 {
+		t.Fatalf("want separate calls for two matching spans, got %d", len(requests))
+	}
+	if out := project("match", 3000, 12000, 0); bytes.Count(out, []byte(summary)) != 2 || !bytes.Contains(out, []byte("recent protected tail")) {
+		t.Fatal("expected both summaries while retaining the active user turn")
+	}
+}

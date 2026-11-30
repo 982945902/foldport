@@ -35,7 +35,7 @@
         {"use": "proxy"},
         {"use": "responses"},
         {"use": "archive", "config": {"retention": "0s"}},
-        {"use": "history", "config": {"author": "model", "trigger_bytes": 2097152, "keep_recent": 32, "block_bytes": 2097152}},
+        {"use": "history", "config": {"author": "model", "token_trigger": true, "keep_recent": 3}},
         {"use": "search"},
         {"use": "retrieve"},
         {"use": "expand"},
@@ -62,7 +62,7 @@
         {"use": "responses"},
         {"use": "archive", "config": {"retention": "0s"}},
         {"use": "history", "config": {
-          "author": "model", "trigger_bytes": 262144, "keep_recent": 32, "block_bytes": 8192,
+          "author": "model", "token_trigger": true, "keep_recent": 32, "block_bytes": 8192,
           "summarizer": {"url": "http://127.0.0.1:3425/v1/chat/completions", "model": "group/foldport-summary", "disable_thinking": true}
         }},
         {"use": "search"},

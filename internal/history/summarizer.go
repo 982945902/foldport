@@ -20,13 +20,14 @@ import (
 )
 
 type SummarizerConfig struct {
-	URL             string `json:"url"`
-	Model           string `json:"model"`
-	APIKeyEnv       string `json:"api_key_env,omitempty"`
-	DisableThinking bool   `json:"disable_thinking,omitempty"`
-	TimeoutMS       int    `json:"timeout_ms,omitempty"`
-	MaxInputBytes   int    `json:"max_input_bytes,omitempty"`
-	MaxOutputTokens int    `json:"max_output_tokens,omitempty"`
+	URL              string `json:"url"`
+	Model            string `json:"model"`
+	APIKeyEnv        string `json:"api_key_env,omitempty"`
+	DisableThinking  bool   `json:"disable_thinking,omitempty"`
+	TimeoutMS        int    `json:"timeout_ms,omitempty"`
+	MaxInputBytes    int    `json:"max_input_bytes,omitempty"`
+	MaxOutputTokens  int    `json:"max_output_tokens,omitempty"`
+	AutoTargetTokens int    `json:"auto_target_tokens,omitempty"`
 }
 
 const (
@@ -34,6 +35,8 @@ const (
 	summarySlots       = 64
 	summaryLifetime    = 10 * time.Minute
 	summaryCooldown    = time.Minute
+	autoFoldCooldown   = 10 * time.Minute
+	autoFoldBatchSize  = 4
 )
 
 type summaryOwner struct {
@@ -41,10 +44,20 @@ type summaryOwner struct {
 	session string
 }
 
-type summaryJob struct {
+type summaryInput struct {
+	start, end string
+	source     []byte
+}
+
+type summaryPart struct {
 	start, end string
 	summary    string
-	until      time.Time // zero while in flight
+}
+
+type summaryJob struct {
+	parts    []summaryPart
+	until    time.Time // zero while in flight
+	cooldown time.Duration
 }
 
 // Summarizer holds bounded, per-generation background work. Only the request
@@ -77,7 +90,7 @@ func NewSummarizer(cfg SummarizerConfig, p Policy) (*Summarizer, error) {
 	if cfg.MaxOutputTokens == 0 {
 		cfg.MaxOutputTokens = 768
 	}
-	if cfg.TimeoutMS < 0 || cfg.TimeoutMS > 120000 || cfg.MaxInputBytes < p.BlockBytes || cfg.MaxInputBytes > 256<<10 || cfg.MaxOutputTokens < 1 || cfg.MaxOutputTokens > 8192 {
+	if cfg.TimeoutMS < 0 || cfg.TimeoutMS > 120000 || cfg.MaxInputBytes < p.BlockBytes || cfg.MaxInputBytes > 256<<10 || cfg.MaxOutputTokens < 1 || cfg.MaxOutputTokens > 8192 || cfg.AutoTargetTokens < 0 {
 		return nil, errors.New("invalid summary timeout or input/output budget (max_input_bytes must cover block_bytes)")
 	}
 	var key string
@@ -110,18 +123,22 @@ func (s *Summarizer) ready(owner summaryOwner, consume bool) *summaryJob {
 		delete(s.jobs, owner)
 		return nil
 	}
-	if job.summary == "" { // request failed; keep its per-session cooldown
+	if len(job.parts) == 0 { // request failed; keep its per-session cooldown
 		return nil
 	}
 	if consume {
-		delete(s.jobs, owner)
+		if job.cooldown > 0 {
+			s.jobs[owner] = &summaryJob{until: time.Now().Add(job.cooldown)}
+		} else {
+			delete(s.jobs, owner)
+		}
 	}
 	return job
 }
 
 // No backlog of copied requests. When the worker limit is reached, the next
 // eligible request can try again without waiting for an unrelated session.
-func (s *Summarizer) start(owner summaryOwner, start, end string, source []byte, p Policy) {
+func (s *Summarizer) start(owner summaryOwner, inputs []summaryInput, p Policy) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ctx.Err() != nil || s.active >= summaryParallelism {
@@ -136,34 +153,57 @@ func (s *Summarizer) start(owner summaryOwner, start, end string, source []byte,
 	if s.jobs[owner] != nil || len(s.jobs) >= summarySlots {
 		return
 	}
-	job := &summaryJob{start: start, end: end}
+	job := &summaryJob{}
 	s.jobs[owner] = job
 	s.active++
 	s.wg.Add(1)
-	go s.generate(job, string(source), p)
+	for i := range inputs {
+		inputs[i].source = bytes.Clone(inputs[i].source)
+	}
+	go s.generate(job, inputs, p)
 }
 
-func (s *Summarizer) generate(job *summaryJob, source string, p Policy) {
+func (s *Summarizer) generate(job *summaryJob, inputs []summaryInput, p Policy) {
 	defer s.wg.Done()
 	ctx, cancel := context.WithTimeout(s.ctx, time.Duration(s.cfg.TimeoutMS)*time.Millisecond)
 	defer cancel()
-	text, err := s.request(ctx, source, p)
-	if err == nil {
-		size := textunit.Len(text)
-		if size < p.MinSummaryChars || size > p.MaxSummaryChars || len(authoredMessage(exampleRef, "", text)) >= len(source) {
-			err = errors.New("summary did not meet the length and reduction bounds")
+	var parts []summaryPart
+	saved := 0
+	for _, input := range inputs {
+		source := input.source
+		if ctx.Err() != nil {
+			break
+		}
+		text, err := s.request(ctx, source, p)
+		if err == nil {
+			size := textunit.Len(text)
+			if size < p.MinSummaryChars || size > p.MaxSummaryChars || len(authoredMessage(exampleRef, "", text)) >= len(source) {
+				err = errors.New("summary did not meet the length and reduction bounds")
+			}
+		}
+		if err != nil {
+			if s.ctx.Err() == nil {
+				log.Printf("history summarizer %s: %v", s.cfg.Model, err)
+			}
+			continue
+		}
+		parts = append(parts, summaryPart{input.start, input.end, text})
+		if p.TokenTrigger {
+			saved += (tokenWeight(source) - tokenWeight(authoredMessage(exampleRef, "", text))) / 4
 		}
 	}
-	until := time.Now().Add(summaryLifetime)
-	if err != nil {
-		text = ""
-		until = time.Now().Add(summaryCooldown)
-		if s.ctx.Err() == nil {
-			log.Printf("history summarizer %s: %v", s.cfg.Model, err)
-		}
+	cooldown := time.Duration(0)
+	if p.TokenTrigger && saved < minAutoSavings {
+		cooldown = autoFoldCooldown
+	} else if len(parts) == 0 {
+		cooldown = summaryCooldown
+	}
+	lifetime := summaryLifetime
+	if len(parts) == 0 {
+		lifetime = cooldown
 	}
 	s.mu.Lock()
-	job.summary, job.until = text, until
+	job.parts, job.until, job.cooldown = parts, time.Now().Add(lifetime), cooldown
 	s.active--
 	s.mu.Unlock()
 }
@@ -172,7 +212,7 @@ const summaryInstructions = `Write a compact handoff of the supplied older codin
 
 var summaryHTTP = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
-func (s *Summarizer) request(ctx context.Context, source string, p Policy) (string, error) {
+func (s *Summarizer) request(ctx context.Context, source []byte, p Policy) (string, error) {
 	type message struct {
 		Role    string `json:"role"`
 		Content string `json:"content"`
@@ -185,7 +225,7 @@ func (s *Summarizer) request(ctx context.Context, source string, p Policy) (stri
 		Template    map[string]bool `json:"chat_template_kwargs,omitempty"`
 	}{Model: s.cfg.Model, MaxTokens: s.cfg.MaxOutputTokens, Messages: []message{
 		{"system", fmt.Sprintf("%s Keep the summary within %d UTF-16 units.", summaryInstructions, p.MaxSummaryChars)},
-		{"user", "[" + source + "]"},
+		{"user", "[" + string(source) + "]"},
 	}}
 	if s.cfg.DisableThinking {
 		payload.Template = map[string]bool{"enable_thinking": false}

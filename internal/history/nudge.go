@@ -1,0 +1,71 @@
+package history
+
+import (
+	"context"
+	"time"
+
+	"foldport/internal/archive"
+	"foldport/internal/textunit"
+)
+
+func projectTokenNudge(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, p Policy) ([]byte, error) {
+	start, end, err := inputRange(body)
+	if err != nil || end == 0 {
+		return body, err
+	}
+	items, err := readItems(ctx, body, start, end, 0, p.QuietReceipts)
+	if err != nil {
+		return nil, err
+	}
+	eligibility := p
+	eligibility.KeepRecent = preserveRecentText(body, items, p.KeepRecent)
+	eligibility.BlockBytes = 1
+	units, err := foldOffers(ctx, session, body, items, safeGroups(items, eligibility), p.QuietReceipts)
+	if err != nil {
+		return nil, err
+	}
+	views, err := store.MatchHistoryFolds(ctx, session, units)
+	if err != nil {
+		return nil, err
+	}
+	tool := compressionTool(body)
+	if tool != "" && !(p.QuietReceipts && quietResultBatch(items)) {
+		available, pending := nudgeCandidates(body, items, selectUnfolded(units, views), p.QuietReceipts)
+		if p.nudges.offer(summaryOwner{store, session}, p.window, tokensForView(body, items, views), pending) {
+			// Store every indivisible endpoint so a model can combine or shorten
+			// an offered run without losing the archive's contiguity checks.
+			_, offers, err := store.SyncFoldOffers(ctx, session, ttl, available, true, 0)
+			if err != nil {
+				return nil, err
+			}
+			return renderAuthored(ctx, body, items, views, offers, tool, p)
+		}
+	}
+	// Clear obsolete grants without rewriting source bodies on non-nudge turns.
+	if _, _, err := store.SyncFoldOffers(ctx, session, ttl, nil, false, 0); err != nil {
+		return nil, err
+	}
+	return renderAuthored(ctx, body, items, views, nil, "", p)
+}
+
+func nudgeCandidates(body []byte, items []item, units []archive.FoldOffer, quiet bool) ([]archive.FoldOffer, int) {
+	var available []archive.FoldOffer
+	pending := 0
+	for lo := 0; lo < len(units); {
+		if quiet && units[lo].Weight == 0 {
+			lo++
+			continue
+		}
+		hi := lo + 1
+		for hi < len(units) && units[hi-1].Past == units[hi].First && (!quiet || units[hi].Weight > 0) {
+			hi++
+		}
+		source := body[items[units[lo].First].start:items[units[hi-1].Past-1].end]
+		if len(source) >= minRangeChars && textunit.Len(string(source)) >= minRangeChars {
+			available = append(available, units[lo:hi]...)
+			pending += (tokenWeight(source) + 3) / 4
+		}
+		lo = hi
+	}
+	return available, pending
+}
