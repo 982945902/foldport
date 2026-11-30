@@ -275,8 +275,10 @@ export function registerFoldport(pi, {
       entry.tools = result.tools;
       entry.nextCheck = performance.now() + 30000;
     } catch (error) {
-      if (!signal.aborted || (error !== signal.reason && error?.name !== 'AbortError' && error?.name !== 'TimeoutError')) throw error;
-      // A slow discovery request does not invalidate the last successful catalog.
+      const timedOut = signal.aborted && (error === signal.reason || error?.name === 'AbortError' || error?.name === 'TimeoutError');
+      const refused = error?.code === 'ECONNREFUSED' || error?.cause?.code === 'ECONNREFUSED';
+      if (!timedOut && !refused) throw error;
+      // A transient discovery failure leaves the last successful catalog usable.
       entry.nextCheck = performance.now() + 5000;
     } finally {
       entry.pending = undefined;
