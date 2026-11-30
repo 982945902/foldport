@@ -2,6 +2,7 @@
   "upstream": "http://127.0.0.1:3425",
   "default_profile": "relay",
   "storage_groups": ["work", "scratch"],
+  "sqlite": {"scratch": {"synchronous": "NORMAL"}},
   "profiles": {
     "relay": {
       "plugins": [{"use": "proxy"}],

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"sync"
 
+	"foldport/internal/storagecfg"
 	"foldport/internal/workflow"
 )
 
@@ -80,6 +81,7 @@ type Host interface {
 	Shared(string, func() (io.Closer, error)) (io.Closer, error)
 	StateDir() string
 	Groups() []string
+	SQLiteGroups() map[string]storagecfg.SQLite
 }
 
 // Call belongs to one invocation. Private Go values never cross the external RPC boundary.

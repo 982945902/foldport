@@ -15,6 +15,7 @@ import (
 
 	"foldport/internal/external"
 	"foldport/internal/pluginrt"
+	"foldport/internal/storagecfg"
 )
 
 type Config struct {
@@ -22,6 +23,7 @@ type Config struct {
 	DefaultProfile string                         `json:"default_profile"`
 	StorageGroups  []string                       `json:"storage_groups"`
 	DefaultGroup   string                         `json:"default_storage_group,omitempty"`
+	SQLiteOptions  map[string]storagecfg.SQLite   `json:"sqlite,omitempty"`
 	Profiles       map[string]pluginrt.Definition `json:"profiles"`
 	Extensions     []string                       `json:"extensions,omitempty"`
 }
@@ -81,6 +83,14 @@ func build(path, stateDir string, builtins pluginrt.Registry) (_ *generation, er
 	if err != nil {
 		return nil, err
 	}
+	for group, options := range c.SQLiteOptions {
+		if !groups[group] {
+			return nil, fmt.Errorf("sqlite options for unknown storage group %q", group)
+		}
+		if err := options.Validate(); err != nil {
+			return nil, fmt.Errorf("sqlite options for %q: %w", group, err)
+		}
+	}
 	registry := make(pluginrt.Registry, len(builtins)+len(c.Extensions))
 	for name, p := range builtins {
 		registry[name] = p
@@ -101,7 +111,11 @@ func build(path, stateDir string, builtins pluginrt.Registry) (_ *generation, er
 		}
 		registry[p.ID] = p
 	}
-	g := &generation{profiles: make(map[string]*pluginrt.Profile), defaultProfile: c.DefaultProfile, groups: groups, defaultGroup: c.DefaultGroup, resources: pluginrt.Resources{Directory: stateDir, GroupNames: c.StorageGroups}}
+	g := &generation{
+		profiles: make(map[string]*pluginrt.Profile), defaultProfile: c.DefaultProfile,
+		groups: groups, defaultGroup: c.DefaultGroup,
+		resources: pluginrt.Resources{Directory: stateDir, GroupNames: c.StorageGroups, SQLiteOptions: c.SQLiteOptions},
+	}
 	defer func() {
 		if err != nil {
 			g.close()

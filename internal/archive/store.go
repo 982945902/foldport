@@ -14,8 +14,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+
+	"foldport/internal/storagecfg"
 
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -45,7 +48,7 @@ type Groups struct {
 
 var groupName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
 
-func OpenGroups(stateDir string, names []string) (*Groups, error) {
+func OpenGroups(stateDir string, names []string, options map[string]storagecfg.SQLite) (*Groups, error) {
 	if strings.TrimSpace(stateDir) == "" || len(names) == 0 {
 		return nil, errors.New("archive requires a state directory and storage groups")
 	}
@@ -67,7 +70,7 @@ func OpenGroups(stateDir string, names []string) (*Groups, error) {
 		dir := filepath.Join(root, name)
 		err := groupDir(dir)
 		if err == nil {
-			groups.stores[name], err = Open(filepath.Join(dir, "archive.sqlite"))
+			groups.stores[name], err = open(filepath.Join(dir, "archive.sqlite"), options[name])
 		}
 		if err != nil {
 			return nil, errors.Join(fmt.Errorf("open archive group %q: %w", name, err), groups.Close())
@@ -118,6 +121,13 @@ CREATE INDEX IF NOT EXISTS archive_expiry ON archive_entries(expires) WHERE expi
 PRAGMA application_id = 0x46505431;`
 
 func Open(path string) (*Store, error) {
+	return open(path, storagecfg.SQLite{})
+}
+
+func open(path string, options storagecfg.SQLite) (*Store, error) {
+	if err := options.Validate(); err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("archive path is empty")
 	}
@@ -141,13 +151,21 @@ func Open(path string) (*Store, error) {
 	if err := f.Close(); err != nil {
 		return nil, err
 	}
-	uri := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "_busy_timeout=5000&_synchronous=FULL&_txlock=immediate"}
+	synchronous := options.Synchronous
+	if synchronous == "" {
+		synchronous = "FULL"
+	}
+	query := url.Values{"_busy_timeout": {"5000"}, "_synchronous": {synchronous}, "_txlock": {"immediate"}}
+	if options.CacheKiB != 0 {
+		query.Set("_cache_size", strconv.Itoa(-options.CacheKiB))
+	}
+	uri := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: query.Encode()}
 	db, err := sql.Open("sqlite3", uri.String())
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(8)
-	if err := initialize(db); err != nil {
+	if err := initialize(db, synchronous); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("initialize archive: %w", err)
 	}
@@ -157,8 +175,21 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
-func initialize(db *sql.DB) error {
-	tx, err := db.Begin()
+func initialize(db *sql.DB, synchronous string) error {
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	// A new database can still be in rollback-journal mode while installing
+	// the schema. Use FULL until startup has verified WAL mode.
+	if synchronous == "NORMAL" {
+		if _, err := conn.ExecContext(ctx, "PRAGMA synchronous=FULL"); err != nil {
+			return err
+		}
+	}
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -194,11 +225,15 @@ func initialize(db *sql.DB) error {
 		return err
 	}
 	var mode string
-	if err := db.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode); err != nil {
+	if err := conn.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&mode); err != nil {
 		return err
 	}
 	if mode != "wal" {
 		return fmt.Errorf("SQLite selected journal mode %q", mode)
+	}
+	if synchronous == "NORMAL" {
+		_, err := conn.ExecContext(ctx, "PRAGMA synchronous=NORMAL")
+		return err
 	}
 	return nil
 }

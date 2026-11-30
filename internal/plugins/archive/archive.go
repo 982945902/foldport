@@ -35,7 +35,7 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 		return errors.New("promote_live requires permanent retention")
 	}
 	pool, err := h.Shared(scoped.Service, func() (io.Closer, error) {
-		return storage.OpenGroups(h.StateDir(), h.Groups())
+		return storage.OpenGroups(h.StateDir(), h.Groups(), h.SQLiteGroups())
 	})
 	if err != nil {
 		return err

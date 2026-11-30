@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"regexp"
 	"slices"
 	"sort"
 	"strings"
 
+	"foldport/internal/storagecfg"
 	"foldport/internal/workflow"
 )
 
@@ -31,10 +33,11 @@ type Definition struct {
 type Registry map[string]Plugin
 
 type Resources struct {
-	Directory  string
-	GroupNames []string
-	shared     map[string]io.Closer
-	closers    []func() error
+	Directory     string
+	GroupNames    []string
+	SQLiteOptions map[string]storagecfg.SQLite
+	shared        map[string]io.Closer
+	closers       []func() error
 }
 
 func (r *Resources) Close() {
@@ -187,6 +190,9 @@ func (h *registrar) Shared(key string, open func() (io.Closer, error)) (io.Close
 }
 func (h *registrar) StateDir() string { return h.resources.Directory }
 func (h *registrar) Groups() []string { return slices.Clone(h.resources.GroupNames) }
+func (h *registrar) SQLiteGroups() map[string]storagecfg.SQLite {
+	return maps.Clone(h.resources.SQLiteOptions)
+}
 
 func (p *Profile) Tools() []Tool                 { return slices.Clone(p.toolList) }
 func (p *Profile) Tool(name string) (Tool, bool) { t, ok := p.tools[name]; return t, ok }
