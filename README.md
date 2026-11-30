@@ -121,6 +121,8 @@ go run ./cmd/foldport-import-bili \
 
 从本仓启动 Foldport 后，显式加载 OMP 扩展。它默认连接 `http://127.0.0.1:18643/v1` 并选择 `judged`。扩展从 MCP 发现可用工具。选 `FOLDPORT_PROFILE=migrated` 可让当前模型调用 `compress` 和 `search_context`；如果同名工具已由其他扩展注册，Foldport 使用 `foldport_compress` 和 `foldport_search_context`。 [OMP 扩展](clients/omp/foldport.mjs)
 
+OMP 会把同一会话最近一次成功发现的工具目录缓存 30 秒。刷新超时时沿用已发现的工具，至少间隔 5 秒后可在后续轮次重试。新会话会独立发现自己的工具。
+
 ```sh
 BILI_JEV_CCR=1 omp --no-extensions -e ./clients/omp/foldport.mjs \
   --model foldport/auto/gpt-6.2-sol

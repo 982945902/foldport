@@ -96,6 +96,7 @@ export function registerFoldport(pi, {
   const registered = new Map(); // Native name -> last definition registered with OMP.
   const discovered = new Set();
   let selection;
+  let catalog;
   let revision = 0;
 
   function headersFor(id, initial) {
@@ -264,18 +265,32 @@ export function registerFoldport(pi, {
     if (changed || keep.length !== active.length || keep.some((name, i) => name !== active[i])) await pi.setActiveTools(keep);
   }
 
+  async function refreshCatalog(entry) {
+    const signal = AbortSignal.timeout(3000);
+    try {
+      const result = await mcp('profile-tools', 'tools/list', {}, signal, entry.owner);
+      entry.tools = result.tools;
+      entry.nextCheck = performance.now() + 30000;
+    } catch (error) {
+      if (!signal.aborted || (error !== signal.reason && error?.name !== 'AbortError' && error?.name !== 'TimeoutError')) throw error;
+      // A slow discovery request does not invalidate the last successful catalog.
+      entry.nextCheck = performance.now() + 5000;
+    } finally {
+      entry.pending = undefined;
+    }
+  }
+
   async function selectTools(_event, ctx) {
     const current = ++revision;
     const owner = isOurModel(ctx.model) ? sessionId(ctx) : undefined;
     let declarations = [];
-    try {
-      if (owner) {
-        const result = await mcp('profile-tools', 'tools/list', {}, AbortSignal.timeout(3000), owner);
-        declarations = result.tools;
-      }
-    } finally {
-      if (current === revision) await applyTools(owner, declarations);
+    if (owner) {
+      if (catalog?.owner !== owner) catalog = { owner, tools: [], nextCheck: 0 };
+      const entry = catalog;
+      if (performance.now() >= entry.nextCheck) await (entry.pending ??= refreshCatalog(entry));
+      declarations = entry.tools;
     }
+    if (current === revision) await applyTools(owner, declarations);
   }
   pi.on('session_start', selectTools);
   pi.on('before_agent_start', selectTools);
