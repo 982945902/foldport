@@ -10,12 +10,11 @@ import (
 )
 
 type Policy struct {
-	MinToolTokens int      `json:"min_tool_tokens"`
-	MaxHeadChars  int      `json:"max_head_chars"`
-	ExcludeTools  []string `json:"exclude_tools"`
-	ToolName      string   `json:"tool_name"`
-	// Only the optional build_logs plugin supplies this local first-view policy.
-	LogPruner toolresult.LogPruner `json:"-"`
+	MinToolTokens int                `json:"min_tool_tokens"`
+	MaxHeadChars  int                `json:"max_head_chars"`
+	ExcludeTools  []string           `json:"exclude_tools"`
+	ToolName      string             `json:"tool_name"`
+	Trim          toolresult.Trimmer `json:"-"`
 }
 
 func DefaultPolicy() Policy {

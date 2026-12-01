@@ -69,7 +69,7 @@ curl -N http://127.0.0.1:18643/v1/responses \
 | `jev` | `jev.prepare` 给出 `owned` 和 `armed`，`jev.render` 应用已确认的首见决定；具名子图 `jev.first_view` 组合两步。随仓 `migrated` 在两步之间显式插入归档和历史投影。 |
 | `compress` | `excerpt.compress` 根据 `defaults` 的 `strategy`、`min_bytes`、`max_bytes` 生成可回取的工具摘录。 |
 | `quiet_history` | 可选。历史插件按新增的可折叠内容决定何时提示模型，已完成的静默命令和归档工具回执直接通过。 |
-| `build_logs` | 可选。提供本地构建日志策略及 `logs.prune` 算子，依赖归档和回取。剪短前保存原文，输出携带可回取引用。 |
+| `tool_output_trim` | 小模型在一次调用中分类并选择工具输出里的保留行区间。默认在 `migrated` 和 `summary` 启用，借助 `jev.prepare` 和 `jev.render` 保存原文、下发和回放带回取引用的摘录。 |
 | `search`、`retrieve`、`expand` | `recall.search`、`recall.retrieve`、`history.expand` 提供 DAG 操作及各自的读取接口。搜索与回取一起启用时还提供 `recall.lookup` 子图和 `search_context` 工具。 |
 | `projection`、`planner` | `context.facts` 提供当前请求的资源信息，`planner.plan` 在 `allow` 范围内生成和执行阶段，再由 `context.apply` 校验结果、预算并写回请求。 |
 | `mcp` | 暴露当前 profile 实际注册的工具。每个工具声明参数和目标算子或子图。OMP 从同一份 `tools/list` 生成原生工具。 |
@@ -94,9 +94,9 @@ Dashboard 记录经 Responses 工作流完成的请求。会话详情展示最�
 
 用 Go 1.27 或更新版本构建时，Responses 的字段扫描通过 `encoding/json/jsontext` 读取原始字节。Go 1.23 至 1.26 使用原有扫描器。
 
-随仓所有 profile 都**默认关闭**这两项。只想减少 `compress` 提示时，在目标 profile 的 `plugins` 中单独加入 `{"use":"quiet_history"}`。模型模式继续回放已提交的摘要；相同请求重试、成功的压缩回执和取回原文的操作不会单独发起新一批摘要。明确的零退出状态、通过汇总等状态回执可静默处理。带有警告、业务内容或无法判定的命令结果按有效内容处理。
+`quiet_history` 默认关闭。只想减少 `compress` 提示时，在目标 profile 的 `plugins` 中加入 `{"use":"quiet_history"}`。模型模式继续回放已提交的摘要；相同请求重试、成功的压缩回执和取回原文的操作不会单独发起新一批摘要。明确的零退出状态、通过汇总等状态回执可静默处理。带有警告、业务内容或无法判定的命令结果按有效内容处理。
 
-需要剪短长日志时，可以独立加入 `{"use":"build_logs"}`。在 Jev 原生首见路径，插件只处理能确认归属、可回取的新工具结果。已给过模型全文的调用沿用全文。其他工作流可以在 `archive.capture` 后调用 `logs.prune`，把其结果交给 `context.apply`。单次 Go、pytest、Cargo 构建与测试命令的输出至少达到 512 字节和 50 行才考虑剪枝。它仅去掉识别出的重复通过行和进度行，按原顺序保留诊断、未知行和汇总；混合命令、剩余诊断超过 8 KiB 或收益太小都保留全文。用同一会话的 `foldport_retrieve` 可读完整原文。移除 `build_logs` 并热加载后，原生重放中的本地剪枝结果恢复为全文。
+`tool_output_trim` 取代旧的 `build_logs`。它对首次发给模型、能确认归属且可回取的长工具结果做一次批量分类和裁剪，默认连接 Magpie 的 `group/foldport-summary`，关闭思考，超时 4 秒。单次最多提交 4 份、合计 24 KiB 的输出，每份至少 2 KiB、16 行。模型只为构建、测试或运行日志返回保留行区间。Foldport 原样保留所选行、首尾和每条可识别的不同诊断，标明省略行，并附 `foldport_retrieve` 引用。原文或决策不可用、输出类型不明、裁剪收益不足时发全文。已发过全文的调用保持全文。成功裁剪的区间随首见记录保存，回放时直接重建摘录。可在插件 `config` 指定 `url`、`model`、`api_key_env` 或 `timeout_ms`。
 
 `routes` 把 ServeMux 路径绑定到 `endpoint` 和可选的 `workflow`。`workflows` 及插件贡献的具名子图共享算子命名空间。每个节点通过 `op` 选择一个算子或子图，`needs` 既确定顺序，也把指定节点的结果传给它。图的 `output` 选择返回给父节点的结果。子图根节点接收调用方传入的依赖结果和参数，运行时参数覆盖根节点默认参数。`when` 可读取依赖节点输出中的布尔字段。被跳过的节点返回 `null`。并行操作可以读取同一份请求，修改请求的节点须与其他读写节点显式排序。
 

@@ -20,7 +20,7 @@ import (
 
 var Plugin = pluginrt.Plugin{
 	ID: "jev", API: pluginrt.APIVersion,
-	Requires: []string{scoped.Service, "archive.retrieve", "tools.mcp"}, Optional: []string{toolresult.LogService}, Provides: []string{"jev.native"}, Setup: setup,
+	Requires: []string{scoped.Service, "archive.retrieve", "tools.mcp"}, Optional: []string{toolresult.TrimService}, Provides: []string{"jev.native"}, Setup: setup,
 }
 
 type policy struct {
@@ -40,7 +40,7 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 	if err != nil {
 		return err
 	}
-	p.LogPruner, _ = h.Service(toolresult.LogService).(toolresult.LogPruner)
+	p.Trim, _ = h.Service(toolresult.TrimService).(toolresult.Trimmer)
 	j := policy{archive: a, policy: p}
 	if err := h.Provide("jev.native", true); err != nil {
 		return err

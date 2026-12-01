@@ -139,14 +139,21 @@ func (x *exchange) proof(o archive.Original) string {
 	return base64.RawURLEncoding.EncodeToString(digest[:])
 }
 
-// Earlier gateways know only plain digest proofs. A locally shortened view
-// therefore restores FULL on downgrade. Bind its exact display on replay, too.
-func displayProof(proof, excerpt string) string {
-	if excerpt == "" {
-		return proof
+// The proof binds the exact original. Persist the selected ranges so replay is
+// deterministic and never calls the model again. Unknown view versions go FULL.
+const trimProofMarker = ".trim1."
+
+func trimExcerpt(proof, text string) string {
+	_, encoded, ok := strings.Cut(proof, trimProofMarker)
+	if !ok || len(encoded) > 2048 {
+		return ""
 	}
-	sum := sha256.Sum256([]byte(excerpt))
-	return proof + ".log1." + base64.RawURLEncoding.EncodeToString(sum[:])
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	var keep []toolresult.LineRange
+	if err != nil || json.Unmarshal(raw, &keep) != nil {
+		return ""
+	}
+	return toolresult.TrimLines(text, keep)
 }
 
 func sameEntry(ctx context.Context, s *archive.Store, session, ref string, original archive.Original) bool {
@@ -214,6 +221,9 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 	var candidates []Candidate
 	var indexes []int
 	var selected []int
+	var trimInputs []toolresult.TrimInput
+	var trimIndexes []int
+	var trimProofs map[int]string
 	var excerpts map[int]string
 	hasTask := strings.TrimSpace(r.task) != ""
 	for i, x := range r.results {
@@ -222,50 +232,42 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 		if (seen && old.Ref == "") || (!seen && !fresh) || policy.excludes(x.tool) {
 			continue
 		}
-		var name string
-		if policy.LogPruner != nil {
-			name = x.qualifiedTool()
-			if toolresult.IsRecovery(name) {
-				continue
-			}
-		}
-		// An existing local view must reproduce the same excerpt. Removing the
-		// plugin, changing its result or rolling the server back restores FULL.
-		priorLog := seen && strings.Contains(old.Proof, ".log1.")
-		localLog := policy.LogPruner != nil && toolresult.IsShell(name) && (!seen || priorLog)
-		if priorLog && !localLog {
+		name := x.qualifiedTool()
+		if toolresult.IsRecovery(name) {
 			continue
 		}
 		o, ok := x.original()
 		if !ok {
 			continue
 		}
-		var excerpt string
-		if localLog {
-			text, ok := logText(o)
-			if !ok {
-				continue
-			}
-			var handled bool
-			excerpt, handled = policy.LogPruner(name, x.args, text)
-			if !handled || excerpt == "" {
-				continue
-			}
-		}
 		if seen {
-			proof := displayProof(x.proof(o), excerpt)
-			if old.Proof != proof || !sameEntry(ctx, store, session, old.Ref, o) {
+			proof, _, shortened := strings.Cut(old.Proof, ".")
+			if proof != x.proof(o) || !sameEntry(ctx, store, session, old.Ref, o) {
 				continue
 			}
-			want[i] = old
-		} else if localLog {
-			selected = append(selected, i)
-		} else {
-			if policy.LogPruner != nil {
-				if text, ok := logText(o); ok && toolresult.Classify(name, x.args, text) != toolresult.Data {
+			if shortened {
+				if policy.Trim == nil {
 					continue
 				}
+				text, ok := logText(o)
+				excerpt := trimExcerpt(old.Proof, text)
+				if !ok || excerpt == "" {
+					continue
+				}
+				if excerpts == nil {
+					excerpts = make(map[int]string)
+				}
+				excerpts[i] = excerpt
 			}
+			want[i] = old
+		} else if policy.Trim != nil {
+			text, ok := logText(o)
+			if !ok || len(text) < 2048 {
+				continue
+			}
+			trimInputs = append(trimInputs, toolresult.TrimInput{Tool: name, Arguments: x.args, Text: text})
+			trimIndexes = append(trimIndexes, i)
+		} else {
 			if tokenCount(o.Text) < policy.MinToolTokens {
 				continue
 			}
@@ -273,18 +275,38 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 			indexes = append(indexes, i)
 		}
 		verified[i] = o
-		if excerpt != "" {
-			if excerpts == nil {
-				excerpts = make(map[int]string)
-			}
-			excerpts[i] = excerpt
-		}
 	}
 	if len(candidates) > 0 {
 		accepted := judge(ctx, r.task, candidates)
 		for j, c := range candidates {
 			if accepted[c.ID] {
 				i := indexes[j]
+				selected = append(selected, i)
+			}
+		}
+	}
+	if len(trimInputs) != 0 {
+		keep := policy.Trim(ctx, r.task, trimInputs)
+		if len(keep) != 0 {
+			trimProofs = make(map[int]string, len(keep))
+			if excerpts == nil {
+				excerpts = make(map[int]string, len(keep))
+			}
+			overhead := len(archive.ToolExcerpt("fp_AAAAAAAAAAAAAAAAAAAAAA", v.tool, ""))
+			for j, input := range trimInputs {
+				ranges := toolresult.ProtectDiagnostics(input.Text, keep[j])
+				if len(ranges) == 0 {
+					continue
+				}
+				excerpt := toolresult.TrimLines(input.Text, ranges)
+				saved := len(input.Text) - len(excerpt) - overhead
+				if excerpt == "" || saved < 256 || saved < len(input.Text)/10 {
+					continue
+				}
+				raw, _ := json.Marshal(ranges)
+				i := trimIndexes[j]
+				trimProofs[i] = trimProofMarker + base64.RawURLEncoding.EncodeToString(raw)
+				excerpts[i] = excerpt
 				selected = append(selected, i)
 			}
 		}
@@ -303,7 +325,7 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 		if confirmed {
 			titles = make(map[string]string, len(selected))
 			for j, i := range selected {
-				want[i].Proof = displayProof(r.results[i].proof(verified[i]), excerpts[i])
+				want[i].Proof = r.results[i].proof(verified[i]) + trimProofs[i]
 				want[i].Ref = refs[j]
 				x := r.results[i]
 				title := preview(x, "", policy.MaxHeadChars)
@@ -327,7 +349,7 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 		}
 		var text string
 		if excerpt := excerpts[i]; excerpt != "" {
-			text = archive.LogView(row.Ref, v.tool, excerpt)
+			text = archive.ToolExcerpt(row.Ref, v.tool, excerpt)
 		} else {
 			text = pointer(row.Ref, v.tool, preview(r.results[i], verified[i].Text, policy.MaxHeadChars))
 		}

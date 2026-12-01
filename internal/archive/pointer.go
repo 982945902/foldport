@@ -7,15 +7,14 @@ import (
 
 const ToolHeader = "[Foldport archived tool output: "
 
-const logLabel = "[Pruned build/test log]\n"
+const (
+	logLabel  = "[Pruned build/test log]\n" // Recognize pointers emitted by older versions.
+	trimLabel = "[Trimmed tool output; source line ranges may be omitted]\n"
+)
 
-// LogView retains diagnostic lines inline. The ref addresses the complete original.
-func LogView(ref, tool, excerpt string) string {
-	header := ToolHeader + ref + "]\n"
-	if tool != "" {
-		header += tool + `({"ref":"` + ref + `"})` + "\n"
-	}
-	return header + logLabel + excerpt
+// ToolExcerpt displays selected source lines beside a reference to the exact original.
+func ToolExcerpt(ref, tool, excerpt string) string {
+	return ToolHeader + ref + "]\n" + tool + `({"ref":"` + ref + `"})` + "\n" + trimLabel + excerpt
 }
 
 var retrievalFunction = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -40,5 +39,5 @@ func IsToolPointer(text string) bool {
 	}
 	line, preview, more := strings.Cut(rest, "\n")
 	tool, ok := strings.CutSuffix(line, `({"ref":"`+ref+`"})`)
-	return ok && retrievalFunction.MatchString(tool) && (!more || strings.HasPrefix(preview, logLabel) || preview != "" && !strings.ContainsRune(preview, '\n'))
+	return ok && retrievalFunction.MatchString(tool) && (!more || strings.HasPrefix(preview, trimLabel) || strings.HasPrefix(preview, logLabel) || preview != "" && !strings.ContainsRune(preview, '\n'))
 }

@@ -7,25 +7,17 @@ import (
 	"slices"
 	"unicode/utf8"
 
-	"foldport/internal/archive"
 	"foldport/internal/pluginrt"
 	"foldport/internal/projection"
 	"foldport/internal/scoped"
-	"foldport/internal/toolresult"
 	"foldport/internal/workflow"
 )
 
-var Plugin = pluginrt.Plugin{ID: "compress", API: pluginrt.APIVersion, Requires: []string{scoped.Service}, Optional: []string{toolresult.LogService}, Setup: func(h pluginrt.Host, raw json.RawMessage) error {
-	logs, _ := h.Service(toolresult.LogService).(toolresult.LogPruner)
-	policy := excerptPolicy{logs: logs}
-	return projection.RegisterOperation(h, raw, pluginrt.Kernel{Name: "excerpt.compress", Description: "Shorten archived function_call_output strings. Optional indices (input array positions) and refs select matching outputs, default all. min_bytes (default 4096, positive) is the original size threshold. max_bytes (default 1536, minimum 256) includes the reference. strategy defaults to auto: json samples records from a collection, diff keeps paths, hunks and changes, log keeps diagnostic and unusual line patterns, and text keeps the beginning and end. Unrecognized content uses text. Retrieve the ref for the exact original.", ReadsTurn: true, Run: policy.compress})
+var Plugin = pluginrt.Plugin{ID: "compress", API: pluginrt.APIVersion, Requires: []string{scoped.Service}, Setup: func(h pluginrt.Host, raw json.RawMessage) error {
+	return projection.RegisterOperation(h, raw, pluginrt.Kernel{Name: "excerpt.compress", Description: "Shorten archived function_call_output strings. Optional indices (input array positions) and refs select matching outputs, default all. min_bytes (default 4096, positive) is the original size threshold. max_bytes (default 1536, minimum 256) includes the reference. strategy defaults to auto: json samples records from a collection, diff keeps paths, hunks and changes, log keeps diagnostic and unusual line patterns, and text keeps the beginning and end. Unrecognized content uses text. Retrieve the ref for the exact original.", ReadsTurn: true, Run: compress})
 }}
 
-type excerptPolicy struct {
-	logs toolresult.LogPruner
-}
-
-func (p excerptPolicy) compress(ctx context.Context, c *pluginrt.Call, raw json.RawMessage, _ workflow.Inputs) (json.RawMessage, error) {
+func compress(ctx context.Context, c *pluginrt.Call, raw json.RawMessage, _ workflow.Inputs) (json.RawMessage, error) {
 	a := struct {
 		Indices  []int    `json:"indices"`
 		Refs     []string `json:"refs"`
@@ -54,11 +46,7 @@ func (p excerptPolicy) compress(ctx context.Context, c *pluginrt.Call, raw json.
 		return nil, err
 	}
 	r := projection.Result{Operation: "compress"}
-	outputs := t.Tools
-	if p.logs != nil {
-		outputs = t.NamedTools
-	}
-	for s := range outputs {
+	for s := range t.Tools {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -68,22 +56,7 @@ func (p excerptPolicy) compress(ctx context.Context, c *pluginrt.Call, raw json.
 		if (a.Indices != nil || a.Refs != nil) && !slices.Contains(a.Indices, s.Index) && !slices.Contains(a.Refs, s.Ref) {
 			continue
 		}
-		var text string
-		if p.logs != nil && toolresult.IsShell(s.Name) {
-			kept, handled := p.logs(s.Name, s.Arguments, s.Text)
-			if !handled || kept == "" {
-				continue
-			}
-			text = archive.LogView(s.Ref, "", kept)
-			if len(text) > a.MaxBytes {
-				continue
-			}
-		} else {
-			if p.logs != nil && toolresult.Classify(s.Name, s.Arguments, s.Text) != toolresult.Data {
-				continue
-			}
-			text = shorten(s.Text, s.Ref, a.MaxBytes, a.Strategy)
-		}
+		text := shorten(s.Text, s.Ref, a.MaxBytes, a.Strategy)
 		if len(text) < len(s.Text) {
 			r.Replacements = append(r.Replacements, projection.Replacement{Index: s.Index, Ref: s.Ref, Text: text})
 		}
