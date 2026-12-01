@@ -262,7 +262,7 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 			want[i] = old
 		} else if policy.Trim != nil {
 			text, ok := logText(o)
-			if !ok || len(text) < 2048 {
+			if !ok || len(text) <= toolresult.TrimByteThreshold {
 				continue
 			}
 			trimInputs = append(trimInputs, toolresult.TrimInput{Tool: name, Arguments: x.args, Text: text})

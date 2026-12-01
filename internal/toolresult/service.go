@@ -4,6 +4,9 @@ import "context"
 
 const TrimService = "tool.output_trim"
 
+// TrimByteThreshold is the largest result that skips model classification by size.
+const TrimByteThreshold = 512
+
 // QuietService selects receipt-aware history accounting and protects recovery outputs.
 const QuietService = "history.quiet_receipts"
 

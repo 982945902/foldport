@@ -69,7 +69,7 @@ func trim(ctx context.Context, cfg config, key, task string, candidates []toolre
 		if len(items) == 4 {
 			break
 		}
-		if len(c.Text) < 2048 || len(c.Text) > remaining || strings.Count(c.Text, "\n") < 15 {
+		if len(c.Text) <= toolresult.TrimByteThreshold || len(c.Text) > remaining || strings.Count(c.Text, "\n") < 15 {
 			continue
 		}
 		items = append(items, item{i + 1, c.Tool, prefix(c.Arguments, 768), strings.Split(strings.TrimSuffix(c.Text, "\n"), "\n")})
