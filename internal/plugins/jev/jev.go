@@ -172,7 +172,7 @@ func (j policy) prepare(ctx context.Context, c *pluginrt.Call, _ json.RawMessage
 	return json.Marshal(d)
 }
 
-func render(_ context.Context, c *pluginrt.Call, _ json.RawMessage, _ workflow.Inputs) (json.RawMessage, error) {
+func render(ctx context.Context, c *pluginrt.Call, _ json.RawMessage, _ workflow.Inputs) (json.RawMessage, error) {
 	f, err := frame.From(c)
 	if err != nil {
 		return nil, err
@@ -181,7 +181,7 @@ func render(_ context.Context, c *pluginrt.Call, _ json.RawMessage, _ workflow.I
 	if !ok || !p.decision.Armed {
 		return nil, errors.New("jev.render requires an armed jev.prepare")
 	}
-	body, err := p.views.Render(f.Body)
+	body, err := p.views.Render(ctx, f.Body)
 	if err != nil {
 		return nil, err
 	}

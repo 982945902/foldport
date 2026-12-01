@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"foldport/internal/archive"
+	"foldport/internal/promptstats"
 	"foldport/internal/toolresult"
 )
 
@@ -339,7 +340,7 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 
 // Render checks each surviving pair again. A projection may have removed
 // whole turns or moved item offsets; it is not authority to edit new outputs.
-func (v Views) Render(body []byte) ([]byte, error) {
+func (v Views) Render(ctx context.Context, body []byte) ([]byte, error) {
 	if len(v.byID) == 0 {
 		return body, nil
 	}
@@ -351,6 +352,7 @@ func (v Views) Render(body []byte) ([]byte, error) {
 		return body, nil
 	}
 	var out bytes.Buffer
+	trace := promptstats.From(ctx)
 	last := 0
 	for _, x := range r.results {
 		repl, allowed := v.byID[x.id]
@@ -363,6 +365,9 @@ func (v Views) Render(body []byte) ([]byte, error) {
 		}
 		out.Write(body[last:x.output.at])
 		out.Write(repl.value)
+		if trace != nil {
+			trace.RecordPointer(x.id, x.output.data, repl.value)
+		}
 		last = x.output.at + len(x.output.data)
 	}
 	if last == 0 {

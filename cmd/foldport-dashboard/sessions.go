@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -20,7 +21,7 @@ import (
 	"sync"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
+	"foldport/internal/promptstats"
 )
 
 type dashboard struct {
@@ -42,17 +43,18 @@ type overview struct {
 }
 
 type session struct {
-	Key     string `json:"key"`
-	ID      string `json:"id,omitempty"`
-	Title   string `json:"title,omitempty"`
-	Project string `json:"project,omitempty"`
-	Group   string `json:"group"`
-	Profile string `json:"profile,omitempty"`
-	PID     int    `json:"pid,omitempty"`
-	Model   string `json:"model,omitempty"`
-	Native  int    `json:"native"`
-	Archive bool   `json:"archive"`
-	OMP     bool   `json:"omp"`
+	Key         string `json:"key"`
+	ID          string `json:"id,omitempty"`
+	Title       string `json:"title,omitempty"`
+	Project     string `json:"project,omitempty"`
+	Group       string `json:"group"`
+	Profile     string `json:"profile,omitempty"`
+	PID         int    `json:"pid,omitempty"`
+	Model       string `json:"model,omitempty"`
+	Native      int    `json:"native"`
+	Archive     bool   `json:"archive"`
+	OMP         bool   `json:"omp"`
+	SavedTokens *int64 `json:"savedTokens,omitempty"`
 }
 
 const snapshotInterval = 15 * time.Second
@@ -193,6 +195,12 @@ func (d *dashboard) collect(byKey map[string]*session, bindingsReady bool, previ
 			}
 		}
 	}
+	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	metricsErr := d.readPromptTotals(readCtx, byKey)
+	cancel()
+	if metricsErr != nil && !errors.Is(metricsErr, os.ErrNotExist) {
+		log.Printf("dashboard prompt totals: %v", metricsErr)
+	}
 	if d.omp != "" {
 		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		err := ompMetadata(readCtx, d.omp, byKey)
@@ -265,6 +273,44 @@ func openReader(path string) (*sql.DB, error) {
 	}
 	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro&_query_only=on&_busy_timeout=1500"}
 	return sql.Open("sqlite3", u.String())
+}
+
+func (d *dashboard) openPromptMetrics() (*sql.DB, error) {
+	path := filepath.Join(d.state, promptstats.Filename)
+	if _, err := os.Stat(path); err != nil {
+		return nil, err
+	}
+	return openReader(path)
+}
+
+func (d *dashboard) readPromptTotals(ctx context.Context, byKey map[string]*session) error {
+	db, err := d.openPromptMetrics()
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	rows, err := db.QueryContext(ctx, `SELECT storage_group, session, total_saved_tokens FROM prompt_metrics`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var group, id string
+		var total int64
+		if err := rows.Scan(&group, &id, &total); err != nil {
+			return err
+		}
+		key := sessionKey(id)
+		s := byKey[key]
+		if s == nil {
+			s = &session{Key: key, Group: group}
+			byKey[key] = s
+		}
+		if s.Group == group {
+			s.ID, s.SavedTokens = id, &total
+		}
+	}
+	return rows.Err()
 }
 
 func archiveSessions(ctx context.Context, path, group string, byKey map[string]*session) error {

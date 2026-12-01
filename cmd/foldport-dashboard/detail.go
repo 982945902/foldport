@@ -3,11 +3,16 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
+	"os"
 	"path/filepath"
 	"regexp"
 	"time"
+
+	"foldport/internal/promptstats"
 )
 
 type fold struct {
@@ -20,13 +25,21 @@ type fold struct {
 }
 
 type detail struct {
-	ArchiveEntries int64  `json:"archiveEntries"`
-	ImportedViews  int64  `json:"importedViews"`
-	Checkpoints    int64  `json:"checkpoints"`
-	JevFull        int64  `json:"jevFull"`
-	JevPointer     int64  `json:"jevPointer"`
-	Native         []fold `json:"native"`
-	Imported       []fold `json:"imported"`
+	ArchiveEntries int64          `json:"archiveEntries"`
+	ImportedViews  int64          `json:"importedViews"`
+	Checkpoints    int64          `json:"checkpoints"`
+	JevFull        int64          `json:"jevFull"`
+	JevPointer     int64          `json:"jevPointer"`
+	Native         []fold         `json:"native"`
+	Imported       []fold         `json:"imported"`
+	Context        *promptContext `json:"context,omitempty"`
+}
+
+type promptContext struct {
+	promptstats.Snapshot
+	FirstAt          time.Time `json:"firstAt"`
+	Requests         int64     `json:"requests"`
+	TotalSavedTokens int64     `json:"totalSavedTokens"`
 }
 
 var storageGroup = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
@@ -46,7 +59,37 @@ func (d *dashboard) serveDetail(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if s.ID != "" {
+		metrics, err := d.readPromptContext(r.Context(), s.Group, s.ID)
+		if err == nil {
+			out.Context = metrics
+		} else if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, sql.ErrNoRows) {
+			log.Printf("dashboard prompt context: %v", err)
+		}
+	}
 	writeJSON(w, out)
+}
+
+func (d *dashboard) readPromptContext(ctx context.Context, group, id string) (*promptContext, error) {
+	db, err := d.openPromptMetrics()
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	var out promptContext
+	var firstAt int64
+	var body []byte
+	err = db.QueryRowContext(ctx, `SELECT first_at, requests, total_saved_tokens, snapshot
+		FROM prompt_metrics WHERE storage_group=? AND session=?`, group, id).
+		Scan(&firstAt, &out.Requests, &out.TotalSavedTokens, &body)
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(body, &out.Snapshot); err != nil {
+		return nil, err
+	}
+	out.FirstAt = time.Unix(0, firstAt).UTC()
+	return &out, nil
 }
 
 func readDetail(ctx context.Context, path, id string, out *detail) error {

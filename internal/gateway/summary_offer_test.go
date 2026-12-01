@@ -1,6 +1,7 @@
 package gateway_test
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 
 	"foldport/internal/gateway"
 	"foldport/internal/plugins"
+	"foldport/internal/promptstats"
 )
 
 func TestSummaryOfferProtocol(t *testing.T) {
@@ -149,9 +151,41 @@ func TestSummaryOfferProtocol(t *testing.T) {
 	if !strings.Contains(projected, summary) || strings.Contains(projected, oldLeft) || !strings.Contains(projected, "protected boundary") {
 		t.Fatal("summary did not replay while preserving the user boundary")
 	}
+	request("/v1/responses", session, input)
+	db, err := sql.Open("sqlite3", filepath.Join(state, promptstats.Filename)+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	readMetrics := func() (promptstats.Snapshot, int, int) {
+		t.Helper()
+		var raw []byte
+		var requests, total int
+		if err := db.QueryRow(`SELECT requests,total_saved_tokens,snapshot FROM prompt_metrics WHERE session=?`, session).Scan(&requests, &total, &raw); err != nil {
+			t.Fatal(err)
+		}
+		var s promptstats.Snapshot
+		if err := json.Unmarshal(raw, &s); err != nil {
+			t.Fatal(err)
+		}
+		return s, requests, total
+	}
+	sample, requests, accumulated := readMetrics()
+	var partsTotal int
+	for _, tokens := range sample.Parts {
+		partsTotal += tokens
+	}
+	if requests != 5 || sample.FoldTokens <= 0 || sample.SavedTokens != sample.FoldTokens || accumulated != 2*sample.SavedTokens ||
+		sample.Parts["summaries"] <= 0 || sample.Parts["dialogue"] <= 0 || sample.SentTokens != partsTotal || sample.InputTokens <= sample.SentTokens {
+		t.Fatalf("two forwarded folds were not attributed: %+v, requests=%d total=%d", sample, requests, accumulated)
+	}
 	cold := request("/v1/responses", session, body(both, "small", "small"))
 	if strings.Contains(cold, `"name":"compress"`) || strings.Contains(cold, `"name":"foldport_submit_summary"`) {
 		t.Fatal("compression tool was visible without offers")
+	}
+	sample, requests, total := readMetrics()
+	if requests != 6 || sample.SavedTokens != 0 || sample.Parts["summaries"] != 0 || total != accumulated {
+		t.Fatalf("archived but absent fold counted against the cold request: %+v, requests=%d total=%d", sample, requests, total)
 	}
 	if stale := submit(session, id1)[0]; stale.Ref != "" || !strings.Contains(stale.Error, "no longer active") {
 		t.Fatalf("withdrawn offer accepted: %+v", stale)

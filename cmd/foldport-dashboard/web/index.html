@@ -79,7 +79,7 @@
         </div>
         <div class="table-scroll" role="region" tabindex="0" aria-labelledby="sessions-title">
           <table class="sessions">
-            <thead><tr><th scope="col">会话</th><th scope="col">状态</th><th scope="col">存储组 / Profile</th><th scope="col" class="numeric">原生折叠</th></tr></thead>
+            <thead><tr><th scope="col">会话</th><th scope="col">状态</th><th scope="col">存储组 / Profile</th><th scope="col" class="numeric">原生折叠</th><th scope="col" class="numeric">累计净省 Token<br>（估算）</th></tr></thead>
             <tbody id="sessions"></tbody>
           </table>
         </div>
@@ -88,7 +88,7 @@
       </section>
       <section class="panel details" aria-labelledby="detail-title">
         <header class="panel-head"><h2 id="detail-title">上下文详情</h2><span id="detail-group" class="group" hidden></span></header>
-        <p id="detail-message" class="empty" role="status">选择一个会话查看压缩数据。</p>
+        <p id="detail-message" class="empty" role="status">选择一个会话查看上下文与归档数据。</p>
         <div id="detail" hidden>
           <div class="session-summary"><h3 id="detail-name"></h3><p id="detail-id" class="mono"></p><p id="detail-route" class="meta"></p></div>
           <form id="session-settings" class="profile-settings" action="/api/profiles" method="post" aria-labelledby="session-settings-title">
@@ -97,6 +97,35 @@
             <p id="session-profile-info" class="meta"></p>
             <p id="session-profile-status" class="meta" role="status"></p>
           </form>
+          <section class="context" aria-labelledby="context-title">
+            <h3 id="context-title">上下文用量</h3>
+            <p id="context-empty" class="meta">暂无已完成的 Responses 请求用量记录。</p>
+            <div id="context-stats" hidden>
+              <p class="meta">Token 数为代理估算。累计仅包含开始记录后已完成的请求，计费用量以服务商数据为准。</p>
+              <dl class="detail-metrics" aria-label="会话累计用量">
+                <div><dt>累计净省 Token</dt><dd id="context-total-saved"></dd></div>
+                <div><dt>已记录的完成请求</dt><dd id="context-requests"></dd></div>
+              </dl>
+              <p class="meta">首条记录的转发时间 <span id="context-first-at"></span></p>
+              <h4>最近一次已完成的 Responses 请求</h4>
+              <p class="meta">转发于 <span id="context-at"></span> · 模型 <span id="context-model"></span></p>
+              <dl class="detail-metrics" aria-label="最近请求用量与节省">
+                <div><dt>处理前 Token</dt><dd id="context-input"></dd></div>
+                <div><dt>发往模型 Token</dt><dd id="context-sent"></dd></div>
+                <div><dt>Foldport 采用的窗口</dt><dd id="context-window"></dd></div>
+                <div><dt>该请求净省 Token</dt><dd id="context-saved"></dd></div>
+                <div><dt>历史折叠贡献</dt><dd id="context-fold"></dd></div>
+                <div><dt>指针替换贡献</dt><dd id="context-pointer"></dd></div>
+              </dl>
+              <p class="meta">节省量来自历史折叠与指针替换。处理前后也可能有工具定义或提示变动。图片与文件仅计可见文本。</p>
+              <figure class="context-composition">
+                <figcaption>发往模型的上下文构成</figcaption>
+                <p id="context-parts-empty" class="meta" hidden></p>
+                <div id="context-bar" class="context-bar" aria-hidden="true"></div>
+                <dl id="context-parts" class="context-parts" aria-label="按类别统计的 Token 数和占比"></dl>
+              </figure>
+            </div>
+          </section>
           <dl class="detail-metrics" aria-label="会话归档统计">
             <div><dt>归档记录</dt><dd id="entry-count">—</dd></div>
             <div><dt>Jev 全文 / 引用</dt><dd id="jev-count">—</dd></div>
@@ -114,7 +143,7 @@
         </div>
       </section>
     </div>
-    <footer class="footnote">OMP 运行中指本机进程持有会话文件。字节对比来自已归档压缩块，实时模型窗口和逐请求压缩率暂无记录。</footer>
+    <footer class="footnote">OMP 运行中指本机进程持有会话文件。字节对比来自已归档压缩块。</footer>
   </main>
 </body>
 </html>

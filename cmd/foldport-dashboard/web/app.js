@@ -1,7 +1,13 @@
 const $ = id => document.getElementById(id);
 const numbers = new Intl.NumberFormat('zh-CN');
 const percentages = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 1 });
+const savings = new Intl.NumberFormat('zh-CN', { signDisplay: 'exceptZero' });
 const time = new Intl.DateTimeFormat('zh-CN', { timeStyle: 'medium' });
+const contextDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'medium' });
+const contextParts = [
+  ['instructions', '指令'], ['tools', '工具定义'], ['dialogue', '对话'], ['toolResults', '工具结果'],
+  ['summaries', '历史摘要'], ['pointers', '归档指针'], ['other', '其他'],
+];
 const pageSize = 18;
 const profileLabels = new Map([
   ['migrated', 'migrated · 模型调用 compress'], ['summary', 'summary · 后台自动摘要'],
@@ -32,6 +38,10 @@ function bytes(size) {
   const exponent = Math.min(3, Math.floor(Math.log(size) / Math.log(1024)));
   const units = ['B', 'KiB', 'MiB', 'GiB'];
   return `${numbers.format(Math.round(size / 1024 ** exponent * 10) / 10)} ${units[exponent]}`;
+}
+
+function contextTokens(value, signed = false) {
+  return Number.isFinite(value) ? (signed ? savings : numbers).format(value) : '未记录';
 }
 
 const labels = { open: '运行中', closed: '未打开', bound: '已记录', unknown: '未观测' };
@@ -402,7 +412,8 @@ function renderTable() {
     const route = element('td', session.group);
     const [profile, source] = sessionProfile(session);
     if (profile) route.append(element('div', `${profile} · ${source}`, 'meta'));
-    tr.append(name, statusCell, route, element('td', numbers.format(session.native), 'numeric'));
+    tr.append(name, statusCell, route, element('td', numbers.format(session.native), 'numeric'),
+      element('td', contextTokens(session.savedTokens, true), 'numeric'));
     return tr;
   }));
   if (focused) [...body.querySelectorAll('button')].find(button => button.dataset.key === focused)?.focus({ preventScroll: true });
@@ -425,6 +436,62 @@ function selectSession(key) {
   void loadDetail();
 }
 
+function renderContextTime(id, value) {
+  const date = value ? new Date(value) : null;
+  if (!date || Number.isNaN(date.valueOf())) {
+    text(id, '未记录');
+    return;
+  }
+  const stamp = element('time', contextDate.format(date));
+  stamp.dateTime = value;
+  $(id).replaceChildren(stamp);
+}
+
+function renderContext(context) {
+  $('context-empty').hidden = Boolean(context);
+  $('context-stats').hidden = !context;
+  if (!context) return;
+  text('context-total-saved', contextTokens(context.totalSavedTokens, true));
+  text('context-requests', contextTokens(context.requests));
+  renderContextTime('context-first-at', context.firstAt);
+  renderContextTime('context-at', context.at);
+  text('context-model', context.model || '未记录');
+  text('context-input', contextTokens(context.inputTokens));
+  text('context-sent', contextTokens(context.sentTokens));
+  text('context-window', contextTokens(context.window > 0 ? context.window : null));
+  text('context-saved', contextTokens(context.savedTokens, true));
+  text('context-fold', contextTokens(context.foldTokens, true));
+  text('context-pointer', contextTokens(context.pointerTokens, true));
+
+  const parts = contextParts.map(([key, label]) => [key, label, context.parts?.[key] ?? 0]);
+  const total = parts.reduce((sum, [, , tokens]) => sum + tokens, 0);
+  const bar = $('context-bar');
+  const legend = $('context-parts');
+  const empty = $('context-parts-empty');
+  bar.hidden = !total;
+  legend.hidden = !context.parts;
+  empty.hidden = Boolean(total);
+  empty.textContent = context.parts ? '各类别合计为 0 Token。' : '未记录上下文构成。';
+  bar.replaceChildren(...parts.filter(([, , tokens]) => tokens > 0).map(([key, , tokens]) => {
+    const segment = document.createElement('span');
+    segment.dataset.part = key;
+    segment.style.flexGrow = tokens;
+    return segment;
+  }));
+  legend.replaceChildren(...(context.parts ? parts.map(([key, label, tokens]) => {
+    const row = document.createElement('div');
+    const term = element('dt', label);
+    const swatch = element('span', '', 'context-swatch');
+    swatch.dataset.part = key;
+    swatch.setAttribute('aria-hidden', 'true');
+    term.prepend(swatch);
+    const share = total ? tokens / total : 0;
+    const percentage = share > 0 && share < 0.001 ? '<0.1%' : percentages.format(share);
+    row.append(term, element('dd', `${numbers.format(tokens)} Token${total ? ` · ${percentage}` : ''}`));
+    return row;
+  }) : []));
+}
+
 function renderDetail(session, detail) {
   $('detail-message').hidden = true;
   $('detail-group').hidden = false;
@@ -434,6 +501,7 @@ function renderDetail(session, detail) {
   text('detail-id', session.id || `绑定键 ${session.key}`);
   text('detail-route', [labels[status(session)], session.pid && `PID ${session.pid}`,
     session.model && `最近路由 ${session.model}`, session.project].filter(Boolean).join(' · '));
+  renderContext(detail.context);
   text('entry-count', numbers.format(detail.archiveEntries));
   text('jev-count', `${numbers.format(detail.jevFull)} / ${numbers.format(detail.jevPointer)}`);
   text('bili-count', numbers.format(detail.importedViews));
@@ -484,7 +552,7 @@ async function loadDetail() {
     $('detail').hidden = true;
     $('detail-group').hidden = true;
     $('detail-message').hidden = false;
-    text('detail-message', session ? '正在读取压缩数据…' : '选择一个会话查看压缩数据。');
+    text('detail-message', session ? '正在读取会话详情…' : '选择一个会话查看上下文与归档数据。');
   }
   if (!session) return;
   const request = new AbortController();

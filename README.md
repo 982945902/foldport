@@ -88,6 +88,8 @@ Foldport 在实际启动后台摘要的 Responses 响应中发送 `X-Foldport-Su
 
 两种模式优先使用 OMP 报告的模型窗口。未收到窗口时使用 Responses 的 `context_tokens`，默认为 131,072。token 计量是本地估算，图片和文件的传输载荷不计入文本量。
 
+Dashboard 记录经 Responses 工作流完成的请求。会话详情展示最近请求的转发时间、模型、处理前后的文本 token 估算和发出上下文构成。每轮只归因于最终请求中仍生效的历史摘要和工具结果指针。列表的累计值是开始采样后各轮节省量之和。`prompt-metrics.sqlite` 保存每个存储组和会话的累计值与最新快照，记录包含计数和请求元数据。供应商用量与费用有各自口径。
+
 顶层 `sqlite` 以存储组名为键。`synchronous` 支持 `FULL`（默认）和 `NORMAL`。随仓配置的 `scratch` 使用 `NORMAL`，`work` 使用 `FULL`。在 WAL 模式下，`NORMAL` 保持数据库一致性，但断电或系统崩溃可能回滚最近的已提交事务。可选的 `cache_kib` 按连接设置页缓存，`0` 沿用 SQLite 默认值。两组继续使用现有的保留策略。
 
 用 Go 1.27 或更新版本构建时，Responses 的字段扫描通过 `encoding/json/jsontext` 读取原始字节。Go 1.23 至 1.26 使用原有扫描器。

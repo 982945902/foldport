@@ -1,0 +1,35 @@
+package responses
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+
+	"foldport/internal/promptstats"
+)
+
+func TestPromptSnapshotOnlyCountsSurvivingReplacements(t *testing.T) {
+	const summary = `{"role":"assistant","content":"[Foldport history fold: fp_AAAAAAAAAAAAAAAAAAAAAA]\nThe prior decision."}`
+	const expanded = `{"role":"assistant","content":"[Foldport history fold: fp_BAAAAAAAAAAAAAAAAAAAAA]\nAlready expanded."}`
+	const pointer = `"[Foldport archived tool output: fp_AAAAAAAAAAAAAAAAAAAAAA]\nfoldport_retrieve({\"ref\":\"fp_AAAAAAAAAAAAAAAAAAAAAA\"})"`
+	const result = `{"type":"function_call_output","call_id":"visible","output":%s}`
+	original := []byte(fmt.Sprintf(`%q`, strings.Repeat("a verbose result ", 128)))
+	originalMessage := []byte(fmt.Sprintf(`{"role":"assistant","content":%q}`, strings.Repeat("historical text ", 128)))
+	media := fmt.Sprintf(`{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,%s"}]}`, strings.Repeat("abcdef", 4096))
+	before := fmt.Appendf(nil, `{"model":"example","instructions":"Use tools.","tools":[{"name":"read"}],"input":[%s,%s,%s]}`, originalMessage, fmt.Sprintf(result, original), media)
+	after := fmt.Appendf(nil, `{"model":"example","instructions":"Use tools.","tools":[{"name":"read"}],"input":[%s,%s,%s]}`, summary, fmt.Sprintf(result, pointer), media)
+	_, trace := promptstats.WithTrace(context.Background())
+	trace.RecordHistory(promptstats.Weight(originalMessage), []byte(summary))
+	trace.RecordHistory(promptstats.Weight(originalMessage), []byte(expanded))
+	trace.RecordPointer("visible", original, []byte(pointer))
+	trace.RecordPointer("removed", original, []byte(pointer))
+	s := snapshotPrompt(before, after, 4096, trace)
+	if s.Model != "example" || s.Window != 4096 || s.Parts["pointers"] == 0 || s.Parts["summaries"] == 0 || s.Parts["dialogue"] > 50 {
+		t.Fatalf("unexpected composition: %+v", s)
+	}
+	if s.FoldTokens != promptstats.Tokens(promptstats.Weight(originalMessage)-promptstats.Weight([]byte(summary))) ||
+		s.PointerTokens != promptstats.Tokens(promptstats.Weight(original)-promptstats.Weight([]byte(pointer))) {
+		t.Fatalf("invisible replacements affected savings: %+v", s)
+	}
+}

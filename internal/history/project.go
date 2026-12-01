@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"foldport/internal/archive"
+	"foldport/internal/promptstats"
 	"foldport/internal/toolresult"
 )
 
@@ -125,6 +126,7 @@ func project(ctx context.Context, store *archive.Store, session string, ttl time
 		return nil, err
 	}
 	var out bytes.Buffer
+	trace := promptstats.From(ctx)
 	last := 0
 	for i, b := range blocks {
 		if err := ctx.Err(); err != nil {
@@ -135,6 +137,7 @@ func project(ctx context.Context, store *archive.Store, session string, ttl time
 		if msg != nil {
 			out.Write(body[last:lo])
 			out.Write(msg)
+			measureHistory(trace, body, items[b.first:b.past], msg)
 			last = hi
 		}
 	}

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"foldport/internal/archive"
+	"foldport/internal/promptstats"
 	"foldport/internal/textunit"
 	"foldport/internal/toolresult"
 )
@@ -364,6 +365,7 @@ func renderAuthored(ctx context.Context, body []byte, items []item, views []arch
 	}
 	var out bytes.Buffer
 	var hint strings.Builder
+	trace := promptstats.From(ctx)
 	j, last, removed := 0, 0, 0
 	for i := 0; i < len(offers) || j < len(views); {
 		if err := ctx.Err(); err != nil {
@@ -373,7 +375,9 @@ func renderAuthored(ctx context.Context, body []byte, items []item, views []arch
 			v := views[j]
 			lo, hi := items[v.First].start, items[v.Past-1].end
 			out.Write(body[last:lo])
-			out.Write(authoredMessage(v.Ref, v.Topic, v.Summary))
+			msg := authoredMessage(v.Ref, v.Topic, v.Summary)
+			out.Write(msg)
+			measureHistory(trace, body, items[v.First:v.Past], msg)
 			last = hi
 			removed += v.Past - v.First - 1
 			j++
@@ -416,6 +420,17 @@ func renderAuthored(ctx context.Context, body []byte, items []item, views []arch
 	}
 	out.Write(body[last:])
 	return out.Bytes(), nil
+}
+
+func measureHistory(trace *promptstats.Trace, body []byte, items []item, summary []byte) {
+	if trace == nil {
+		return
+	}
+	var before int
+	for _, item := range items {
+		before += promptstats.Weight(body[item.start:item.end])
+	}
+	trace.RecordHistory(before, summary)
 }
 
 func authoredMessage(ref, topic, summary string) []byte {

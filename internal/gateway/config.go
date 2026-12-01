@@ -16,6 +16,7 @@ import (
 	"foldport/internal/external"
 	"foldport/internal/frame"
 	"foldport/internal/pluginrt"
+	"foldport/internal/promptstats"
 	"foldport/internal/storagecfg"
 )
 
@@ -55,6 +56,7 @@ func NewRelay(address string) (*httputil.ReverseProxy, error) {
 		ModifyResponse: func(r *http.Response) error {
 			r.Header.Del(frame.SummaryStatusHeader)
 			r.Header.Del("X-Foldport-Ticket")
+			promptstats.ObserveResponse(r)
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {

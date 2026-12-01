@@ -4,17 +4,21 @@ package responses
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"foldport/internal/frame"
 	"foldport/internal/ompwire"
 	"foldport/internal/pluginrt"
+	"foldport/internal/promptstats"
 )
 
 var Plugin = pluginrt.Plugin{ID: "responses", API: pluginrt.APIVersion, Setup: setup}
@@ -23,6 +27,7 @@ type handler struct {
 	route         pluginrt.Route
 	contextTokens int
 	maxBodyBytes  int64
+	metrics       *promptstats.Store
 }
 
 func setup(h pluginrt.Host, raw json.RawMessage) error {
@@ -36,8 +41,17 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 	if cfg.ContextTokens <= 0 || cfg.MaxBodyBytes <= 0 {
 		return errors.New("responses requires positive context_tokens and max_body_bytes")
 	}
+	shared, err := h.Shared("responses.promptstats", func() (io.Closer, error) {
+		return promptstats.Open(filepath.Join(h.StateDir(), promptstats.Filename))
+	})
+	var metrics *promptstats.Store
+	if err != nil {
+		log.Printf("context metrics unavailable: %v", err)
+	} else {
+		metrics = shared.(*promptstats.Store)
+	}
 	return h.Endpoint("responses", func(route pluginrt.Route) (http.Handler, error) {
-		return &handler{route, cfg.ContextTokens, cfg.MaxBodyBytes}, nil
+		return &handler{route, cfg.ContextTokens, cfg.MaxBodyBytes, metrics}, nil
 	})
 }
 
@@ -58,11 +72,16 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	call := pluginrt.FromContext(ctx)
+	window := h.contextTokens
+	var trace *promptstats.Trace
+	original := body
+	if h.metrics != nil && !stateless && call != nil && call.Session != "" {
+		ctx, trace = promptstats.WithTrace(ctx)
+	}
 	offers := false
 	if !stateless && h.route.Workflow != "" {
-		call := pluginrt.FromContext(ctx)
 		host.Attach(call)
-		window := h.contextTokens
 		if host.Owns(r.Header, call.Session) {
 			if n, err := strconv.ParseInt(r.Header.Get("X-Foldport-Context-Tokens"), 10, 32); err == nil && n > 0 {
 				window = int(n)
@@ -74,6 +93,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_, err = h.route.Profile.Invoke(ctx, call, h.route.Workflow, nil, nil)
 			if err != nil && ctx.Err() == nil && f.Recover != nil && f.Recover(ctx, err) {
 				f.HistoryOffers = false
+				if trace != nil {
+					*trace = promptstats.Trace{}
+				}
 				err = nil
 			}
 		}()
@@ -111,7 +133,20 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for _, k := range [...]string{"Content-Length", "Content-Encoding", "Content-MD5", "Content-Digest", "Digest"} {
 		r.Header.Del(k)
 	}
-	h.route.Relay.ServeHTTP(w, r)
+	if trace == nil {
+		h.route.Relay.ServeHTTP(w, r)
+		return
+	}
+	snapshot := snapshotPrompt(original, body, window, trace)
+	ctx, completion := promptstats.WithCompletion(ctx)
+	h.route.Relay.ServeHTTP(w, r.WithContext(ctx))
+	if completion.Successful() {
+		storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		if err := h.metrics.Record(storeCtx, call.Group, call.Session, snapshot); err != nil {
+			log.Printf("record context metrics for request %s: %v", call.RequestID, err)
+		}
+	}
 }
 
 func readRequest(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"foldport/internal/archive"
+	"foldport/internal/promptstats"
 )
 
 func (s *Summarizer) Project(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, p Policy) (projected []byte, started bool, err error) {
@@ -62,7 +63,7 @@ func (s *Summarizer) Project(ctx context.Context, store *archive.Store, session 
 			available = slices.Delete(available, first, past)
 		}
 	}
-	projected = replaceHistoryViews(body, items, views)
+	projected = replaceHistoryViews(ctx, body, items, views)
 	if tokenTrigger {
 		target := s.cfg.AutoTargetTokens
 		if target == 0 {
@@ -164,16 +165,19 @@ func nextSummaryRange(units []archive.FoldOffer, items []item, minimum, maximum 
 	return nil
 }
 
-func replaceHistoryViews(body []byte, items []item, views []archive.FoldView) []byte {
+func replaceHistoryViews(ctx context.Context, body []byte, items []item, views []archive.FoldView) []byte {
 	if len(views) == 0 {
 		return body
 	}
 	var out bytes.Buffer
+	trace := promptstats.From(ctx)
 	last := 0
 	for _, v := range views {
 		lo, hi := items[v.First].start, items[v.Past-1].end
 		out.Write(body[last:lo])
-		out.Write(authoredMessage(v.Ref, v.Topic, v.Summary))
+		msg := authoredMessage(v.Ref, v.Topic, v.Summary)
+		out.Write(msg)
+		measureHistory(trace, body, items[v.First:v.Past], msg)
 		last = hi
 	}
 	out.Write(body[last:])
