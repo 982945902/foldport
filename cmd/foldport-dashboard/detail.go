@@ -25,14 +25,13 @@ type fold struct {
 }
 
 type detail struct {
-	ArchiveEntries int64          `json:"archiveEntries"`
-	ImportedViews  int64          `json:"importedViews"`
-	Checkpoints    int64          `json:"checkpoints"`
-	JevFull        int64          `json:"jevFull"`
-	JevPointer     int64          `json:"jevPointer"`
-	Native         []fold         `json:"native"`
-	Imported       []fold         `json:"imported"`
-	Context        *promptContext `json:"context,omitempty"`
+	ArchiveEntries int64  `json:"archiveEntries"`
+	ImportedViews  int64  `json:"importedViews"`
+	Checkpoints    int64  `json:"checkpoints"`
+	JevFull        int64  `json:"jevFull"`
+	JevPointer     int64  `json:"jevPointer"`
+	Native         []fold `json:"native"`
+	Imported       []fold `json:"imported"`
 }
 
 type promptContext struct {
@@ -59,15 +58,22 @@ func (d *dashboard) serveDetail(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if s.ID != "" {
-		metrics, err := d.readPromptContext(r.Context(), s.Group, s.ID)
-		if err == nil {
-			out.Context = metrics
-		} else if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, sql.ErrNoRows) {
-			log.Printf("dashboard prompt context: %v", err)
-		}
-	}
 	writeJSON(w, out)
+}
+
+func (d *dashboard) servePromptContext(w http.ResponseWriter, r *http.Request) {
+	s := d.find(r.PathValue("key"))
+	if s == nil || !storageGroup.MatchString(s.Group) {
+		http.NotFound(w, r)
+		return
+	}
+	metrics, err := d.readPromptContext(r.Context(), s.Group, s.ID)
+	if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, sql.ErrNoRows) {
+		log.Printf("dashboard prompt context: %v", err)
+		http.Error(w, "context metrics unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, metrics)
 }
 
 func (d *dashboard) readPromptContext(ctx context.Context, group, id string) (*promptContext, error) {

@@ -126,19 +126,22 @@
               </figure>
             </div>
           </section>
-          <dl class="detail-metrics" aria-label="会话归档统计">
-            <div><dt>归档记录</dt><dd id="entry-count">—</dd></div>
-            <div><dt>Jev 全文 / 引用</dt><dd id="jev-count">—</dd></div>
-            <div><dt>Bili 工具归档</dt><dd id="bili-count">—</dd></div>
-            <div><dt>Bili 检查点</dt><dd id="checkpoint-count">—</dd></div>
-          </dl>
-          <div class="folds">
-            <div class="switch" role="group" aria-label="压缩块来源">
-              <button type="button" id="native" aria-pressed="true">Foldport</button><button type="button" id="imported" aria-pressed="false">Bili 迁入</button>
+          <p id="archive-status" class="empty" role="status" hidden></p>
+          <div id="archive-detail" hidden>
+            <dl class="detail-metrics" aria-label="会话归档统计">
+              <div><dt>归档记录</dt><dd id="entry-count">—</dd></div>
+              <div><dt>Jev 全文 / 引用</dt><dd id="jev-count">—</dd></div>
+              <div><dt>Bili 工具归档</dt><dd id="bili-count">—</dd></div>
+              <div><dt>Bili 检查点</dt><dd id="checkpoint-count">—</dd></div>
+            </dl>
+            <div class="folds">
+              <div class="switch" role="group" aria-label="压缩块来源">
+                <button type="button" id="native" aria-pressed="true">Foldport</button><button type="button" id="imported" aria-pressed="false">Bili 迁入</button>
+              </div>
+              <p id="fold-note" class="meta"></p>
+              <ul id="fold-list" aria-label="已归档压缩块"></ul>
+              <button id="more" type="button" hidden>显示更多</button>
             </div>
-            <p id="fold-note" class="meta"></p>
-            <ul id="fold-list" aria-label="已归档压缩块"></ul>
-            <button id="more" type="button" hidden>显示更多</button>
           </div>
         </div>
       </section>

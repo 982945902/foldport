@@ -423,6 +423,7 @@ function selectSession(key) {
   if (state.selected !== key) {
     state.selected = key;
     state.detail = null;
+    renderContext(null, '正在读取上下文用量…');
     state.source = 'native';
     state.limit = foldPage;
     profileStatus('session', '');
@@ -447,7 +448,8 @@ function renderContextTime(id, value) {
   $(id).replaceChildren(stamp);
 }
 
-function renderContext(context) {
+function renderContext(context, message = '暂无已完成的 Responses 请求用量记录。') {
+  text('context-empty', message);
   $('context-empty').hidden = Boolean(context);
   $('context-stats').hidden = !context;
   if (!context) return;
@@ -492,7 +494,7 @@ function renderContext(context) {
   }) : []));
 }
 
-function renderDetail(session, detail) {
+function renderSessionHeading(session) {
   $('detail-message').hidden = true;
   $('detail-group').hidden = false;
   $('detail').hidden = false;
@@ -501,7 +503,12 @@ function renderDetail(session, detail) {
   text('detail-id', session.id || `绑定键 ${session.key}`);
   text('detail-route', [labels[status(session)], session.pid && `PID ${session.pid}`,
     session.model && `最近路由 ${session.model}`, session.project].filter(Boolean).join(' · '));
-  renderContext(detail.context);
+  renderProfileForms();
+}
+
+function renderDetail(detail) {
+  $('archive-detail').hidden = false;
+  $('archive-status').hidden = true;
   text('entry-count', numbers.format(detail.archiveEntries));
   text('jev-count', `${numbers.format(detail.jevFull)} / ${numbers.format(detail.jevPointer)}`);
   text('bili-count', numbers.format(detail.importedViews));
@@ -509,7 +516,6 @@ function renderDetail(session, detail) {
   text('native', `Foldport (${detail.native.length})`);
   text('imported', `Bili 迁入 (${detail.imported.length})`);
   renderFolds();
-  renderProfileForms();
 }
 
 function renderFolds() {
@@ -548,27 +554,46 @@ function renderFolds() {
 async function loadDetail() {
   state.detailRequest?.abort();
   const session = state.data?.sessions.find(row => row.key === state.selected);
-  if (!session || !state.detail) {
+  if (!session) {
     $('detail').hidden = true;
     $('detail-group').hidden = true;
     $('detail-message').hidden = false;
-    text('detail-message', session ? '正在读取会话详情…' : '选择一个会话查看上下文与归档数据。');
+    text('detail-message', '选择一个会话查看上下文与归档数据。');
+    return;
   }
-  if (!session) return;
+  renderSessionHeading(session);
+  if (!state.detail) {
+    $('archive-detail').hidden = true;
+    $('archive-status').hidden = false;
+    text('archive-status', '正在读取归档…');
+  }
   const request = new AbortController();
   state.detailRequest = request;
+  const url = `/api/sessions/${encodeURIComponent(session.key)}`;
+  void loadContext(`${url}/context`, request.signal);
   try {
-    const response = await fetch(`/api/sessions/${encodeURIComponent(session.key)}`, { signal: request.signal });
+    const response = await fetch(url, { signal: request.signal });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const detail = await response.json();
     if (request.signal.aborted) return;
     if (!state.detail && !detail.native.length && detail.imported.length) state.source = 'imported';
     state.detail = detail;
-    renderDetail(session, detail);
+    renderDetail(detail);
   } catch (error) {
     if (request.signal.aborted) return;
-    $('detail-message').hidden = false;
-    text('detail-message', `${state.detail ? '详情刷新失败，正在显示上次结果' : '无法读取会话详情'}（${error.message}）。`);
+    $('archive-status').hidden = false;
+    text('archive-status', `${state.detail ? '归档刷新失败，正在显示上次结果' : '无法读取归档'}（${error.message}）。`);
+  }
+}
+
+async function loadContext(url, signal) {
+  try {
+    const response = await fetch(url, { signal });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const context = await response.json();
+    if (!signal.aborted) renderContext(context);
+  } catch (error) {
+    if (!signal.aborted) renderContext(null, `无法读取上下文用量（${error.message}）。`);
   }
 }
 

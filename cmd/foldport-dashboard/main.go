@@ -51,6 +51,7 @@ func main() {
 		writeJSON(w, d.snapshot())
 	})
 	mux.HandleFunc("GET /api/sessions/{key}", d.serveDetail)
+	mux.HandleFunc("GET /api/sessions/{key}/context", d.servePromptContext)
 	mux.HandleFunc("GET /api/profiles", d.serveProfiles)
 	mux.HandleFunc("POST /api/profiles", d.serveProfiles)
 	mux.HandleFunc("GET /api/tickets", d.serveTickets)
