@@ -2,6 +2,8 @@ package gateway
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -134,6 +136,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Foldport-Storage-Group", sel.Group)
 	call := &pluginrt.Call{Session: sel.Session, Profile: sel.Profile, Group: sel.Group, Header: r.Header}
 	if sel.Session != "" {
+		var requestID [12]byte
+		if _, err := rand.Read(requestID[:]); err != nil {
+			log.Printf("allocate Foldport request ID: %v", err)
+			http.Error(w, "request setup failed", http.StatusInternalServerError)
+			return
+		}
+		call.RequestID = hex.EncodeToString(requestID[:])
+		w.Header().Set("X-Foldport-Request-ID", call.RequestID)
 		call.Tickets = s.tickets
 	}
 	w = trackResponseFailures(w, r, call)

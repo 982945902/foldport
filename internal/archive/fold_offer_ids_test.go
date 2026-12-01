@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestStructuredFoldOfferGrants(t *testing.T) {
@@ -24,7 +25,7 @@ func TestStructuredFoldOfferGrants(t *testing.T) {
 		{First: 2, Past: 3, StartRef: "item-2", EndRef: "item-2", Body: []byte(`"second item"`), Separator: []byte(",\n\t"), Weight: 1},
 		{First: 4, Past: 5, StartRef: "item-4", EndRef: "item-4", Body: []byte(`"fourth item"`), Separator: []byte(","), Weight: 1},
 	}
-	_, offers, err := store.SyncFoldOfferIDs(ctx, "current", 0, units, true, 1, 0)
+	_, offers, err := store.SyncFoldOfferIDs(ctx, "current", 0, units, true, 1, 0, nil, FoldOfferTrace{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +37,7 @@ func TestStructuredFoldOfferGrants(t *testing.T) {
 	}
 
 	submission := FoldSubmission{StartRef: "item-4", EndRef: "item-4", Summary: "summary", MessageBytes: 8}
-	_, otherOffers, err := store.SyncFoldOfferIDs(ctx, "other", 0, units, true, 1, 0)
+	_, otherOffers, err := store.SyncFoldOfferIDs(ctx, "other", 0, units, true, 1, 0, nil, FoldOfferTrace{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,21 +62,26 @@ func TestStructuredFoldOfferGrants(t *testing.T) {
 		t.Fatalf("repeat = %q, %v (wanted %q)", repeat, err, ref)
 	}
 
-	views, next, err := store.SyncFoldOfferIDs(ctx, "current", 0, units, false, 1, 0)
+	views, next, err := store.SyncFoldOfferIDs(ctx, "current", 0, units, false, 1, 0, nil, FoldOfferTrace{})
 	if err != nil || len(next) != 0 || len(views) != 1 || views[0].Ref != ref {
 		t.Fatalf("sync after commit = %+v, %+v, %v", views, next, err)
 	}
-	for _, offer := range offers {
-		if _, err := store.CommitHistoryOffer(ctx, "current", 0, offer.ID, submission); !errors.Is(err, ErrStaleOffer) {
-			t.Errorf("unadvertised ID %q returned %v", offer.ID, err)
-		}
+	if repeat, err := store.CommitHistoryOffer(ctx, "current", 0, offers[0].ID, submission); err != nil || repeat != ref {
+		t.Fatalf("retry after no-offer projection = %q, %v", repeat, err)
+	}
+	if _, err := store.db.Exec(`UPDATE history_fold_grants SET expires=? WHERE session=? AND id=?`, time.Now().Add(-time.Second).UnixMicro(), "current", offers[1].ID); err != nil {
+		t.Fatal(err)
+	}
+	var expired *FoldOfferRejection
+	if _, err := store.CommitHistoryOffer(ctx, "current", 0, offers[1].ID, submission); !errors.As(err, &expired) || expired.Reason != "expired" {
+		t.Fatalf("expired offer returned %v", err)
 	}
 
 	if _, _, err := store.SyncFoldOffers(ctx, "other", 0, units, true, 1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.CommitHistoryOffer(ctx, "other", 0, otherOffers[1].ID, submission); !errors.Is(err, ErrStaleOffer) {
-		t.Fatalf("ID after legacy sync returned %v", err)
+	if _, err := store.CommitHistoryOffer(ctx, "other", 0, otherOffers[0].ID, submission); err != nil {
+		t.Fatalf("legacy projection revoked a structured grant: %v", err)
 	}
 	if _, err := store.CommitHistoryFolds(ctx, "other", 0, []FoldSubmission{submission}); err != nil {
 		t.Fatalf("legacy commit: %v", err)
@@ -101,7 +107,7 @@ func TestStructuredFoldOfferSize(t *testing.T) {
 		{First: 3, Past: 5, StartRef: "item-3", EndRef: "item-4", Body: large, Separator: []byte(","), Weight: 1},
 		{First: 5, Past: 6, StartRef: "item-5", EndRef: "item-5", Body: small, Separator: []byte(","), Weight: 1},
 	}
-	_, offers, err := store.SyncFoldOfferIDs(ctx, "session", 0, units, true, 1, 0)
+	_, offers, err := store.SyncFoldOfferIDs(ctx, "session", 0, units, true, 1, 0, nil, FoldOfferTrace{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,5 +116,65 @@ func TestStructuredFoldOfferSize(t *testing.T) {
 	}
 	if _, err := store.CommitHistoryOffer(ctx, "session", 0, offers[1].ID, FoldSubmission{Summary: "summary", MessageBytes: 8}); err != nil {
 		t.Fatalf("oversized indivisible group could not be submitted: %v", err)
+	}
+}
+
+func TestStructuredFoldOffersAcrossBatches(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "archive.sqlite")
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	const session = "multiple-batches"
+	unit := FoldOffer{First: 1, Past: 2, StartRef: "item-1", EndRef: "item-1", Body: []byte(`"original item one"`), Separator: []byte(",")}
+	more := FoldOffer{First: 2, Past: 3, StartRef: "item-2", EndRef: "item-2", Body: []byte(`"original item two"`), Separator: []byte(",")}
+	_, older, err := store.SyncFoldOfferIDs(ctx, session, 0, []FoldOffer{unit}, true, 0, 0, nil, FoldOfferTrace{RequestID: "first"})
+	if err != nil || len(older) != 1 {
+		t.Fatalf("first offer: %v, %v", older, err)
+	}
+	_, newer, err := store.SyncFoldOfferIDs(ctx, session, 0, []FoldOffer{unit, more}, true, 0, 0, nil, FoldOfferTrace{RequestID: "second"})
+	if err != nil || len(newer) != 1 || older[0].ID == newer[0].ID {
+		t.Fatalf("second offer: %v, %v", newer, err)
+	}
+	summary := FoldSubmission{Summary: "summary", MessageBytes: 8}
+	if ref, err := store.CommitHistoryOffer(ctx, session, 0, older[0].ID, summary); err != nil || ref == "" {
+		t.Fatalf("first batch after newer issue = %q, %v", ref, err)
+	}
+	var covered *FoldOfferRejection
+	if _, err := store.CommitHistoryOffer(ctx, session, 0, newer[0].ID, summary); !errors.As(err, &covered) || covered.Reason != "covered" || covered.BatchID != "second" {
+		t.Fatalf("overlapping offer after commit = %#v", err)
+	}
+}
+
+func TestStructuredFoldOfferUpgrade(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "archive.sqlite")
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "o_AAAAAAAAAAA"
+	_, err = store.db.Exec(`CREATE TABLE history_offer_ids (session TEXT, id TEXT, first INTEGER, past INTEGER, start_ref TEXT, end_ref TEXT);
+	    INSERT INTO history_offers VALUES ('upgraded',1,2,'start','start',x'2c',x'226f726967696e616c206f6e6522',NULL),
+	    ('upgraded',2,3,'end','end',x'2c20',x'226f726967696e616c2074776f22',NULL);
+	    INSERT INTO history_offer_ids VALUES ('upgraded',?,1,3,'start','end');`, id)
+	closeErr := store.Close()
+	if err != nil || closeErr != nil {
+		t.Fatalf("prepare old database: %v, %v", err, closeErr)
+	}
+	store, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := context.Background()
+	ref, err := store.CommitHistoryOffer(ctx, "upgraded", 0, id, FoldSubmission{Summary: "summary", MessageBytes: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := store.Get(ctx, "upgraded", ref)
+	if err != nil || entry.Text != `["original one", "original two"]` {
+		t.Fatalf("migrated original: %q, %v", entry.Text, err)
 	}
 }

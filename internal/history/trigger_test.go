@@ -107,6 +107,40 @@ func TestTokenNudgeSeparatesRangesAcrossProtectedItems(t *testing.T) {
 	}
 }
 
+func TestTokenNudgeStructuredGrantSurvivesQuietProjection(t *testing.T) {
+	store := triggerStore(t)
+	p := DefaultPolicy()
+	p.Author, p.TokenTrigger, p.KeepRecent = "model", true, 3
+	p = p.WithWindow(50000, &Nudges{})
+	ctx := context.Background()
+	const session = "structured-pressure"
+	const summary = "A retained handoff with enough evidence to explain the prior coding decision and pending verification."
+	const declaration = `{"type":"function","name":"foldport_submit_summary","description":"Foldport history"}`
+	old := strings.Repeat("old ", 6000)
+	recent := strings.Repeat("new ", 32000)
+	project := func(tools string) []byte {
+		t.Helper()
+		body := fmt.Appendf(nil, `{"tools":[%s],"input":[{"role":"user","content":"start"},{"role":"assistant","content":%q},{"role":"user","content":%q},{"role":"assistant","content":"keep"},{"role":"user","content":"recent"}]}`, tools, old, recent)
+		out, err := Project(ctx, store, session, 0, body, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	pattern := regexp.MustCompile(`o_[A-Za-z0-9_-]{11}`)
+	offer := pattern.Find(project(declaration))
+	if len(offer) == 0 || pattern.Find(project("")) != nil {
+		t.Fatal("expected one nudge followed by a request without offers")
+	}
+	ref, err := SubmitSummary(ctx, store, session, 0, p, string(offer), "", summary)
+	if err != nil || ref == "" {
+		t.Fatalf("submit after no-nudge projection: %q, %v", ref, err)
+	}
+	if out := project(""); !bytes.Contains(out, []byte(summary)) || bytes.Contains(out, []byte(old)) {
+		t.Fatal("expected the committed summary to replay after quiet projection")
+	}
+}
+
 func TestNudgeCadenceAndColdHistory(t *testing.T) {
 	var n Nudges
 	owner := summaryOwner{session: "growth"}

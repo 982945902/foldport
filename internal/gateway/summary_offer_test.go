@@ -90,7 +90,7 @@ func TestSummaryOfferProtocol(t *testing.T) {
 	if len(spans) != 2 || !strings.Contains(legacy, "Copy the full start and end refs") {
 		t.Fatalf("legacy client lost the text offer: %v, received %.300s", spans, legacy)
 	}
-	if result, failed := call("old", "compress", map[string]string{"content": spans[0]+"\n"+summary}); failed || !strings.Contains(result, `"refs":["fp_`) {
+	if result, failed := call("old", "compress", map[string]string{"content": spans[0] + "\n" + summary}); failed || !strings.Contains(result, `"refs":["fp_`) {
 		t.Fatalf("legacy submission failed: %s", result)
 	}
 
@@ -104,6 +104,10 @@ func TestSummaryOfferProtocol(t *testing.T) {
 		t.Fatalf("expected only the structured tool with two offered ranges: %v; tool or offer missing in %.260s", ids, forwarded)
 	}
 	id0, id1 := ids[0][1], ids[1][1]
+	withoutTool := strings.TrimSuffix(body("", oldLeft, oldRight), "]}") + `,{"role":"assistant","content":"new work"},{"role":"user","content":"carry on"}]}`
+	if quiet := request("/v1/responses", session, withoutTool); offerPattern.MatchString(quiet) {
+		t.Fatal("request without a summary declaration unexpectedly issued offers")
+	}
 	type result struct {
 		OfferID  string `json:"offer_id"`
 		Ref      string `json:"ref"`
@@ -129,6 +133,11 @@ func TestSummaryOfferProtocol(t *testing.T) {
 	mixed := submit(session, "fp_not_an_offer", id0)
 	if mixed[0].Error == "" || mixed[0].TicketID == 0 || mixed[1].OfferID != id0 || !strings.HasPrefix(mixed[1].Ref, "fp_") || mixed[1].Error != "" {
 		t.Fatalf("invalid item affected the valid summary: %+v", mixed)
+	}
+	// A fork changing only the later range leaves the earlier prefix valid.
+	request("/v1/responses", session, body("", oldLeft, oldRight+"changed on the fork"))
+	if stale := submit(session, id1)[0]; stale.Ref != "" || !strings.Contains(stale.Error, "no longer active") {
+		t.Fatalf("changed branch accepted an old offer: %+v", stale)
 	}
 	if retry := submit(session, id0)[0]; retry.Ref != mixed[1].Ref || retry.Error != "" {
 		t.Fatalf("non-idempotent retry: %+v", retry)

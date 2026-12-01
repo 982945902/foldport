@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 
+	"foldport/internal/archive"
 	"foldport/internal/frame"
 	folds "foldport/internal/history"
 	"foldport/internal/pluginrt"
@@ -62,7 +63,7 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 			if err != nil {
 				return nil, err
 			}
-			policy := p.WithWindow(f.ContextTokens, &nudges)
+			policy := p.WithWindow(f.ContextTokens, &nudges).WithOfferTrace(archive.FoldOfferTrace{RequestID: c.RequestID, Profile: c.Profile, Group: c.Group})
 			var body []byte
 			var started bool
 			if summarizer == nil {

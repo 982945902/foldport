@@ -5,8 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
-	"encoding/base64"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
@@ -21,13 +19,6 @@ CREATE TABLE IF NOT EXISTS history_offers (
     expires INTEGER, PRIMARY KEY(session,first), UNIQUE(session,start_ref), UNIQUE(session,end_ref)
 );
 CREATE INDEX IF NOT EXISTS history_offer_expiry ON history_offers(expires) WHERE expires IS NOT NULL;
-CREATE TABLE IF NOT EXISTS history_offer_ids (
-    session TEXT NOT NULL, id TEXT NOT NULL, first INTEGER NOT NULL, past INTEGER NOT NULL,
-    start_ref TEXT NOT NULL, end_ref TEXT NOT NULL, PRIMARY KEY(session,id)
-);
-CREATE TRIGGER IF NOT EXISTS history_offer_removed AFTER DELETE ON history_offers BEGIN
-    DELETE FROM history_offer_ids WHERE session=OLD.session AND first<=OLD.first AND past>OLD.first;
-END;
 CREATE TABLE IF NOT EXISTS history_summaries (
     session TEXT NOT NULL, ref TEXT NOT NULL, topic TEXT NOT NULL, summary TEXT NOT NULL,
     start_ref TEXT NOT NULL, end_ref TEXT NOT NULL,
@@ -171,20 +162,23 @@ type retainedOffer struct {
 // and publication so parallel retries can advertise a new batch only once.
 // gate == 0 preserves the legacy all-eligible-groups cadence.
 func (s *Store) SyncFoldOffers(ctx context.Context, session string, ttl time.Duration, units []FoldOffer, advertise bool, gate int) ([]FoldView, []FoldOffer, error) {
-	return s.syncFoldOffers(ctx, session, ttl, units, advertise, gate, -1)
+	return s.syncFoldOffers(ctx, session, ttl, units, advertise, gate, -1, nil, FoldOfferTrace{})
 }
 
-// SyncFoldOfferIDs publishes IDs for advertised ranges at eligible group boundaries.
-func (s *Store) SyncFoldOfferIDs(ctx context.Context, session string, ttl time.Duration, units []FoldOffer, advertise bool, gate, minSourceBytes int) ([]FoldView, []FoldOffer, error) {
-	return s.syncFoldOffers(ctx, session, ttl, units, advertise, gate, max(0, minSourceBytes))
+// SyncFoldOfferIDs publishes durable grants for advertised ranges at eligible group boundaries.
+func (s *Store) SyncFoldOfferIDs(ctx context.Context, session string, ttl time.Duration, units []FoldOffer, advertise bool, gate, minSourceBytes int, proof FoldOfferProof, trace FoldOfferTrace) ([]FoldView, []FoldOffer, error) {
+	return s.syncFoldOffers(ctx, session, ttl, units, advertise, gate, max(0, minSourceBytes), proof, trace)
 }
 
-func (s *Store) syncFoldOffers(ctx context.Context, session string, ttl time.Duration, units []FoldOffer, advertise bool, gate, minSourceBytes int) ([]FoldView, []FoldOffer, error) {
+func (s *Store) syncFoldOffers(ctx context.Context, session string, ttl time.Duration, units []FoldOffer, advertise bool, gate, minSourceBytes int, proof FoldOfferProof, trace FoldOfferTrace) ([]FoldView, []FoldOffer, error) {
 	offerIDs := minSourceBytes >= 0
 	if strings.TrimSpace(session) == "" || ttl < 0 || gate < 0 {
 		return nil, nil, errors.New("fold projection requires a session and nonnegative TTL and gate")
 	}
 	if len(units) == 0 {
+		if err := s.CheckFoldOfferBranch(ctx, session, proof); err != nil {
+			return nil, nil, err
+		}
 		var active bool
 		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM history_offers WHERE session=?)`, session).Scan(&active); err != nil || !active {
 			return nil, nil, err
@@ -198,6 +192,9 @@ func (s *Store) syncFoldOffers(ctx context.Context, session string, ttl time.Dur
 	}
 	defer tx.Rollback()
 	now := time.Now()
+	if err := checkFoldOfferBranch(ctx, tx, session, proof, now.UnixMicro()); err != nil {
+		return nil, nil, err
+	}
 	rows, err := tx.QueryContext(ctx, `SELECT first,start_ref,end_ref,expires,length(body)=0 FROM history_offers WHERE session=?`, session)
 	if err != nil {
 		return nil, nil, err
@@ -319,65 +316,22 @@ func (s *Store) syncFoldOffers(ctx context.Context, session string, ttl time.Dur
 			}
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM history_offer_ids WHERE session=?`, session); err != nil {
-		return nil, nil, err
-	}
 	if offerIDs && !advertise {
 		hints = nil
 	}
 	if offerIDs && advertise {
-		hints, err = publishFoldOfferIDs(ctx, tx, session, hints, minSourceBytes)
+		hints, err = publishFoldOfferIDs(ctx, tx, session, hints, minSourceBytes, now, ttl, trace)
 		if err != nil {
 			return nil, nil, err
 		}
 	}
-	return views, hints, tx.Commit()
-}
-
-const maxFoldOfferBytes = 24 << 10
-
-// MaxFoldOfferBatch is the maximum number of structured offers in one prompt and submission.
-const MaxFoldOfferBatch = 64
-
-func publishFoldOfferIDs(ctx context.Context, tx *sql.Tx, session string, hints []FoldOffer, minSourceBytes int) ([]FoldOffer, error) {
-	if len(hints) == 0 {
-		return nil, nil
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
 	}
-	offers := hints[:0]
-	h := sha256.New()
-	var scratch [sha256.Size]byte
-	for i := 0; i < len(hints) && len(offers) < MaxFoldOfferBatch; {
-		o := FoldOffer{First: hints[i].First, Past: hints[i].Past, StartRef: hints[i].StartRef, EndRef: hints[i].EndRef}
-		bytes := len(hints[i].Body)
-		i++
-		for i < len(hints) && o.Past == hints[i].First {
-			nextBytes := len(hints[i].Separator) + len(hints[i].Body)
-			if nextBytes > maxFoldOfferBytes-bytes {
-				break
-			}
-			bytes += nextBytes
-			o.Past, o.EndRef = hints[i].Past, hints[i].EndRef
-			i++
-		}
-		if bytes < minSourceBytes {
-			continue
-		}
-		o.SourceBytes = bytes
-		h.Reset()
-		for _, part := range [...]string{session, o.StartRef, o.EndRef} {
-			binary.BigEndian.PutUint64(scratch[:8], uint64(len(part)))
-			h.Write(scratch[:8])
-			h.Write([]byte(part))
-		}
-		o.ID = "o_" + base64.RawURLEncoding.EncodeToString(h.Sum(scratch[:0])[:8])
-		if _, err := tx.ExecContext(ctx, `INSERT INTO history_offer_ids(session,id,first,past,start_ref,end_ref) VALUES (?,?,?,?,?,?)`,
-			session, o.ID, o.First, o.Past, o.StartRef, o.EndRef); err != nil {
-			return nil, err
-		}
-		offers = append(offers, o)
+	if offerIDs {
+		trace.issued(ctx, session, hints)
 	}
-	clear(hints[len(offers):])
-	return offers, nil
+	return views, hints, nil
 }
 
 type FoldSubmission struct {
@@ -393,39 +347,14 @@ type foldSelection struct {
 
 var errStaleFold = errors.New("fold range is stale, protected, or outside this session's current eligible ranges")
 
-// ErrInvalidOffer indicates a malformed structured offer ID.
-var ErrInvalidOffer = errors.New("invalid history offer ID")
-
-// ErrStaleOffer indicates that the session no longer grants the submitted span.
-var ErrStaleOffer = errors.New("history offer is stale or unavailable; wait for a fresh history offer")
-
-// CommitHistoryOffer resolves one structured offer against the session's live grants.
-func (s *Store) CommitHistoryOffer(ctx context.Context, session string, ttl time.Duration, id string, submission FoldSubmission) (string, error) {
-	var digest [8]byte
-	if len(id) != 2+base64.RawURLEncoding.EncodedLen(len(digest)) || !strings.HasPrefix(id, "o_") {
-		return "", ErrInvalidOffer
-	}
-	if n, err := base64.RawURLEncoding.Strict().Decode(digest[:], []byte(id[2:])); err != nil || n != len(digest) {
-		return "", ErrInvalidOffer
-	}
-	refs, err := s.commitHistoryFolds(ctx, session, ttl, []FoldSubmission{submission}, id)
-	if errors.Is(err, errStaleFold) {
-		return "", ErrStaleOffer
-	}
-	if err != nil {
-		return "", err
-	}
-	return refs[0], nil
-}
-
 // CommitHistoryFolds resolves all references against one live offer snapshot
 // under SQLite's immediate writer lock. Concurrent receipts cannot overwrite
 // a summary or commit overlapping ranges. Exact repeats return the same refs.
 func (s *Store) CommitHistoryFolds(ctx context.Context, session string, ttl time.Duration, batch []FoldSubmission) ([]string, error) {
-	return s.commitHistoryFolds(ctx, session, ttl, batch, "")
+	return s.commitHistoryFolds(ctx, session, ttl, batch)
 }
 
-func (s *Store) commitHistoryFolds(ctx context.Context, session string, ttl time.Duration, batch []FoldSubmission, offerID string) ([]string, error) {
+func (s *Store) commitHistoryFolds(ctx context.Context, session string, ttl time.Duration, batch []FoldSubmission) ([]string, error) {
 	if strings.TrimSpace(session) == "" || ttl < 0 || len(batch) == 0 {
 		return nil, errors.New("fold submission requires ranges, a session and nonnegative TTL")
 	}
@@ -442,18 +371,9 @@ func (s *Store) commitHistoryFolds(ctx context.Context, session string, ttl time
 	selections := make([]foldSelection, len(batch))
 	for i, f := range batch {
 		v := foldSelection{FoldSubmission: f, ordinal: i}
-		var err error
-		if offerID == "" {
-			err = tx.QueryRowContext(ctx, `SELECT a.first,b.past FROM history_offers a JOIN history_offers b ON a.session=b.session
-			    WHERE a.session=? AND a.start_ref=? AND b.end_ref=? AND a.first<=b.first`, session, f.StartRef, f.EndRef).Scan(&v.first, &v.past)
-		} else {
-			err = tx.QueryRowContext(ctx, `SELECT first,past,start_ref,end_ref FROM history_offer_ids WHERE session=? AND id=?`,
-				session, offerID).Scan(&v.first, &v.past, &v.StartRef, &v.EndRef)
-		}
+		err := tx.QueryRowContext(ctx, `SELECT a.first,b.past FROM history_offers a JOIN history_offers b ON a.session=b.session
+		    WHERE a.session=? AND a.start_ref=? AND b.end_ref=? AND a.first<=b.first`, session, f.StartRef, f.EndRef).Scan(&v.first, &v.past)
 		if errors.Is(err, sql.ErrNoRows) {
-			if offerID != "" {
-				return nil, ErrStaleOffer
-			}
 			return nil, fmt.Errorf("%w: %s–%s; wait for a fresh history offer", errStaleFold, f.StartRef, f.EndRef)
 		}
 		if err != nil {
@@ -506,45 +426,17 @@ func (s *Store) commitHistoryFolds(ctx context.Context, session string, ttl time
 			}
 			return nil, err
 		}
-		if f.MessageBytes >= len(body)-2 {
-			return nil, errors.New("fold summary must be smaller than the selected original items")
-		}
 		if deadline.Valid && (earliest == 0 || deadline.Int64 < earliest) {
 			earliest = deadline.Int64
 		}
-		if ttl > 0 {
-			limit := now.Add(ttl).UnixMicro()
-			if !deadline.Valid || limit < deadline.Int64 {
-				deadline = sql.NullInt64{Int64: limit, Valid: true}
-			}
-		} else {
-			deadline = sql.NullInt64{}
-		}
-		e := Original{Kind: "history_block", Text: body}
-		ref, err := originalRef(ctx, h, scratch[:], session, e)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM archive_entries WHERE session=? AND ref=? AND expires<=?`, session, ref, now.UnixMicro()); err != nil {
-			return nil, err
-		}
-		var retained sql.NullInt64
-		err = tx.QueryRowContext(ctx, `SELECT expires FROM archive_entries WHERE session=? AND ref=? AND kind='history_block'`, session, ref).Scan(&retained)
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
-			_, err = tx.ExecContext(ctx, `INSERT INTO archive_entries(session,ref,kind,body,expires) VALUES (?,?,?,?,?)`, session, ref, e.Kind, body, deadline)
-			retained = deadline
-		case err == nil && ttl == 0 && retained.Valid:
-			_, err = tx.ExecContext(ctx, `UPDATE archive_entries SET expires=NULL WHERE session=? AND ref=?`, session, ref)
-			retained = sql.NullInt64{}
-		}
+		ref, retained, err := saveFold(ctx, tx, session, ttl, now, f.FoldSubmission, body, deadline, h, scratch[:])
 		if err != nil {
 			return nil, err
 		}
 		if retained.Valid && (earliest == 0 || retained.Int64 < earliest) {
 			earliest = retained.Int64
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO history_summaries(session,ref,topic,summary,start_ref,end_ref) VALUES (?,?,?,?,?,?)`, session, ref, f.Topic, f.Summary, f.StartRef, f.EndRef); err != nil {
+		if err := coverFoldGrants(ctx, tx, session, f.first, f.past, f.StartRef, f.EndRef); err != nil {
 			return nil, err
 		}
 		refs[f.ordinal] = ref

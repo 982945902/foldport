@@ -29,10 +29,16 @@ type Policy struct {
 	QuietReceipts   bool   `json:"-"` // enabled by the optional quiet_history plugin
 	window          int
 	nudges          *Nudges
+	offerTrace      archive.FoldOfferTrace
 }
 
 func DefaultPolicy() Policy {
 	return Policy{TriggerBytes: 32768, KeepRecent: 2, BlockBytes: 4096, SummaryBytes: 768, MinSummaryChars: 50, MaxSummaryChars: 20000}
+}
+
+func (p Policy) WithOfferTrace(trace archive.FoldOfferTrace) Policy {
+	p.offerTrace = trace
+	return p
 }
 
 func (p Policy) Validate() error {

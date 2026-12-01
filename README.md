@@ -80,7 +80,7 @@ curl -N http://127.0.0.1:18643/v1/responses \
 
 模型的请求声明 `foldport_submit_summary` 时，Foldport 为本轮可压缩的区间提供短 `offer_id`。调用参数为 `{"summaries":[{"offer_id":"o_…","summary":"…","topic":"可选"}]}`。结果按提交顺序返回，每项包含 `offer_id` 和对应的归档 `ref` 或错误。失效的 ID 需要等下一轮 offer。只声明旧工具 `compress` 的客户端仍收到带哈希的区间，可继续提交 `{"content":"…"}`。两条入口生成的 `fp_…` 都可回取原文。
 
-每轮最多提供 64 个短 ID，与单次工具提交上限一致。每段标注摘要和可选标题的字节预算，无法容纳最短摘要的片段不会作为结构化候选发出。
+每轮最多提供 64 个短 ID，与单次工具提交上限一致。每段标注摘要和可选标题的字节预算，无法容纳最短摘要的片段不会作为结构化候选发出。候选默认自签发起有效 10 分钟，受更短的原文保留期约束。后续无提示请求和新批次可以继续，原文前缀变化或区间被覆盖时仅受影响的候选失效。有效期内重复提交同一摘要会返回原引用。签发和拒绝日志用 `request_id`、`batch_id` 和 `offer_id` 关联，拒绝时记录原因及工单号。网关通过 `X-Foldport-Request-ID` 响应头返回请求 ID。
 
 使用 OMP 扩展时设 `FOLDPORT_PROFILE=summary`，可用 Magpie 的 `group/foldport-summary` 后台生成摘要。默认目标是主模型窗口的一半，可用 `history.config.summarizer.auto_target_tokens` 调整。当投影后的文本超出目标至少 4,096 token，且预计可省至少 4,096 token 时启动。每批最多 4 段，每段默认最多 24 KiB，输出上限为 768 token，每批超时 20 秒。摘要生成失败或估算收益不足时退避 10 分钟。Foldport 保留当前用户轮次，后续请求匹配原范围时才落盘和回放摘要。已提交的折叠可通过 `search_context`、`foldport_retrieve` 或 `foldport_expand` 找回。
 

@@ -32,18 +32,22 @@ func projectTokenNudge(ctx context.Context, store *archive.Store, session string
 	if err != nil {
 		return nil, err
 	}
+	proof := grantProof(ctx, session, body, items, eligibility)
 	tool, structured := compressionTool(body)
 	if tool != "" && !(p.QuietReceipts && quietResultBatch(items)) {
 		available, pending := nudgeCandidates(body, items, selectUnfolded(units, views), p.QuietReceipts)
 		if p.nudges.offer(summaryOwner{store, session}, p.window, tokensForView(body, items, views), pending) {
-			_, offers, err := syncAuthoredOffers(ctx, store, session, ttl, available, true, 0, structured, p)
+			_, offers, err := syncAuthoredOffers(ctx, store, session, ttl, available, true, 0, structured, proof, p)
 			if err != nil {
 				return nil, err
 			}
 			return renderAuthored(ctx, body, items, views, offers, tool, p, structured, offered)
 		}
 	}
-	// Clear obsolete grants without rewriting source bodies on non-nudge turns.
+	if err := store.CheckFoldOfferBranch(ctx, session, proof); err != nil {
+		return nil, err
+	}
+	// Legacy projection staging is independent of grants already sent to the model.
 	if _, _, err := store.SyncFoldOffers(ctx, session, ttl, nil, false, 0); err != nil {
 		return nil, err
 	}

@@ -170,33 +170,68 @@ func quietResultBatch(items []item) bool {
 	return true
 }
 
-func foldOffers(ctx context.Context, session string, body []byte, items []item, groups []block, quiet bool) ([]archive.FoldOffer, error) {
-	if len(groups) == 0 {
-		return nil, ctx.Err()
-	}
-	// A numeric index alone is unsafe after a fork. The rolling digest binds
-	// each endpoint to all preceding items and exact internal wire separators.
+func foldAnchors(ctx context.Context, session string, body []byte, items []item) archive.FoldOfferProof {
 	h := sha256.New()
 	fmt.Fprintf(h, "%d:%s:", len(session), session)
 	last := items[0].start
 	var digest [sha256.Size]byte
-	anchor := func(i int) (string, error) {
+	return func(past int) (string, error) {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		h.Write(body[last:items[i].end])
-		last = items[i].end
-		return fmt.Sprintf("m%05d_%s", i+1, hex.EncodeToString(h.Sum(digest[:0])[:12])), nil
+		end := items[past-1].end
+		h.Write(body[last:end])
+		last = end
+		return fmt.Sprintf("m%05d_%s", past, hex.EncodeToString(h.Sum(digest[:0])[:12])), nil
 	}
+}
+
+func grantProof(ctx context.Context, session string, body []byte, items []item, p Policy) archive.FoldOfferProof {
+	var anchor archive.FoldOfferProof
+	var limit int
+	initialized := false
+	return func(past int) (string, error) {
+		if !initialized {
+			initialized = true
+			if items == nil {
+				start, end, err := inputRange(body)
+				if err != nil {
+					return "", err
+				}
+				if end != 0 {
+					items, err = readItems(ctx, body, start, end, 0, p.QuietReceipts)
+					if err != nil {
+						return "", err
+					}
+				}
+			}
+			limit = len(items) - p.KeepRecent
+			if len(items) != 0 {
+				anchor = foldAnchors(ctx, session, body, items)
+			}
+		}
+		if past <= 0 || past > limit {
+			return "", nil
+		}
+		return anchor(past)
+	}
+}
+
+func foldOffers(ctx context.Context, session string, body []byte, items []item, groups []block, quiet bool) ([]archive.FoldOffer, error) {
+	if len(groups) == 0 {
+		return nil, ctx.Err()
+	}
+	// The rolling digest authenticates the wire prefix, including the endpoint.
+	anchor := foldAnchors(ctx, session, body, items)
 	offers := make([]archive.FoldOffer, len(groups))
 	for i, g := range groups {
-		start, err := anchor(g.first)
+		start, err := anchor(g.first + 1)
 		if err != nil {
 			return nil, err
 		}
 		end := start
 		if g.past != g.first+1 {
-			end, err = anchor(g.past - 1)
+			end, err = anchor(g.past)
 			if err != nil {
 				return nil, err
 			}
@@ -253,8 +288,11 @@ func projectAuthored(ctx context.Context, store *archive.Store, session string, 
 			return body, nil
 		}
 		active, err := store.HasFoldHistory(ctx, session)
-		if err != nil || !active {
-			return body, err
+		if err != nil {
+			return nil, err
+		}
+		if !active {
+			return body, store.CheckFoldOfferBranch(ctx, session, grantProof(ctx, session, body, nil, p))
 		}
 	}
 	var err error
@@ -299,7 +337,7 @@ func projectAuthored(ctx context.Context, store *archive.Store, session string, 
 	if p.QuietReceipts {
 		gate = p.BlockBytes
 	}
-	views, offers, err := syncAuthoredOffers(ctx, store, session, ttl, groups, tool != "", gate, structured, p)
+	views, offers, err := syncAuthoredOffers(ctx, store, session, ttl, groups, tool != "", gate, structured, grantProof(ctx, session, body, items, p), p)
 	if err != nil {
 		return nil, err
 	}
@@ -308,11 +346,14 @@ func projectAuthored(ctx context.Context, store *archive.Store, session string, 
 
 var summaryEnvelopeBytes = len(authoredMessage(exampleRef, "", ""))
 
-func syncAuthoredOffers(ctx context.Context, store *archive.Store, session string, ttl time.Duration, groups []archive.FoldOffer, advertise bool, gate int, structured bool, p Policy) ([]archive.FoldView, []archive.FoldOffer, error) {
+func syncAuthoredOffers(ctx context.Context, store *archive.Store, session string, ttl time.Duration, groups []archive.FoldOffer, advertise bool, gate int, structured bool, proof archive.FoldOfferProof, p Policy) ([]archive.FoldView, []archive.FoldOffer, error) {
 	if structured {
 		// Even an unescaped ASCII summary at the minimum must save at least one byte.
 		minimum := summaryEnvelopeBytes + p.MinSummaryChars + 1
-		return store.SyncFoldOfferIDs(ctx, session, ttl, groups, advertise, gate, minimum)
+		return store.SyncFoldOfferIDs(ctx, session, ttl, groups, advertise, gate, minimum, proof, p.offerTrace)
+	}
+	if err := store.CheckFoldOfferBranch(ctx, session, proof); err != nil {
+		return nil, nil, err
 	}
 	return store.SyncFoldOffers(ctx, session, ttl, groups, advertise, gate)
 }
