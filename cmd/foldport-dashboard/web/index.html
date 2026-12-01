@@ -36,6 +36,37 @@
       <p id="global-profile-info" class="meta"></p>
       <p id="global-profile-status" class="meta" role="status"></p>
     </form>
+    <section class="panel tickets" aria-labelledby="tickets-title">
+      <header class="panel-head"><h2 id="tickets-title">工单</h2><button id="ticket-refresh" type="button">刷新工单</button></header>
+      <form id="ticket-filters" class="filters" aria-label="筛选工单">
+        <select id="ticket-status" aria-label="工单状态">
+          <option value="open">待处理</option><option value="in_progress">处理中</option><option value="resolved">已解决</option><option value="">全部状态</option>
+        </select>
+        <input id="ticket-session" type="search" placeholder="会话 ID" aria-label="按会话 ID 筛选" maxlength="1024">
+        <button type="submit">筛选</button>
+      </form>
+      <p id="ticket-list-status" class="meta ticket-list-status" role="status" tabindex="-1">正在读取工单…</p>
+      <div id="ticket-table" class="table-scroll" role="region" tabindex="0" aria-labelledby="tickets-title">
+        <table class="ticket-table">
+          <thead><tr><th scope="col">工单</th><th scope="col">会话</th><th scope="col">操作</th><th scope="col">状态</th><th scope="col" class="numeric">次数</th><th scope="col">处理</th></tr></thead>
+          <tbody id="ticket-rows"></tbody>
+        </table>
+      </div>
+      <nav class="pager" aria-label="工单分页"><button id="ticket-prev" type="button" disabled>上一页</button><span id="ticket-page" class="meta">第 1 页</span><button id="ticket-next" type="button" disabled>下一页</button></nav>
+      <form id="ticket-editor" class="ticket-editor" aria-labelledby="ticket-editor-title" hidden>
+        <h3 id="ticket-editor-title"></h3>
+        <fieldset id="ticket-editor-fields">
+          <label for="ticket-edit-status">状态</label>
+          <select id="ticket-edit-status">
+            <option value="open">待处理</option><option value="in_progress">处理中</option><option value="resolved">已解决</option>
+          </select>
+          <label for="ticket-note">处理备注</label>
+          <textarea id="ticket-note" rows="3"></textarea>
+          <div class="profile-actions"><button type="submit">保存</button><button id="ticket-cancel" type="button">取消</button></div>
+        </fieldset>
+      </form>
+      <p id="ticket-update-status" class="meta ticket-update-status" role="status"></p>
+    </section>
     <div class="workspace">
       <section class="panel" aria-labelledby="sessions-title">
         <header class="panel-head"><h2 id="sessions-title">会话</h2><span id="results" class="meta" aria-live="polite"></span></header>

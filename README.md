@@ -27,6 +27,21 @@ GOMAXPROCS=1 go run -p 1 ./cmd/foldport-dashboard -state .state -omp-agent "$HOM
 
 首次打开时后台读取会话目录。后续刷新即刻返回最近的状态快照，并按需在后台更新；关闭页面后停止发起新的扫描。
 
+### 故障工单
+
+有会话 ID 的客户端可从 MCP `tools/list` 发现 `foldport_submit_ticket`。工具接收 `operation`、`summary` 和可选的 `details`，自动绑定当前会话、Profile 和存储组，返回 `ticket_id`。已报工单的错误可直接引用原编号。
+
+Foldport 工具执行失败会在错误正文附上工单编号。会话绑定的 `POST /v1/responses` 返回 HTTP 4xx 或 5xx 时，通过 `X-Foldport-Ticket` 返回编号。自动登记保留诊断信息，不保存请求正文。流式响应已发出 HTTP 成功状态后遇到的故障，可以在后续请求通过工单工具报告。重复的未结工单累计次数，结案后再发生则创建新工单。
+
+在看板的「工单」区查看、筛选和编辑处理状态及备注。本机管理 API 提供 `GET /_foldport/tickets`、`GET /_foldport/tickets/{id}` 和 `PATCH /_foldport/tickets/{id}`。列表可传 `status`、`session` 和 `before`，按返回的 `next_before` 翻页。状态值为 `open`、`in_progress`、`resolved`。
+
+```sh
+curl 'http://127.0.0.1:18643/_foldport/tickets?status=open'
+curl -X PATCH 'http://127.0.0.1:18643/_foldport/tickets/1' \
+  -H 'Content-Type: application/json' \
+  -d '{"status":"in_progress","note":"已复核失败会话，定位到无效区间。"}'
+```
+
 ## 为会话选择能力
 
 `profiles` 的名字由配置决定。随仓的 `relay` 转发请求，`notebook` 归档并按需折叠、搜索和恢复历史，`judged` 为 OMP 启用 Jev 首见判定，`migrated` 组合了 Jev、历史折叠和迁移归档的搜索与回取。`summary` 使用独立模型在后台生成历史摘要。存储组可以独立选择。

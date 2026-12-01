@@ -23,6 +23,9 @@ var Plugin = pluginrt.Plugin{
 		if err := h.Provide("tools.mcp", struct{}{}); err != nil {
 			return err
 		}
+		if err := registerTicketTool(h); err != nil {
+			return err
+		}
 		return h.Endpoint("mcp", func(route pluginrt.Route) (http.Handler, error) {
 			if route.Workflow != "" {
 				return nil, errors.New("MCP dispatches the target registered by each tool")
@@ -150,7 +153,7 @@ func (s server) dispatch(r *http.Request, req rpcRequest) (any, *rpcError) {
 		value, err := s.profile.InvokeTool(r.Context(), call, t, p.Args)
 		text := string(value)
 		if err != nil {
-			text = err.Error()
+			text = ticketToolError(r.Context(), call, t, err.Error())
 		}
 		return map[string]any{"content": []map[string]string{{"type": "text", "text": text}}, "isError": err != nil}, nil
 	default:

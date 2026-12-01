@@ -12,6 +12,12 @@ const state = {
   source: 'native', detail: null, detailRequest: null, limit: foldPage,
   settings: null, settingsRevision: 0, savingSettings: false, settingsAvailable: false,
 };
+const ticketLabels = new Map([['open', '待处理'], ['in_progress', '处理中'], ['resolved', '已解决']]);
+const ticketDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
+const ticketState = {
+  status: 'open', session: '', cursors: [null], page: null, request: null, version: null,
+  selected: null, saving: false,
+};
 
 const text = (id, value) => { $(id).textContent = value; };
 function element(tag, value = '', className = '') {
@@ -134,6 +140,192 @@ async function saveSettings(event, scope) {
     renderProfileForms();
     renderTable();
   }
+}
+
+async function requestTickets(path, options) {
+  const response = await fetch(path, options);
+  if (!response.ok) throw new Error((await response.text()).trim() || `HTTP ${response.status}`);
+  return response.json();
+}
+
+function renderTicketSessionTitles() {
+  const cells = $('ticket-rows').querySelectorAll('[data-ticket-session]');
+  if (!cells.length) return;
+  const titles = new Map([...cells].map(cell => [cell.dataset.ticketSession, '']));
+  for (const session of state.data?.sessions ?? []) {
+    if (!session.title) continue;
+    if (titles.has(session.id)) titles.set(session.id, session.title);
+    if (titles.has(session.key)) titles.set(session.key, session.title);
+  }
+  for (const cell of cells) {
+    const title = cell.firstElementChild;
+    const name = titles.get(cell.dataset.ticketSession);
+    if (title.textContent !== name) title.textContent = name;
+    title.hidden = !name;
+  }
+}
+
+function ticketTime(value) {
+  const date = new Date(value);
+  return Number.isNaN(date.valueOf()) ? value : ticketDate.format(date);
+}
+
+function ticketRow(ticket, expanded) {
+  const row = document.createElement('tr');
+  const id = String(ticket.id);
+  const name = document.createElement('th');
+  name.scope = 'row';
+  const details = document.createElement('details');
+  details.open = expanded.has(id);
+  const summary = element('summary', ticket.summary);
+  summary.dataset.ticket = id;
+  details.append(summary, element('p', `#${id}${ticket.source ? ` · ${ticket.source}` : ''}`, 'meta'));
+  if (ticket.details) details.append(element('p', ticket.details, 'ticket-copy'));
+  if (ticket.note) details.append(element('p', `处理备注：${ticket.note}`, 'ticket-copy'));
+  if (ticket.created_at) details.append(element('p', `创建于 ${ticketTime(ticket.created_at)}`, 'meta'));
+  if (ticket.updated_at) details.append(element('p', `更新于 ${ticketTime(ticket.updated_at)}`, 'meta'));
+  name.append(details);
+
+  const session = element('td', '—');
+  if (ticket.session) {
+    session.dataset.ticketSession = ticket.session;
+    const title = element('div');
+    title.hidden = true;
+    session.replaceChildren(title, element('div', ticket.session, 'mono'));
+  }
+  const operation = element('td', ticket.operation || '—');
+  const route = [ticket.group, ticket.profile].filter(Boolean).join(' / ');
+  if (route) operation.append(element('div', route, 'meta'));
+  const status = document.createElement('td');
+  status.append(element('span', ticketLabels.get(ticket.status) ?? ticket.status, 'status'));
+  const action = document.createElement('td');
+  const button = element('button', '处理');
+  button.type = 'button';
+  button.dataset.ticket = id;
+  button.setAttribute('aria-label', `处理工单 #${id}`);
+  button.addEventListener('click', () => openTicketEditor(ticket));
+  action.append(button);
+  row.append(name, session, operation, status, element('td', numbers.format(ticket.count), 'numeric'), action);
+  return row;
+}
+
+function renderTicketPage() {
+  const rows = ticketState.page?.tickets ?? [];
+  const version = JSON.stringify(rows);
+  const body = $('ticket-rows');
+  if (ticketState.version !== version) {
+    const expanded = new Set([...body.querySelectorAll('details[open] > summary')].map(summary => summary.dataset.ticket));
+    const active = body.contains(document.activeElement) ? document.activeElement : null;
+    ticketState.version = version;
+    body.replaceChildren(...rows.map(ticket => ticketRow(ticket, expanded)));
+    renderTicketSessionTitles();
+    if (active) {
+      const equivalent = [...body.querySelectorAll('button, summary')].find(node =>
+        node.tagName === active.tagName && node.dataset.ticket === active.dataset.ticket);
+      (equivalent || $('ticket-list-status')).focus({ preventScroll: true });
+    }
+  }
+  const page = ticketState.cursors.length;
+  text('ticket-page', `第 ${page} 页`);
+  $('ticket-prev').disabled = page === 1;
+  $('ticket-next').disabled = ticketState.page?.next_before == null;
+}
+
+function ticketListStatus(message) {
+  if ($('ticket-list-status').textContent !== message) text('ticket-list-status', message);
+}
+
+async function loadTickets(cursors = ticketState.cursors) {
+  ticketState.request?.abort();
+  const request = new AbortController();
+  ticketState.request = request;
+  const params = new URLSearchParams();
+  if (ticketState.status) params.set('status', ticketState.status);
+  if (ticketState.session) params.set('session', ticketState.session);
+  const before = cursors.at(-1);
+  if (before != null) params.set('before', before);
+  try {
+    const page = await requestTickets(`/api/tickets?${params}`, { signal: request.signal });
+    if (request.signal.aborted) return false;
+    ticketState.page = page;
+    ticketState.cursors = cursors;
+    renderTicketPage();
+    const count = page.tickets?.length ?? 0;
+    ticketListStatus(count ? `本页 ${numbers.format(count)} 张工单` : '没有符合当前筛选条件的工单。');
+    return true;
+  } catch (error) {
+    if (!request.signal.aborted) {
+      ticketListStatus(`无法读取工单（${error.message}）${ticketState.page ? '，正在显示上次结果' : ''}。`);
+    }
+    return false;
+  } finally {
+    if (ticketState.request === request) ticketState.request = null;
+  }
+}
+
+function openTicketEditor(ticket) {
+  if (ticketState.saving) return;
+  ticketState.selected = ticket;
+  text('ticket-update-status', '');
+  text('ticket-editor-title', `处理工单 #${ticket.id}`);
+  const status = $('ticket-edit-status');
+  status.value = ticket.status;
+  status.options[0].textContent = ticket.status === 'open' ? '待处理' : '重新打开';
+  $('ticket-note').value = ticket.note ?? '';
+  $('ticket-editor').hidden = false;
+  status.focus();
+}
+
+function closeTicketEditor() {
+  const { id } = ticketState.selected;
+  ticketState.selected = null;
+  const editor = $('ticket-editor');
+  const restoreFocus = editor.contains(document.activeElement) || document.activeElement === document.body;
+  editor.hidden = true;
+  if (restoreFocus) {
+    const trigger = [...$('ticket-rows').querySelectorAll('button')].find(button => button.dataset.ticket === String(id));
+    (trigger || $('ticket-list-status')).focus();
+  }
+}
+
+async function saveTicket(event) {
+  event.preventDefault();
+  const ticket = ticketState.selected;
+  if (ticketState.saving || !ticket) return;
+  const update = { status: $('ticket-edit-status').value };
+  const note = $('ticket-note').value;
+  if (note !== (ticket.note ?? '')) update.note = note;
+  ticketState.saving = true;
+  $('ticket-editor-fields').disabled = true;
+  text('ticket-update-status', '正在保存工单…');
+  try {
+    const updated = await requestTickets(`/api/tickets/${ticket.id}`, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(update),
+    });
+    ticketState.request?.abort();
+    const page = ticketState.page;
+    if (page) {
+      const matches = !ticketState.status || ticketState.status === updated.status;
+      page.tickets = (page.tickets ?? []).flatMap(row => row.id !== updated.id ? [row] : (matches ? [updated] : []));
+      renderTicketPage();
+    }
+    closeTicketEditor();
+    text('ticket-update-status', `工单 #${updated.id} 已更新。`);
+    void loadTickets();
+  } catch (error) {
+    text('ticket-update-status', `工单保存失败（${error.message}）。`);
+    if (document.activeElement === document.body) {
+      $('ticket-editor-fields').disabled = false;
+      $('ticket-edit-status').focus();
+    }
+  } finally {
+    ticketState.saving = false;
+    $('ticket-editor-fields').disabled = false;
+  }
+}
+
+function refreshTickets() {
+  if (!ticketState.request && !ticketState.saving) void loadTickets();
 }
 
 function renderOverview() {
@@ -321,6 +513,7 @@ async function refresh() {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const previous = state.data;
     state.data = await response.json();
+    renderTicketSessionTitles();
     renderOverview();
     if (state.data.proxy === 'loading') return;
     if (state.selected && !state.data.bindingsReady && !state.data.sessions.some(s => s.key === state.selected)) {
@@ -344,7 +537,7 @@ for (const id of ['query', 'status', 'group']) $(id).addEventListener('input', (
 for (const [id, step] of [['prev', -1], ['next', 1]]) $(id).addEventListener('click', () => {
   state.page += step;
   renderTable();
-  document.querySelector('.table-scroll').scrollTop = 0;
+  $('sessions').closest('.table-scroll').scrollTop = 0;
 });
 for (const source of ['native', 'imported']) $(source).addEventListener('click', () => {
   state.source = source;
@@ -353,8 +546,40 @@ for (const source of ['native', 'imported']) $(source).addEventListener('click',
 });
 $('more').addEventListener('click', () => { state.limit += foldPage; renderFolds(); });
 for (const scope of ['global', 'session']) $(`${scope}-settings`).addEventListener('submit', event => { void saveSettings(event, scope); });
-$('refresh').addEventListener('click', refresh);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) void refresh(); });
+$('ticket-filters').addEventListener('submit', event => {
+  event.preventDefault();
+  ticketState.status = $('ticket-status').value;
+  ticketState.session = $('ticket-session').value.trim();
+  ticketState.page = null;
+  ticketState.cursors = [null];
+  renderTicketPage();
+  ticketListStatus('正在读取工单…');
+  $('ticket-table').scrollTop = 0;
+  void loadTickets();
+});
+for (const id of ['ticket-prev', 'ticket-next']) $(id).addEventListener('click', async event => {
+  const button = event.currentTarget;
+  const cursors = id === 'ticket-prev' ? ticketState.cursors.slice(0, -1)
+    : [...ticketState.cursors, ticketState.page.next_before];
+  if (await loadTickets(cursors)) {
+    $('ticket-table').scrollTop = 0;
+    if (button.disabled && (document.activeElement === button || document.activeElement === document.body)) {
+      $('ticket-table').focus();
+    }
+  }
+});
+$('ticket-editor').addEventListener('submit', saveTicket);
+$('ticket-cancel').addEventListener('click', () => {
+  closeTicketEditor();
+  text('ticket-update-status', '');
+});
+$('ticket-refresh').addEventListener('click', refreshTickets);
+$('refresh').addEventListener('click', () => { void refresh(); refreshTickets(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  void refresh();
+  refreshTickets();
+});
 function scheduleRefresh() {
   const delay = state.data?.bindingsReady ? 15000 : 2500;
   setTimeout(async () => {
@@ -364,3 +589,5 @@ function scheduleRefresh() {
 }
 scheduleRefresh();
 void refresh();
+refreshTickets();
+setInterval(() => { if (!document.hidden) refreshTickets(); }, 15000);

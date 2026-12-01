@@ -1,0 +1,81 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+
+	"foldport/internal/pluginrt"
+	"foldport/internal/tickets"
+	"foldport/internal/workflow"
+)
+
+const ticketTarget = "tickets.submit"
+
+func registerTicketTool(h pluginrt.Host) error {
+	if err := h.Kernel(pluginrt.Kernel{
+		Name:        ticketTarget,
+		Description: "File a local operator ticket for an issue in the current conversation.",
+		Run: func(ctx context.Context, c *pluginrt.Call, args json.RawMessage, _ workflow.Inputs) (json.RawMessage, error) {
+			if c.Tickets == nil || c.Session == "" {
+				return nil, pluginrt.Errorf(http.StatusServiceUnavailable, "ticket store unavailable for this conversation")
+			}
+			var input struct {
+				Operation string `json:"operation"`
+				Summary   string `json:"summary"`
+				Details   string `json:"details"`
+			}
+			if err := pluginrt.Decode(args, &input); err != nil {
+				return nil, err
+			}
+			ticket, err := c.Tickets.Report(ctx, tickets.Report{
+				Session: c.Session, Group: c.Group, Profile: c.Profile, Source: "manual",
+				Operation: input.Operation, Summary: input.Summary, Details: input.Details,
+			})
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(struct {
+				ID     int64  `json:"ticket_id"`
+				Status string `json:"status"`
+			}{ticket.ID, ticket.Status})
+		},
+	}); err != nil {
+		return err
+	}
+	return h.Tool(pluginrt.Tool{
+		Name: "foldport_submit_ticket", Target: ticketTarget, Approval: "write",
+		Description: "Report an unresolved failure in this conversation to the Foldport Dashboard. Include the failing operation, a short symptom, and useful evidence such as error codes or offer references. The conversation is attached automatically. Reuse an existing ticket number if the failure already returned one. Omit credentials and full request bodies.",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"operation":{"type":"string","minLength":1,"maxLength":128},"summary":{"type":"string","minLength":1,"maxLength":256},"details":{"type":"string","maxLength":1024}},"required":["operation","summary"],"additionalProperties":false}`),
+	})
+}
+
+func ticketToolError(ctx context.Context, call *pluginrt.Call, tool pluginrt.Tool, text string) string {
+	if tool.Target == ticketTarget {
+		return text
+	}
+	summary, details := "Tool execution failed", ""
+	switch {
+	case strings.HasPrefix(text, "invalid arguments for "):
+		summary = "Tool arguments rejected"
+	case tool.Target == "history.compress":
+		// Compression diagnostics below are produced locally and contain only
+		// positions, validated references, or static wording.
+		switch {
+		case strings.HasPrefix(text, "copy both full hashed refs"):
+			summary, details = "Invalid compression range header", text
+		case strings.HasPrefix(text, "fold range is stale"):
+			summary, details = "Compression range no longer eligible", text
+		case strings.HasPrefix(text, "fold range overlaps"), strings.HasPrefix(text, "submitted fold ranges overlap"),
+			strings.HasPrefix(text, "fold summary must be smaller"), strings.HasPrefix(text, "each summary must contain"),
+			strings.HasPrefix(text, "the submitted summaries need at least"):
+			summary = text
+		}
+	}
+	if id := call.RecordFailure(ctx, tool.Name, summary, details); id != 0 {
+		return fmt.Sprintf("%s\nFoldport ticket #%d", text, id)
+	}
+	return text
+}

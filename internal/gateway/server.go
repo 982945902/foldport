@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"path/filepath"
+	"strings"
 	"sync"
 
 	"foldport/internal/pluginrt"
+	"foldport/internal/tickets"
 )
 
 type generation struct {
@@ -38,6 +41,9 @@ type Server struct {
 	profiles      profileSettings
 	retired       sync.WaitGroup
 	closed        bool
+
+	tickets        *tickets.Store
+	ticketRequests sync.WaitGroup
 }
 
 func Open(config, state string, registry pluginrt.Registry) (*Server, error) {
@@ -45,9 +51,13 @@ func Open(config, state string, registry pluginrt.Registry) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{config: config, state: state, registry: registry, profiles: settings}
+	store, err := tickets.Open(filepath.Join(state, "tickets.sqlite"))
+	if err != nil {
+		return nil, fmt.Errorf("open ticket store: %w", err)
+	}
+	s := &Server{config: config, state: state, registry: registry, profiles: settings, tickets: store}
 	if err := s.Reload(); err != nil {
-		return nil, err
+		return nil, errors.Join(err, store.Close())
 	}
 	return s, nil
 }
@@ -89,6 +99,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serveProfileSettings(w, r)
 		return
 	}
+	if r.URL.Path == ticketsEndpoint || strings.HasPrefix(r.URL.Path, ticketsEndpoint+"/") {
+		s.serveTickets(w, r)
+		return
+	}
 	s.mu.Lock()
 	g := s.current
 	settings := s.profiles
@@ -119,12 +133,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Foldport-Profile", sel.Profile)
 	w.Header().Set("X-Foldport-Storage-Group", sel.Group)
 	call := &pluginrt.Call{Session: sel.Session, Profile: sel.Profile, Group: sel.Group, Header: r.Header}
+	if sel.Session != "" {
+		call.Tickets = s.tickets
+	}
+	w = trackResponseFailures(w, r, call)
 	g.profiles[sel.Profile].ServeHTTP(w, r.WithContext(pluginrt.WithCall(r.Context(), call)))
 }
 
 func (s *Server) Close() {
 	s.reload.Lock()
 	defer s.reload.Unlock()
+	if s.closed {
+		return
+	}
 	s.closed = true
 	s.mu.Lock()
 	g := s.current
@@ -135,4 +156,10 @@ func (s *Server) Close() {
 		g.close()
 	}
 	s.retired.Wait()
+	s.ticketRequests.Wait()
+	if s.tickets != nil {
+		if err := s.tickets.Close(); err != nil {
+			log.Printf("close ticket store: %v", err)
+		}
+	}
 }

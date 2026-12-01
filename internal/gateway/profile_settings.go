@@ -54,14 +54,18 @@ func (p profileSettings) validate(g *generation) error {
 	return nil
 }
 
-func (s *Server) serveProfileSettings(w http.ResponseWriter, r *http.Request) {
+func localAdminRequest(r *http.Request) bool {
 	remote, _, err := net.SplitHostPort(r.RemoteAddr)
 	host := r.Host
 	if name, _, splitErr := net.SplitHostPort(host); splitErr == nil {
 		host = name
 	}
-	if err != nil || !net.ParseIP(remote).IsLoopback() ||
-		(host != "localhost" && !net.ParseIP(strings.Trim(host, "[]")).IsLoopback()) || r.Header.Get("Origin") != "" {
+	return err == nil && net.ParseIP(remote).IsLoopback() &&
+		(host == "localhost" || net.ParseIP(strings.Trim(host, "[]")).IsLoopback()) && r.Header.Get("Origin") == ""
+}
+
+func (s *Server) serveProfileSettings(w http.ResponseWriter, r *http.Request) {
+	if !localAdminRequest(r) {
 		http.Error(w, "local settings endpoint", http.StatusForbidden)
 		return
 	}

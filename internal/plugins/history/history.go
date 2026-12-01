@@ -113,7 +113,7 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 	}
 	return h.Tool(pluginrt.Tool{
 		Approval: "write",
-		Name:     "compress", Description: "Commit summaries of current Foldport history offers. Copy the full hashed start and end refs from a Foldport offer. Call only when the current request includes an offer.",
+		Name:     "compress", Description: "Commit summaries of current Foldport history offers. Copy the full hashed start and end refs from the same current offer. Call only when this request includes an offer. If a failure returns a Foldport ticket number, use it to track the problem and wait for a fresh offer before retrying.",
 		Target: "history.compress", InputSchema: json.RawMessage(`{"type":"object","properties":{"content":{"type":"string","minLength":1}},"required":["content"],"additionalProperties":false}`),
 	})
 }

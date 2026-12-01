@@ -12,8 +12,8 @@
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body, h1, h2, h3, p, dl, dd { margin: 0; }
-button, input, select { font: inherit; }
-button, input, select {
+button, input, select, textarea { font: inherit; }
+button, input, select, textarea {
   min-block-size: 2.5rem;
   border: 1px solid var(--line);
   border-radius: .55rem;
@@ -80,6 +80,23 @@ table { inline-size: 100%; border-collapse: separate; border-spacing: 0; text-al
 .status[data-state="open"] { color: #175d48; background: #def0e7; }
 .group { color: var(--accent); background: var(--accent-light); }
 .pager { padding: .65rem 1rem; }
+.tickets { margin-block-end: 1rem; }
+.ticket-list-status { padding: 0 1rem .55rem; }
+.ticket-table thead { position: sticky; inset-block-start: 0; z-index: 1; }
+.ticket-table thead th { background: #edf3f5; color: #3a5062; font-size: .78rem; text-align: start; }
+.ticket-table th, .ticket-table td { padding: .55rem .75rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+.ticket-table tbody th { min-inline-size: 14rem; max-inline-size: 32rem; font-weight: 600; }
+.ticket-table .numeric { text-align: end; font-variant-numeric: tabular-nums; }
+.ticket-table td, .ticket-table th { overflow-wrap: anywhere; }
+.ticket-table summary { cursor: pointer; }
+.ticket-table details p { margin-block-start: .3rem; font-weight: 400; }
+.ticket-copy { white-space: pre-wrap; }
+.ticket-editor { border-block-start: 1px solid var(--line); padding: .85rem 1rem; }
+.ticket-editor h3 { font-size: 1rem; }
+.ticket-editor fieldset { display: grid; justify-items: start; gap: .35rem; border: 0; padding: .55rem 0 0; margin: 0; min-inline-size: 0; }
+.ticket-editor :is(select, textarea) { padding-inline: .55rem; }
+.ticket-editor textarea { inline-size: min(100%, 36rem); resize: vertical; }
+.ticket-update-status:not(:empty) { padding: .65rem 1rem; }
 .details { overflow-wrap: anywhere; }
 .session-summary { padding: .85rem 1rem; }
 .session-summary h3 { font-size: 1.15rem; line-height: 1.35; margin-bottom: .35rem; }

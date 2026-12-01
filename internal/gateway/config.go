@@ -54,6 +54,7 @@ func NewRelay(address string) (*httputil.ReverseProxy, error) {
 		},
 		ModifyResponse: func(r *http.Response) error {
 			r.Header.Del(frame.SummaryStatusHeader)
+			r.Header.Del("X-Foldport-Ticket")
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {

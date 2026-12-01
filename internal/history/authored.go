@@ -397,7 +397,9 @@ func Compress(ctx context.Context, store *archive.Store, session string, ttl tim
 		lines.Reset()
 		return nil
 	}
+	lineNumber := 0
 	for rest := strings.TrimSpace(content); rest != ""; {
+		lineNumber++
 		line, tail, _ := strings.Cut(rest, "\n")
 		rest = tail
 		h := strings.TrimSpace(line)
@@ -407,7 +409,7 @@ func Compress(ctx context.Context, store *archive.Store, session string, ttl tim
 			}
 			batch = append(batch, archive.FoldSubmission{StartRef: m[1], EndRef: m[2], Topic: strings.TrimSpace(m[3])})
 		} else if len(batch) == 0 || looksLikeRange.MatchString(h) {
-			return nil, errors.New("copy both full hashed refs (mNNNNN_<hash>) from a current Foldport history offer, then start the summary on the next line. If there is no current offer, continue without calling compress")
+			return nil, fmt.Errorf("copy both full hashed refs (mNNNNN_<hash>) from a current Foldport history offer, then start the summary on the next line; invalid range header on line %d. If there is no current offer, continue without calling compress", lineNumber)
 		} else {
 			lines.WriteString(line)
 			lines.WriteByte('\n')

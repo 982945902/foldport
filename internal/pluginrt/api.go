@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"foldport/internal/storagecfg"
+	"foldport/internal/tickets"
 	"foldport/internal/workflow"
 )
 
@@ -90,6 +91,7 @@ type Call struct {
 	Group   string
 	Profile string
 	Header  http.Header
+	Tickets *tickets.Store
 	mu      sync.RWMutex
 	values  map[any]any
 }

@@ -335,7 +335,7 @@ func (s *Store) CommitHistoryFolds(ctx context.Context, session string, ttl time
 		err := tx.QueryRowContext(ctx, `SELECT a.first,b.past FROM history_offers a JOIN history_offers b ON a.session=b.session
 		    WHERE a.session=? AND a.start_ref=? AND b.end_ref=? AND a.first<=b.first`, session, f.StartRef, f.EndRef).Scan(&v.first, &v.past)
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, errStaleFold
+			return nil, fmt.Errorf("%w: %s–%s; wait for a fresh history offer", errStaleFold, f.StartRef, f.EndRef)
 		}
 		if err != nil {
 			return nil, err
@@ -382,6 +382,9 @@ func (s *Store) CommitHistoryFolds(ctx context.Context, session string, ttl time
 		}
 		body, deadline, err := foldOriginal(ctx, tx, session, f, now.UnixMicro())
 		if err != nil {
+			if errors.Is(err, errStaleFold) {
+				return nil, fmt.Errorf("%w in %s–%s", err, f.StartRef, f.EndRef)
+			}
 			return nil, err
 		}
 		if f.MessageBytes >= len(body)-2 {
