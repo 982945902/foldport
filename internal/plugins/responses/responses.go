@@ -139,14 +139,19 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	snapshot := snapshotPrompt(original, body, window, trace)
 	ctx, completion := promptstats.WithCompletion(ctx)
-	h.route.Relay.ServeHTTP(w, r.WithContext(ctx))
-	if completion.Successful() {
+	// ReverseProxy can abort when a client closes after the terminal event.
+	// Preserve a completed sample even if stream cleanup panics with ErrAbortHandler.
+	defer func() {
+		if !completion.Successful() {
+			return
+		}
 		storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		defer cancel()
 		if err := h.metrics.Record(storeCtx, call.Group, call.Session, snapshot); err != nil {
 			log.Printf("record context metrics for request %s: %v", call.RequestID, err)
 		}
-	}
+	}()
+	h.route.Relay.ServeHTTP(w, r.WithContext(ctx))
 }
 
 func readRequest(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {

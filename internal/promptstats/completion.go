@@ -11,7 +11,8 @@ import (
 type completionKey struct{}
 
 // Completion observes upstream bytes without buffering or changing the relay.
-// A streaming request is counted only after a Responses completion event and EOF.
+// A complete SSE terminal event establishes success even if the client closes
+// the connection before the upstream body reaches EOF.
 type Completion struct {
 	stream, eof, terminal, failed bool
 	line                          [192]byte
@@ -47,7 +48,10 @@ func ObserveResponse(r *http.Response) {
 }
 
 func (c *Completion) Successful() bool {
-	return c.eof && (!c.stream || c.terminal && !c.failed)
+	if c.stream {
+		return c.terminal && !c.failed
+	}
+	return c.eof
 }
 
 type observedBody struct {

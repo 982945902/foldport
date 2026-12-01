@@ -1,6 +1,8 @@
 package gateway_test
 
 import (
+	"bufio"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -34,6 +36,15 @@ func TestPromptMetricsCompletedStreams(t *testing.T) {
 			return
 		case "failed":
 			fmt.Fprint(w, "event: response.failed\r\ndata: {}\r\n\r\n")
+			return
+		case "terminal then cancel", "delta then cancel":
+			event := "response.completed"
+			if r.Header.Get("X-Test-Case") == "delta then cancel" {
+				event = "response.output_text.delta"
+			}
+			fmt.Fprintf(w, "event: %s\ndata: {}\n\n", event)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
 			return
 		}
 		fmt.Fprint(w, `data: {"type":"response.completed","response":{}}`+"\n\n")
@@ -96,5 +107,48 @@ func TestPromptMetricsCompletedStreams(t *testing.T) {
 	}
 	if requests != 2 || total != 0 || s.Model != "fast" || firstAt >= latestAt || s.Parts["dialogue"] <= 0 {
 		t.Fatalf("incorrect completion accounting: requests=%d total=%d first=%d latest=%d snapshot=%+v", requests, total, firstAt, latestAt, s)
+	}
+
+	finished := make(chan struct{}, 1)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() { finished <- struct{}{} }()
+		srv.ServeHTTP(w, r)
+	}))
+	defer proxy.Close()
+	for _, label := range []string{"terminal then cancel", "delta then cancel"} {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		body := fmt.Sprintf(`{"model":%q,"stream":true,"input":"prompt text"}`, label)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, proxy.URL+"/v1/responses", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Foldport-Session", "closed-streams")
+		req.Header.Set("X-Test-Case", label)
+		resp, err := proxy.Client().Do(req)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		reader := bufio.NewReader(resp.Body)
+		for {
+			line, readErr := reader.ReadString('\n')
+			if readErr != nil || line == "\n" {
+				err = readErr
+				break
+			}
+		}
+		cancel()
+		resp.Body.Close()
+		<-finished
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.QueryRow(`SELECT requests,snapshot FROM prompt_metrics WHERE session='closed-streams'`).Scan(&requests, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &s); err != nil || requests != 1 || s.Model != "terminal then cancel" {
+		t.Fatalf("early close accounting: requests=%d snapshot=%+v err=%v", requests, s, err)
 	}
 }
