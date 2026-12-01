@@ -60,6 +60,17 @@ type block struct {
 // appends cannot change an already published block. Forks and edits recompute
 // from the supplied items and never consult a prior request's positions.
 func Project(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, policy Policy) ([]byte, error) {
+	return project(ctx, store, session, ttl, body, policy, nil)
+}
+
+// ProjectWithOffers also reports whether the forwarded turn has structured offers.
+func ProjectWithOffers(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, policy Policy) ([]byte, bool, error) {
+	var offered bool
+	out, err := project(ctx, store, session, ttl, body, policy, &offered)
+	return out, offered, err
+}
+
+func project(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, policy Policy, offered *bool) ([]byte, error) {
 	if err := policy.Validate(); err != nil {
 		return nil, err
 	}
@@ -67,7 +78,7 @@ func Project(ctx context.Context, store *archive.Store, session string, ttl time
 		return nil, err
 	}
 	if policy.Author == "model" {
-		return projectAuthored(ctx, store, session, ttl, body, policy)
+		return projectAuthored(ctx, store, session, ttl, body, policy, offered)
 	}
 	if len(body) < policy.TriggerBytes {
 		return body, nil

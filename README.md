@@ -65,7 +65,7 @@ curl -N http://127.0.0.1:18643/v1/responses \
 |---|---|
 | `proxy`、`responses` | `proxy` 直接转发。`responses` 解码 JSON 或 gzip，调用路由绑定的工作流，再向上游转发；支持 `context_tokens` 和 `max_body_bytes`。 |
 | `archive` | 分组存储服务 `archive.store` 和 `archive.capture` 算子。`retention: "0s"` 表示永久保留，`promote_live` 可提升当前会话仍有效的旧引用。 |
-| `history` | `history.project` 投影可验证的历史块。`author: "model"` 配合回取或展开能力可提供工具 `compress`。`token_trigger` 按窗口使用率和可折叠内容触发。 |
+| `history` | `history.project` 投影可验证的历史块。`author: "model"` 配合回取或展开能力提供 `foldport_submit_summary` 和旧版 `compress`。`token_trigger` 按窗口使用率和可折叠内容触发。 |
 | `jev` | `jev.prepare` 给出 `owned` 和 `armed`，`jev.render` 应用已确认的首见决定；具名子图 `jev.first_view` 组合两步。随仓 `migrated` 在两步之间显式插入归档和历史投影。 |
 | `compress` | `excerpt.compress` 根据 `defaults` 的 `strategy`、`min_bytes`、`max_bytes` 生成可回取的工具摘录。 |
 | `quiet_history` | 可选。历史插件按新增的可折叠内容决定何时提示模型，已完成的静默命令和归档工具回执直接通过。 |
@@ -77,6 +77,8 @@ curl -N http://127.0.0.1:18643/v1/responses \
 归档组合将收到的用户及助手文本、字符串工具输出批量写入会话所在组；历史折叠另外保存完整的原始 items。每组有独立的 `.state/groups/<组名>/archive.sqlite`、WAL 和连接池。已有且仍有效的原文重放只查元数据。新写入和保留期提升须等该组提交，不阻塞其他组的写锁。
 
 `migrated` 使用估算的文本 token。常规提示要求自基准增长至少 22,500 token、可折叠历史达到 50,000 token。刚接触已有长历史时，窗口使用率达到 45% 且已有 50,000 token 可折叠即可提示。窗口使用率达到 75% 后按可折叠量提示，下限为 5,000 token 与窗口 1% 中较大的一项。保留用户消息、最近 3 个输入项和约 5,000 token。
+
+模型的请求声明 `foldport_submit_summary` 时，Foldport 为本轮可压缩的区间提供短 `offer_id`。调用参数为 `{"summaries":[{"offer_id":"o_…","summary":"…","topic":"可选"}]}`。结果按提交顺序返回，每项包含 `offer_id` 和对应的归档 `ref` 或错误。失效的 ID 需要等下一轮 offer。只声明旧工具 `compress` 的客户端仍收到带哈希的区间，可继续提交 `{"content":"…"}`。两条入口生成的 `fp_…` 都可回取原文。
 
 使用 OMP 扩展时设 `FOLDPORT_PROFILE=summary`，可用 Magpie 的 `group/foldport-summary` 后台生成摘要。默认目标是主模型窗口的一半，可用 `history.config.summarizer.auto_target_tokens` 调整。当投影后的文本超出目标至少 4,096 token，且预计可省至少 4,096 token 时启动。每批最多 4 段，每段默认最多 24 KiB，输出上限为 768 token，每批超时 20 秒。摘要生成失败或估算收益不足时退避 10 分钟。Foldport 保留当前用户轮次，后续请求匹配原范围时才落盘和回放摘要。已提交的折叠可通过 `search_context`、`foldport_retrieve` 或 `foldport_expand` 找回。
 

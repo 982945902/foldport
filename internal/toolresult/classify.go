@@ -51,6 +51,12 @@ func foldportTool(name, remote string) bool {
 	return strings.Trim(suffix, "0123456789") == ""
 }
 
+const SummaryTool = "foldport_submit_summary"
+
+func IsSummarySubmission(name string) bool { return foldportTool(name, SummaryTool) }
+
+func IsCompression(name string) bool { return foldportTool(name, "compress") }
+
 // IsRecovery identifies calls that deliberately read original archive data.
 func IsRecovery(name string) bool {
 	if foldportTool(name, "foldport_retrieve") || foldportTool(name, "foldport_expand") {
@@ -91,6 +97,24 @@ func compressReceipt(output string) bool {
 	return err == io.EOF
 }
 
+func summaryReceipt(output string) bool {
+	var receipt struct {
+		Results []struct {
+			Ref   string `json:"ref"`
+			Error string `json:"error"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(output), &receipt); err != nil || len(receipt.Results) == 0 {
+		return false
+	}
+	for _, r := range receipt.Results {
+		if r.Error != "" || !archiveRef(r.Ref) {
+			return false
+		}
+	}
+	return true
+}
+
 func consume(d *json.Decoder, want json.Token) bool {
 	tok, err := d.Token()
 	return err == nil && tok == want
@@ -105,7 +129,7 @@ func Classify(name, arguments, output string) Disposition {
 	if archive.IsToolPointer(output) {
 		return Recovery
 	}
-	if foldportTool(name, "compress") && compressReceipt(output) {
+	if IsCompression(name) && compressReceipt(output) || IsSummarySubmission(name) && summaryReceipt(output) {
 		return Recovery
 	}
 	if !IsShell(name) {

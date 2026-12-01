@@ -66,7 +66,7 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 			var body []byte
 			var started bool
 			if summarizer == nil {
-				body, err = folds.Project(ctx, store, c.Session, a.TTL, f.Body, policy)
+				body, f.HistoryOffers, err = folds.ProjectWithOffers(ctx, store, c.Session, a.TTL, f.Body, policy)
 			} else {
 				body, started, err = summarizer.Project(ctx, store, c.Session, a.TTL, f.Body, policy)
 			}
@@ -111,9 +111,12 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 	}); err != nil {
 		return err
 	}
-	return h.Tool(pluginrt.Tool{
+	if err := h.Tool(pluginrt.Tool{
 		Approval: "write",
 		Name:     "compress", Description: "Commit summaries of current Foldport history offers. Copy the full hashed start and end refs from the same current offer. Call only when this request includes an offer. If a failure returns a Foldport ticket number, use it to track the problem and wait for a fresh offer before retrying.",
 		Target: "history.compress", InputSchema: json.RawMessage(`{"type":"object","properties":{"content":{"type":"string","minLength":1}},"required":["content"],"additionalProperties":false}`),
-	})
+	}); err != nil {
+		return err
+	}
+	return registerSummaryTool(h, a, p, &nudges)
 }

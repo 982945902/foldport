@@ -25,28 +25,31 @@ type declaration struct {
 	Tools        []declaration `json:"tools"`
 }
 
-// Bili can also own a bare compress. Only accept the bare alias with the
-// Foldport declaration, and prefer the collision-free spelling when present.
-func compressionTool(body []byte) string {
+// Prefer the structured tool when this request declares it. A forced legacy
+// tool or a client that only declares the legacy tool still gets hashed refs.
+func compressionTool(body []byte) (name string, structured bool) {
 	var r struct {
 		Tools             []declaration   `json:"tools"`
 		ToolChoice        json.RawMessage `json:"tool_choice"`
 		ContextManagement json.RawMessage `json:"context_management"`
 	}
 	if json.Unmarshal(body, &r) != nil || (len(r.ContextManagement) != 0 && string(r.ContextManagement) != "null") {
-		return ""
+		return "", false
 	}
 	var forced string
 	switch string(r.ToolChoice) {
 	case "", "null", `"auto"`, `"required"`:
 	default:
-		var choice struct{ Type, Name string }
+		var choice struct{ Type, Name, Namespace string }
 		if json.Unmarshal(r.ToolChoice, &choice) != nil || choice.Type != "function" || choice.Name == "" {
-			return ""
+			return "", false
 		}
 		forced = choice.Name
+		if choice.Namespace != "" {
+			forced = choice.Namespace + "." + forced
+		}
 	}
-	var preferred, alias string
+	var modern, preferred, alias string
 	var visit func([]declaration, string)
 	visit = func(tools []declaration, prefix string) {
 		for _, t := range tools {
@@ -61,21 +64,27 @@ func compressionTool(body []byte) string {
 			if t.Type != "function" || (forced != "" && name != forced) {
 				continue
 			}
-			switch t.Name {
-			case "foldport_compress":
-				preferred = name
-			case "compress":
-				if strings.Contains(strings.ToLower(t.Description), "foldport") {
+			if toolresult.IsSummarySubmission(t.Name) && strings.Contains(strings.ToLower(t.Description), "foldport") {
+				modern = name
+				continue
+			}
+			if t.Name == "foldport_compress" || toolresult.IsCompression(t.Name) && strings.Contains(strings.ToLower(t.Description), "foldport") {
+				if t.Name == "compress" {
 					alias = name
+				} else {
+					preferred = name
 				}
 			}
 		}
 	}
 	visit(r.Tools, "")
-	if preferred != "" {
-		return preferred
+	if modern != "" {
+		return modern, true
 	}
-	return alias
+	if preferred != "" {
+		return preferred, false
+	}
+	return alias, false
 }
 
 // Signed reasoning, users, media, and unknown items stay on the wire. An
@@ -234,9 +243,9 @@ func foldOffers(ctx context.Context, session string, body []byte, items []item, 
 	return offers, nil
 }
 
-func projectAuthored(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, p Policy) ([]byte, error) {
+func projectAuthored(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, p Policy, offered *bool) ([]byte, error) {
 	if p.TokenTrigger && p.window > 0 && p.nudges != nil && store != nil {
-		return projectTokenNudge(ctx, store, session, ttl, body, p)
+		return projectTokenNudge(ctx, store, session, ttl, body, p, offered)
 	}
 	large := len(body) >= p.TriggerBytes
 	if p.QuietReceipts && !large {
@@ -259,8 +268,9 @@ func projectAuthored(ctx context.Context, store *archive.Store, session string, 
 	var items []item
 	var groups []archive.FoldOffer
 	var tool string
+	var structured bool
 	if end != 0 && large && !p.QuietReceipts {
-		tool = compressionTool(body)
+		tool, structured = compressionTool(body)
 	}
 	if end != 0 && (tool != "" || p.QuietReceipts) {
 		items, err = readItems(ctx, body, start, end, 0, p.QuietReceipts)
@@ -272,7 +282,7 @@ func projectAuthored(ctx context.Context, store *archive.Store, session string, 
 			return nil, err
 		}
 		if p.QuietReceipts && large && len(groups) != 0 && !quietResultBatch(items) {
-			tool = compressionTool(body)
+			tool, structured = compressionTool(body)
 		}
 	}
 	if store == nil {
@@ -289,14 +299,18 @@ func projectAuthored(ctx context.Context, store *archive.Store, session string, 
 	if p.QuietReceipts {
 		gate = p.BlockBytes
 	}
-	views, offers, err := store.SyncFoldOffers(ctx, session, ttl, groups, tool != "", gate)
+	syncOffers := store.SyncFoldOffers
+	if structured {
+		syncOffers = store.SyncFoldOfferIDs
+	}
+	views, offers, err := syncOffers(ctx, session, ttl, groups, tool != "", gate)
 	if err != nil {
 		return nil, err
 	}
-	return renderAuthored(ctx, body, items, views, offers, tool, p)
+	return renderAuthored(ctx, body, items, views, offers, tool, p, structured, offered)
 }
 
-func renderAuthored(ctx context.Context, body []byte, items []item, views []archive.FoldView, offers []archive.FoldOffer, tool string, p Policy) ([]byte, error) {
+func renderAuthored(ctx context.Context, body []byte, items []item, views []archive.FoldView, offers []archive.FoldOffer, tool string, p Policy, structured bool, offered *bool) ([]byte, error) {
 	if len(offers) == 0 && len(views) == 0 {
 		return body, nil
 	}
@@ -319,9 +333,17 @@ func renderAuthored(ctx context.Context, body []byte, items []item, views []arch
 		}
 		o := offers[i]
 		if hint.Len() == 0 {
-			fmt.Fprintf(&hint, "Use %s for consumed history. Copy the full start and end refs from the same offered line, including their hash suffixes. Submit one batched content string with a '<start-ref>–<end-ref> optional topic' header and a newline before each summary. Each line is a separate contiguous range; submit separate summaries for separate lines. Item numbers are only for locating the source. Preserve decisions, evidence, and outstanding work. Write at least %d UTF-16 units of summary across the batch and at most %d per summary.\n", tool, p.MinSummaryChars, p.MaxSummaryChars)
+			if structured {
+				fmt.Fprintf(&hint, "Use %s to summarize consumed history. Submit {\"summaries\":[{\"offer_id\":\"<offered ID>\",\"summary\":\"…\",\"topic\":\"optional\"}]}. Use one summary per ID, with %d–%d UTF-16 units each. Preserve decisions, evidence, and outstanding work. Item numbers locate the source.\n", tool, p.MinSummaryChars, p.MaxSummaryChars)
+			} else {
+				fmt.Fprintf(&hint, "Use %s for consumed history. Copy the full start and end refs from the same offered line, including their hash suffixes. Submit one batched content string with a '<start-ref>–<end-ref> optional topic' header and a newline before each summary. Each line is a separate contiguous range; submit separate summaries for separate lines. Item numbers are only for locating the source. Preserve decisions, evidence, and outstanding work. Write at least %d UTF-16 units of summary across the batch and at most %d per summary.\n", tool, p.MinSummaryChars, p.MaxSummaryChars)
+			}
 		}
 		i++
+		if structured {
+			fmt.Fprintf(&hint, "%s (items %d–%d)\n", o.ID, o.First+1-removed, o.Past-removed)
+			continue
+		}
 		for i < len(offers) && o.Past == offers[i].First {
 			o.Past, o.EndRef = offers[i].Past, offers[i].EndRef
 			i++
@@ -340,6 +362,9 @@ func renderAuthored(ctx context.Context, body []byte, items []item, views []arch
 		}{"developer", hint.String()})
 		out.Write(msg)
 		last = at
+		if structured && offered != nil {
+			*offered = true
+		}
 	}
 	out.Write(body[last:])
 	return out.Bytes(), nil

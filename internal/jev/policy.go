@@ -41,6 +41,9 @@ func (p Policy) excludes(tool string) bool {
 	if strings.EqualFold(p.ToolName, tool) {
 		return true
 	}
+	if toolresult.IsSummarySubmission(name) {
+		return true
+	}
 	for _, pattern := range p.ExcludeTools {
 		pat := strings.ToLower(pattern)
 		if prefix, glob := strings.CutSuffix(pat, "*"); (glob && strings.HasPrefix(name, prefix)) || name == pat {

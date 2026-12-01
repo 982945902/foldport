@@ -8,9 +8,13 @@ import (
 	"foldport/internal/textunit"
 )
 
-func projectTokenNudge(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, p Policy) ([]byte, error) {
+func projectTokenNudge(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, p Policy, offered *bool) ([]byte, error) {
 	start, end, err := inputRange(body)
-	if err != nil || end == 0 {
+	if err != nil {
+		return nil, err
+	}
+	if end == 0 {
+		_, _, err := store.SyncFoldOffers(ctx, session, ttl, nil, false, 0)
 		return body, err
 	}
 	items, err := readItems(ctx, body, start, end, 0, p.QuietReceipts)
@@ -28,24 +32,26 @@ func projectTokenNudge(ctx context.Context, store *archive.Store, session string
 	if err != nil {
 		return nil, err
 	}
-	tool := compressionTool(body)
+	tool, structured := compressionTool(body)
 	if tool != "" && !(p.QuietReceipts && quietResultBatch(items)) {
 		available, pending := nudgeCandidates(body, items, selectUnfolded(units, views), p.QuietReceipts)
 		if p.nudges.offer(summaryOwner{store, session}, p.window, tokensForView(body, items, views), pending) {
-			// Store every indivisible endpoint so a model can combine or shorten
-			// an offered run without losing the archive's contiguity checks.
-			_, offers, err := store.SyncFoldOffers(ctx, session, ttl, available, true, 0)
+			syncOffers := store.SyncFoldOffers
+			if structured {
+				syncOffers = store.SyncFoldOfferIDs
+			}
+			_, offers, err := syncOffers(ctx, session, ttl, available, true, 0)
 			if err != nil {
 				return nil, err
 			}
-			return renderAuthored(ctx, body, items, views, offers, tool, p)
+			return renderAuthored(ctx, body, items, views, offers, tool, p, structured, offered)
 		}
 	}
 	// Clear obsolete grants without rewriting source bodies on non-nudge turns.
 	if _, _, err := store.SyncFoldOffers(ctx, session, ttl, nil, false, 0); err != nil {
 		return nil, err
 	}
-	return renderAuthored(ctx, body, items, views, nil, "", p)
+	return renderAuthored(ctx, body, items, views, nil, "", p, false, offered)
 }
 
 func nudgeCandidates(body []byte, items []item, units []archive.FoldOffer, quiet bool) ([]archive.FoldOffer, int) {

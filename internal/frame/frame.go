@@ -19,6 +19,7 @@ type Frame struct {
 	Body          []byte
 	ContextTokens int
 	PreserveTools bool
+	HistoryOffers bool // the projection appended a structured history offer
 	Header        http.Header
 	Recover       func(context.Context, error) bool
 	cleanup       []func()

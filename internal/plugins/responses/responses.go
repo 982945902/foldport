@@ -58,6 +58,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	offers := false
 	if !stateless && h.route.Workflow != "" {
 		call := pluginrt.FromContext(ctx)
 		host.Attach(call)
@@ -72,6 +73,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			defer f.Finish()
 			_, err = h.route.Profile.Invoke(ctx, call, h.route.Workflow, nil, nil)
 			if err != nil && ctx.Err() == nil && f.Recover != nil && f.Recover(ctx, err) {
+				f.HistoryOffers = false
 				err = nil
 			}
 		}()
@@ -94,10 +96,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		body = f.Body
+		offers = f.HistoryOffers
 	}
 	if ctx.Err() != nil {
 		return
 	}
+	body = filterHistoryTools(body, offers)
 	ompwire.StripHeaders(r.Header)
 	w.Header().Set("X-Foldport-Input-Bytes", strconv.Itoa(inputBytes))
 	w.Header().Set("X-Foldport-Forwarded-Bytes", strconv.Itoa(len(body)))
