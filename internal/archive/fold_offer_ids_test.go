@@ -24,7 +24,7 @@ func TestStructuredFoldOfferGrants(t *testing.T) {
 		{First: 2, Past: 3, StartRef: "item-2", EndRef: "item-2", Body: []byte(`"second item"`), Separator: []byte(",\n\t"), Weight: 1},
 		{First: 4, Past: 5, StartRef: "item-4", EndRef: "item-4", Body: []byte(`"fourth item"`), Separator: []byte(","), Weight: 1},
 	}
-	_, offers, err := store.SyncFoldOfferIDs(ctx, "current", 0, units, true, 1)
+	_, offers, err := store.SyncFoldOfferIDs(ctx, "current", 0, units, true, 1, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +36,7 @@ func TestStructuredFoldOfferGrants(t *testing.T) {
 	}
 
 	submission := FoldSubmission{StartRef: "item-4", EndRef: "item-4", Summary: "summary", MessageBytes: 8}
-	_, otherOffers, err := store.SyncFoldOfferIDs(ctx, "other", 0, units, true, 1)
+	_, otherOffers, err := store.SyncFoldOfferIDs(ctx, "other", 0, units, true, 1, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +61,7 @@ func TestStructuredFoldOfferGrants(t *testing.T) {
 		t.Fatalf("repeat = %q, %v (wanted %q)", repeat, err, ref)
 	}
 
-	views, next, err := store.SyncFoldOfferIDs(ctx, "current", 0, units, false, 1)
+	views, next, err := store.SyncFoldOfferIDs(ctx, "current", 0, units, false, 1, 0)
 	if err != nil || len(next) != 0 || len(views) != 1 || views[0].Ref != ref {
 		t.Fatalf("sync after commit = %+v, %+v, %v", views, next, err)
 	}
@@ -101,7 +101,7 @@ func TestStructuredFoldOfferSize(t *testing.T) {
 		{First: 3, Past: 5, StartRef: "item-3", EndRef: "item-4", Body: large, Separator: []byte(","), Weight: 1},
 		{First: 5, Past: 6, StartRef: "item-5", EndRef: "item-5", Body: small, Separator: []byte(","), Weight: 1},
 	}
-	_, offers, err := store.SyncFoldOfferIDs(ctx, "session", 0, units, true, 1)
+	_, offers, err := store.SyncFoldOfferIDs(ctx, "session", 0, units, true, 1, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

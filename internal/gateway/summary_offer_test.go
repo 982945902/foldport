@@ -98,11 +98,12 @@ func TestSummaryOfferProtocol(t *testing.T) {
 	const both = older + "," + newer
 	input := body(both, oldLeft, oldRight)
 	forwarded := request("/v1/responses", session, input)
-	ids := regexp.MustCompile(`o_[A-Za-z0-9_-]{11} \(items`).FindAllString(forwarded, -1)
+	offerPattern := regexp.MustCompile(`(o_[A-Za-z0-9_-]{11}) \(items [0-9]+–[0-9]+, budget [1-9][0-9]* bytes\)`)
+	ids := offerPattern.FindAllStringSubmatch(forwarded, -1)
 	if len(ids) != 2 || strings.Contains(forwarded, `"name":"compress"`) || strings.Contains(forwarded, "Copy the full start and end refs") || !strings.Contains(forwarded, `"name":"foldport_submit_summary"`) {
 		t.Fatalf("expected only the structured tool with two offered ranges: %v; tool or offer missing in %.260s", ids, forwarded)
 	}
-	id0, id1 := strings.Fields(ids[0])[0], strings.Fields(ids[1])[0]
+	id0, id1 := ids[0][1], ids[1][1]
 	type result struct {
 		OfferID  string `json:"offer_id"`
 		Ref      string `json:"ref"`
@@ -145,5 +146,27 @@ func TestSummaryOfferProtocol(t *testing.T) {
 	}
 	if stale := submit(session, id1)[0]; stale.Ref != "" || !strings.Contains(stale.Error, "no longer active") {
 		t.Fatalf("withdrawn offer accepted: %+v", stale)
+	}
+
+	// A subminimum candidate precedes more valid ranges than one call can carry.
+	long := fmt.Appendf(nil, `{"tools":[%s],"input":[{"role":"user","content":"start"},{"role":"assistant","content":%q}`, newer, strings.Repeat("x", 50))
+	for i := 0; i < 70; i++ {
+		long = fmt.Appendf(long, `,{"role":"user","content":"boundary"},{"role":"assistant","content":%q}`, oldLeft)
+	}
+	long = append(long, `,{"role":"user","content":"next"}]}`...)
+	const longSession = "wide-structured-batch"
+	wide := request("/v1/responses", longSession, string(long))
+	wideIDs := offerPattern.FindAllStringSubmatch(wide, -1)
+	if len(wideIDs) != 64 || strings.Contains(wide, "(items 2–2,") {
+		t.Fatalf("offered %d ranges; a single batch must fit the schema and skip unusable ranges", len(wideIDs))
+	}
+	batch := make([]string, len(wideIDs))
+	for i, match := range wideIDs {
+		batch[i] = match[1]
+	}
+	for _, r := range submit(longSession, batch...) {
+		if !strings.HasPrefix(r.Ref, "fp_") || r.Error != "" {
+			t.Fatalf("advertised batch could not be submitted: %+v", r)
+		}
 	}
 }

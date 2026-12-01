@@ -47,6 +47,7 @@ type FoldOffer struct {
 	StartRef, EndRef string
 	Separator, Body  []byte
 	Weight           int // meaningful wire bytes, zero for protected or uneconomic groups
+	SourceBytes      int // original item bytes, set on advertised structured ranges
 }
 
 type FoldView struct {
@@ -170,15 +171,16 @@ type retainedOffer struct {
 // and publication so parallel retries can advertise a new batch only once.
 // gate == 0 preserves the legacy all-eligible-groups cadence.
 func (s *Store) SyncFoldOffers(ctx context.Context, session string, ttl time.Duration, units []FoldOffer, advertise bool, gate int) ([]FoldView, []FoldOffer, error) {
-	return s.syncFoldOffers(ctx, session, ttl, units, advertise, gate, false)
+	return s.syncFoldOffers(ctx, session, ttl, units, advertise, gate, -1)
 }
 
 // SyncFoldOfferIDs publishes IDs for advertised ranges at eligible group boundaries.
-func (s *Store) SyncFoldOfferIDs(ctx context.Context, session string, ttl time.Duration, units []FoldOffer, advertise bool, gate int) ([]FoldView, []FoldOffer, error) {
-	return s.syncFoldOffers(ctx, session, ttl, units, advertise, gate, true)
+func (s *Store) SyncFoldOfferIDs(ctx context.Context, session string, ttl time.Duration, units []FoldOffer, advertise bool, gate, minSourceBytes int) ([]FoldView, []FoldOffer, error) {
+	return s.syncFoldOffers(ctx, session, ttl, units, advertise, gate, max(0, minSourceBytes))
 }
 
-func (s *Store) syncFoldOffers(ctx context.Context, session string, ttl time.Duration, units []FoldOffer, advertise bool, gate int, offerIDs bool) ([]FoldView, []FoldOffer, error) {
+func (s *Store) syncFoldOffers(ctx context.Context, session string, ttl time.Duration, units []FoldOffer, advertise bool, gate, minSourceBytes int) ([]FoldView, []FoldOffer, error) {
+	offerIDs := minSourceBytes >= 0
 	if strings.TrimSpace(session) == "" || ttl < 0 || gate < 0 {
 		return nil, nil, errors.New("fold projection requires a session and nonnegative TTL and gate")
 	}
@@ -324,7 +326,7 @@ func (s *Store) syncFoldOffers(ctx context.Context, session string, ttl time.Dur
 		hints = nil
 	}
 	if offerIDs && advertise {
-		hints, err = publishFoldOfferIDs(ctx, tx, session, hints)
+		hints, err = publishFoldOfferIDs(ctx, tx, session, hints, minSourceBytes)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -334,14 +336,17 @@ func (s *Store) syncFoldOffers(ctx context.Context, session string, ttl time.Dur
 
 const maxFoldOfferBytes = 24 << 10
 
-func publishFoldOfferIDs(ctx context.Context, tx *sql.Tx, session string, hints []FoldOffer) ([]FoldOffer, error) {
+// MaxFoldOfferBatch is the maximum number of structured offers in one prompt and submission.
+const MaxFoldOfferBatch = 64
+
+func publishFoldOfferIDs(ctx context.Context, tx *sql.Tx, session string, hints []FoldOffer, minSourceBytes int) ([]FoldOffer, error) {
 	if len(hints) == 0 {
 		return nil, nil
 	}
 	offers := hints[:0]
 	h := sha256.New()
 	var scratch [sha256.Size]byte
-	for i := 0; i < len(hints); {
+	for i := 0; i < len(hints) && len(offers) < MaxFoldOfferBatch; {
 		o := FoldOffer{First: hints[i].First, Past: hints[i].Past, StartRef: hints[i].StartRef, EndRef: hints[i].EndRef}
 		bytes := len(hints[i].Body)
 		i++
@@ -354,6 +359,10 @@ func publishFoldOfferIDs(ctx context.Context, tx *sql.Tx, session string, hints 
 			o.Past, o.EndRef = hints[i].Past, hints[i].EndRef
 			i++
 		}
+		if bytes < minSourceBytes {
+			continue
+		}
+		o.SourceBytes = bytes
 		h.Reset()
 		for _, part := range [...]string{session, o.StartRef, o.EndRef} {
 			binary.BigEndian.PutUint64(scratch[:8], uint64(len(part)))

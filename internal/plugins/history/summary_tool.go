@@ -85,7 +85,7 @@ func registerSummaryTool(h pluginrt.Host, a *scoped.Archive, p folds.Policy, nud
 		Name:     toolresult.SummaryTool,
 		Target:   target,
 		Approval: "write",
-		Description: fmt.Sprintf("Submit summaries for the short IDs in the current Foldport offers. Use one summary of %d–%d UTF-16 units per offer ID. Each result returns a ref on success or an error and any ticket ID. Wait for a fresh offer when a submitted ID is no longer active.", p.MinSummaryChars, p.MaxSummaryChars),
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"summaries":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","properties":{"offer_id":{"type":"string"},"summary":{"type":"string"},"topic":{"type":"string"}},"required":["offer_id","summary"],"additionalProperties":false}}},"required":["summaries"],"additionalProperties":false}`),
+		Description: fmt.Sprintf("Submit up to %d summaries for short IDs in the current Foldport offers. Use %d–%d UTF-16 units and the byte budget shown for each ID. Omit the topic if space is limited. Each result returns a ref or an error and any ticket ID. Wait for a fresh offer when a submitted ID is no longer active.", archive.MaxFoldOfferBatch, p.MinSummaryChars, p.MaxSummaryChars),
+		InputSchema: json.RawMessage(fmt.Sprintf(`{"type":"object","properties":{"summaries":{"type":"array","minItems":1,"maxItems":%d,"items":{"type":"object","properties":{"offer_id":{"type":"string"},"summary":{"type":"string"},"topic":{"type":"string"}},"required":["offer_id","summary"],"additionalProperties":false}}},"required":["summaries"],"additionalProperties":false}`, archive.MaxFoldOfferBatch)),
 	})
 }

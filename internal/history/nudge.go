@@ -36,11 +36,7 @@ func projectTokenNudge(ctx context.Context, store *archive.Store, session string
 	if tool != "" && !(p.QuietReceipts && quietResultBatch(items)) {
 		available, pending := nudgeCandidates(body, items, selectUnfolded(units, views), p.QuietReceipts)
 		if p.nudges.offer(summaryOwner{store, session}, p.window, tokensForView(body, items, views), pending) {
-			syncOffers := store.SyncFoldOffers
-			if structured {
-				syncOffers = store.SyncFoldOfferIDs
-			}
-			_, offers, err := syncOffers(ctx, session, ttl, available, true, 0)
+			_, offers, err := syncAuthoredOffers(ctx, store, session, ttl, available, true, 0, structured, p)
 			if err != nil {
 				return nil, err
 			}

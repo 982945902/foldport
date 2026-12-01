@@ -299,15 +299,22 @@ func projectAuthored(ctx context.Context, store *archive.Store, session string, 
 	if p.QuietReceipts {
 		gate = p.BlockBytes
 	}
-	syncOffers := store.SyncFoldOffers
-	if structured {
-		syncOffers = store.SyncFoldOfferIDs
-	}
-	views, offers, err := syncOffers(ctx, session, ttl, groups, tool != "", gate)
+	views, offers, err := syncAuthoredOffers(ctx, store, session, ttl, groups, tool != "", gate, structured, p)
 	if err != nil {
 		return nil, err
 	}
 	return renderAuthored(ctx, body, items, views, offers, tool, p, structured, offered)
+}
+
+var summaryEnvelopeBytes = len(authoredMessage(exampleRef, "", ""))
+
+func syncAuthoredOffers(ctx context.Context, store *archive.Store, session string, ttl time.Duration, groups []archive.FoldOffer, advertise bool, gate int, structured bool, p Policy) ([]archive.FoldView, []archive.FoldOffer, error) {
+	if structured {
+		// Even an unescaped ASCII summary at the minimum must save at least one byte.
+		minimum := summaryEnvelopeBytes + p.MinSummaryChars + 1
+		return store.SyncFoldOfferIDs(ctx, session, ttl, groups, advertise, gate, minimum)
+	}
+	return store.SyncFoldOffers(ctx, session, ttl, groups, advertise, gate)
 }
 
 func renderAuthored(ctx context.Context, body []byte, items []item, views []archive.FoldView, offers []archive.FoldOffer, tool string, p Policy, structured bool, offered *bool) ([]byte, error) {
@@ -334,14 +341,14 @@ func renderAuthored(ctx context.Context, body []byte, items []item, views []arch
 		o := offers[i]
 		if hint.Len() == 0 {
 			if structured {
-				fmt.Fprintf(&hint, "Use %s to summarize consumed history. Submit {\"summaries\":[{\"offer_id\":\"<offered ID>\",\"summary\":\"…\",\"topic\":\"optional\"}]}. Use one summary per ID, with %d–%d UTF-16 units each. Preserve decisions, evidence, and outstanding work. Item numbers locate the source.\n", tool, p.MinSummaryChars, p.MaxSummaryChars)
+				fmt.Fprintf(&hint, "Use %s to summarize consumed history. Submit {\"summaries\":[{\"offer_id\":\"<offered ID>\",\"summary\":\"…\",\"topic\":\"optional\"}]}. Submit up to %d IDs from this list, with %d–%d UTF-16 units per summary. Each byte budget covers JSON-escaped summary and optional topic together (including the topic newline). Use a shorter summary and omit the topic when the budget is tight. Preserve decisions, evidence, and outstanding work. Item numbers locate the source.\n", tool, archive.MaxFoldOfferBatch, p.MinSummaryChars, p.MaxSummaryChars)
 			} else {
 				fmt.Fprintf(&hint, "Use %s for consumed history. Copy the full start and end refs from the same offered line, including their hash suffixes. Submit one batched content string with a '<start-ref>–<end-ref> optional topic' header and a newline before each summary. Each line is a separate contiguous range; submit separate summaries for separate lines. Item numbers are only for locating the source. Preserve decisions, evidence, and outstanding work. Write at least %d UTF-16 units of summary across the batch and at most %d per summary.\n", tool, p.MinSummaryChars, p.MaxSummaryChars)
 			}
 		}
 		i++
 		if structured {
-			fmt.Fprintf(&hint, "%s (items %d–%d)\n", o.ID, o.First+1-removed, o.Past-removed)
+			fmt.Fprintf(&hint, "%s (items %d–%d, budget %d bytes)\n", o.ID, o.First+1-removed, o.Past-removed, o.SourceBytes-summaryEnvelopeBytes-1)
 			continue
 		}
 		for i < len(offers) && o.Past == offers[i].First {
