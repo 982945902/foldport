@@ -9,6 +9,10 @@ import { buildModel } from '@oh-my-pi/pi-catalog/build';
 
 const provider = 'foldport';
 const api = 'foldport-openai-responses'; // A custom stream must not replace the built-in Responses API.
+// OMP can dispatch through another session's registration for this custom API.
+// Share only the async handoff across extension copies; the hook owns session state.
+const requestKey = Symbol.for('foldport.omp.responses.request.v1');
+const request = globalThis[requestKey] ??= new AsyncLocalStorage();
 const toolPrefix = '[Foldport] ';
 const extensionPath = fileURLToPath(import.meta.url);
 
@@ -92,7 +96,6 @@ export function registerFoldport(pi, {
   const mcpUrl = new URL('../mcp', `${baseUrl}/`);
   const apiKey = process.env.FOLDPORT_API_KEY || localKey;
   const isOurModel = model => model?.provider === provider && model.api === api && model.baseUrl === baseUrl && model.id === modelId;
-  const request = new AsyncLocalStorage();
   const registered = new Map(); // Native name -> last definition registered with OMP.
   const discovered = new Set();
   let selection;
@@ -110,7 +113,7 @@ export function registerFoldport(pi, {
   pi.on('turn_start', clearSummaryStatus);
   pi.on('session_switch', clearSummaryStatus);
 
-  function headersFor(id, initial) {
+  function headersFor(id, initial, requestProfile = profile) {
     const headers = new Headers(initial);
     if (id) headers.set('X-Foldport-Session', id);
     else {
@@ -119,21 +122,29 @@ export function registerFoldport(pi, {
       }
       headers.set('X-Foldport-Stateless', '1');
     }
-    headers.set('X-Foldport-Profile', profile);
+    headers.set('X-Foldport-Profile', requestProfile);
     return headers;
   }
 
   // The request hook sees the local conversation even with --provider-session-id or a shared cache key.
-  // Bind only to our own in-flight serializer, never to a process-wide "current session".
+  // Only the hook running for this request can supply its session and profile.
   pi.on('before_provider_request', ({ payload }, ctx) => {
     if (!isOurModel(ctx.model)) return filterTools(payload, registered);
     const binding = request.getStore();
-    if (!binding) return filterTools(payload, registered);
-    binding.id = sessionId(ctx);
-    binding.summaryTurn = summaryTurn;
-    binding.ui = ctx.hasUI ? ctx.ui : undefined;
-    binding.selection = selection?.owner === binding.id ? selection : undefined;
-    return filterTools(payload, registered, binding.selection);
+    if (binding?.model !== ctx.model) return filterTools(payload, registered);
+    const id = sessionId(ctx);
+    const selected = selection?.owner === id ? selection : undefined;
+    const turn = summaryTurn;
+    const ui = ctx.hasUI ? ctx.ui : undefined;
+    binding.owner = {
+      id, profile, registered, selection: selected,
+      showSummary: ui && (() => {
+        if (turn !== summaryTurn || summaryVisible) return;
+        summaryVisible = true;
+        ui.setStatus('foldport-summary', 'Foldport · 本轮已触发后台摘要');
+      }),
+    };
+    return filterTools(payload, registered, selected);
   });
 
   pi.registerProvider(provider, {
@@ -144,17 +155,21 @@ export function registerFoldport(pi, {
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     }],
     streamSimple(model, context, options = {}) {
-      if (!isOurModel(model)) throw new Error('Foldport provider endpoint mismatch');
+      if (model.provider !== provider || model.api !== api || model.baseUrl !== baseUrl) {
+        throw new Error('Foldport provider endpoint mismatch');
+      }
       const wireModel = buildModel({ ...model, api: 'openai-responses', compat: model.compatConfig });
-      const binding = {};
+      const binding = { model };
       return streamSimple(wireModel, context, {
         ...options,
         preferWebsockets: false, statefulResponses: false,
         // The outer custom API already holds the caller's dispatch permit.
         maxInFlightRequests: {}, beforeDispatch: undefined,
         async onPayload(payload, _wireModel, signal) {
+          binding.owner = undefined;
           const prepared = await request.run(binding, () => options.onPayload?.(payload, model, signal)) ?? payload;
-          const body = filterTools(prepared, registered, binding.selection) ?? prepared;
+          const owner = binding.owner;
+          const body = filterTools(prepared, owner?.registered ?? registered, owner?.selection) ?? prepared;
           // A co-loaded Bili extension can stamp its full-resend envelope in options.onPayload.
           // The native fetch bypasses its transport, so remove the fields that transport consumes.
           delete body.biliMsgIds;
@@ -163,9 +178,9 @@ export function registerFoldport(pi, {
           delete body.biliOmpSyntheticPck;
           // Ownership also permits authored history when Jev must keep tools inline.
           // The gateway verifies the exact native retrieval declaration before emitting a pointer.
-          binding.native = binding.selection?.tools.get('foldport_retrieve')?.remote === 'foldport_retrieve';
+          binding.native = owner?.selection?.tools.get('foldport_retrieve')?.remote === 'foldport_retrieve';
           if (binding.native) {
-            body.biliJevHostSession = binding.id;
+            body.biliJevHostSession = owner.id;
             if (process.env.BILI_JEV_CCR === '1') delete body.biliJevCcr;
             else body.biliJevCcr = false;
           } else {
@@ -179,10 +194,11 @@ export function registerFoldport(pi, {
           if (url !== responsesUrl || init?.method !== 'POST') {
             throw new Error('Refusing to send Foldport session headers outside the configured Responses endpoint');
           }
-          const headers = headersFor(binding.id, init.headers);
+          const owner = binding.owner;
+          const headers = headersFor(owner?.id, init.headers, owner?.profile);
           if (binding.native) {
             headers.set('X-Bili-Plugin', 'omp');
-            headers.set('X-Bili-Plugin-Conversation', binding.id);
+            headers.set('X-Bili-Plugin-Conversation', owner.id);
             headers.set('X-Bili-Host-Recovery-Owner', 'omp');
             if (Number.isSafeInteger(model.contextWindow) && model.contextWindow > 0) {
               headers.set('X-Foldport-Context-Tokens', String(model.contextWindow));
@@ -190,10 +206,8 @@ export function registerFoldport(pi, {
           }
           if (headers.get('authorization') === `Bearer ${localKey}`) headers.delete('authorization');
           const response = await localFetch(input, { ...init, headers, proxy: false, redirect: 'error' });
-          if (binding.ui && binding.summaryTurn === summaryTurn && !summaryVisible &&
-              response.headers.get('X-Foldport-Summary') === 'started') {
-            summaryVisible = true;
-            binding.ui.setStatus('foldport-summary', 'Foldport · 本轮已触发后台摘要');
+          if (response.headers.get('X-Foldport-Summary') === 'started') {
+            owner?.showSummary?.();
           }
           return response;
         },
