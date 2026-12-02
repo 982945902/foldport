@@ -3,7 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f2f5f7" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0a1015" media="(prefers-color-scheme: dark)">
   <title>Foldport · 会话与上下文</title>
   <link rel="stylesheet" href="/style.css">
   <script type="module" src="/app.js"></script>
@@ -11,67 +13,174 @@
 <body>
   <header class="topbar">
     <div class="shell topbar-inner">
-      <div class="brand"><span class="mark" aria-hidden="true"></span>Foldport</div>
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3L3 8l9 5 9-5-9-5z" />
+            <path d="M3 13l9 5 9-5" />
+            <path d="M3 18l9 5 9-5" opacity=".65" />
+          </svg>
+        </span>
+        <div>
+          <span>Foldport</span>
+          <span class="brand-sub">Context Proxy</span>
+        </div>
+      </div>
       <div class="top-actions">
         <span id="health" class="health" data-state="loading">正在连接</span>
-        <button id="refresh" type="button">刷新</button>
+        <button id="refresh" type="button" class="compact">
+          <svg class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65" />
+            <path d="M13.5 2.5v2.8h-2.8" />
+          </svg>
+          刷新
+        </button>
       </div>
     </div>
   </header>
   <main class="shell">
     <section class="heading" aria-labelledby="page-title">
-      <div><h1 id="page-title">会话与上下文</h1><p>查看会话绑定、OMP 进程和历史压缩。</p></div>
+      <div>
+        <h1 id="page-title">会话与上下文</h1>
+        <p>实时观测会话绑定、OMP 进程状态、上下文用量与历史折叠压缩。</p>
+      </div>
       <p id="updated" class="updated" role="status">正在读取本机状态…</p>
     </section>
     <p id="notice" class="notice" hidden role="status"></p>
+
     <dl class="metrics" aria-label="会话概览">
-      <div><dt>已绑定会话</dt><dd id="bound">—</dd></div>
-      <div><dt>OMP 运行中</dt><dd id="running">—</dd></div>
-      <div><dt>有归档的会话</dt><dd id="archived">—</dd></div>
-      <div><dt>Foldport 历史折叠</dt><dd id="folds">—</dd></div>
-    </dl>
-    <form id="global-settings" class="panel profile-settings" action="/api/profiles" method="post" aria-labelledby="global-settings-title">
-      <h2 id="global-settings-title"><label for="global-profile">全局默认 Profile</label></h2>
-      <div class="profile-actions"><select id="global-profile" name="profile" disabled></select><button type="submit" disabled>保存全局配置</button></div>
-      <p id="global-profile-info" class="meta"></p>
-      <p id="global-profile-status" class="meta" role="status"></p>
-    </form>
-    <section class="panel tickets" aria-labelledby="tickets-title">
-      <header class="panel-head"><h2 id="tickets-title">工单</h2><button id="ticket-refresh" type="button">刷新工单</button></header>
-      <form id="ticket-filters" class="filters" aria-label="筛选工单">
-        <select id="ticket-status" aria-label="工单状态">
-          <option value="open">待处理</option><option value="in_progress">处理中</option><option value="resolved">已解决</option><option value="">全部状态</option>
-        </select>
-        <input id="ticket-session" type="search" placeholder="会话 ID" aria-label="按会话 ID 筛选" maxlength="1024">
-        <button type="submit">筛选</button>
-      </form>
-      <p id="ticket-list-status" class="meta ticket-list-status" role="status" tabindex="-1">正在读取工单…</p>
-      <div id="ticket-table" class="table-scroll" role="region" tabindex="0" aria-labelledby="tickets-title">
-        <table class="ticket-table">
-          <thead><tr><th scope="col">工单</th><th scope="col">会话</th><th scope="col">操作</th><th scope="col">状态</th><th scope="col" class="numeric">次数</th><th scope="col">处理</th></tr></thead>
-          <tbody id="ticket-rows"></tbody>
-        </table>
+      <div>
+        <div class="metric-head">
+          <dt>已绑定会话</dt>
+          <span class="metric-icon" aria-hidden="true">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M6.5 9.5l3-3M5 7l-1.5 1.5a2.12 2.12 0 0 0 3 3L8 10M11 9l1.5-1.5a2.12 2.12 0 0 0-3-3L8 6" />
+            </svg>
+          </span>
+        </div>
+        <dd id="bound">—</dd>
       </div>
-      <nav class="pager" aria-label="工单分页"><button id="ticket-prev" type="button" disabled>上一页</button><span id="ticket-page" class="meta">第 1 页</span><button id="ticket-next" type="button" disabled>下一页</button></nav>
-      <form id="ticket-editor" class="ticket-editor" aria-labelledby="ticket-editor-title" hidden>
-        <h3 id="ticket-editor-title"></h3>
-        <fieldset id="ticket-editor-fields">
-          <label for="ticket-edit-status">状态</label>
-          <select id="ticket-edit-status">
-            <option value="open">待处理</option><option value="in_progress">处理中</option><option value="resolved">已解决</option>
-          </select>
-          <label for="ticket-note">处理备注</label>
-          <textarea id="ticket-note" rows="3"></textarea>
-          <div class="profile-actions"><button type="submit">保存</button><button id="ticket-cancel" type="button">取消</button></div>
-        </fieldset>
-      </form>
-      <p id="ticket-update-status" class="meta ticket-update-status" role="status"></p>
+      <div class="metric-running">
+        <div class="metric-head">
+          <dt>OMP 运行中</dt>
+          <span class="metric-icon" aria-hidden="true">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="8" cy="8" r="5.5" />
+              <path d="M6.8 5.8L10.4 8l-3.6 2.2V5.8z" fill="currentColor" stroke="none" />
+            </svg>
+          </span>
+        </div>
+        <dd id="running">—</dd>
+      </div>
+      <div>
+        <div class="metric-head">
+          <dt>有归档的会话</dt>
+          <span class="metric-icon" aria-hidden="true">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="3" width="12" height="3" rx="1" />
+              <path d="M3.2 6v6.2a1.3 1.3 0 0 0 1.3 1.3h7a1.3 1.3 0 0 0 1.3-1.3V6M6.5 9h3" />
+            </svg>
+          </span>
+        </div>
+        <dd id="archived">—</dd>
+      </div>
+      <div class="metric-accent">
+        <div class="metric-head">
+          <dt>Foldport 历史折叠</dt>
+          <span class="metric-icon" aria-hidden="true">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M8 2.2L2.2 5.4 8 8.6l5.8-3.2L8 2.2zM2.2 8.4L8 11.6l5.8-3.2M2.2 11.2L8 14.4l5.8-3.2" />
+            </svg>
+          </span>
+        </div>
+        <dd id="folds">—</dd>
+      </div>
+    </dl>
+
+    <form id="global-settings" class="panel profile-settings" action="/api/profiles" method="post" aria-labelledby="global-settings-title">
+      <div class="profile-copy">
+        <h2 id="global-settings-title"><label for="global-profile">全局默认 Profile</label></h2>
+        <p id="global-profile-info" class="meta"></p>
+      </div>
+      <div class="profile-controls">
+        <div class="profile-actions">
+          <select id="global-profile" name="profile" disabled></select>
+          <button type="submit" class="primary" disabled>保存全局配置</button>
+        </div>
+        <p id="global-profile-status" class="meta" role="status"></p>
+      </div>
+    </form>
+
+    <section class="panel tickets" aria-labelledby="tickets-title">
+      <details class="tickets-disclosure" id="tickets-disclosure">
+        <summary>
+          <span class="tickets-summary-left">
+            <svg class="disclosure-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M6 3.5L10.5 8 6 12.5" />
+            </svg>
+            <span id="tickets-title" class="tickets-summary-title">异常与处理工单</span>
+            <span id="ticket-count-pill" class="ticket-count-pill" data-empty="true">读取中…</span>
+          </span>
+          <span class="tickets-summary-hint">展开查看与处理</span>
+        </summary>
+        <div class="tickets-body-head">
+          <form id="ticket-filters" class="filters" aria-label="筛选工单">
+            <select id="ticket-status" aria-label="工单状态">
+              <option value="open">待处理</option><option value="in_progress">处理中</option><option value="resolved">已解决</option><option value="">全部状态</option>
+            </select>
+            <input id="ticket-session" type="search" placeholder="按会话 ID 筛选" aria-label="按会话 ID 筛选" maxlength="1024">
+            <button type="submit">筛选</button>
+          </form>
+          <button id="ticket-refresh" type="button" class="compact">刷新工单</button>
+        </div>
+        <p id="ticket-list-status" class="meta ticket-list-status" role="status" tabindex="-1">正在读取工单…</p>
+        <div id="ticket-table" class="table-scroll" role="region" tabindex="0" aria-labelledby="tickets-title">
+          <table class="ticket-table">
+            <thead>
+              <tr>
+                <th scope="col">工单</th>
+                <th scope="col">会话</th>
+                <th scope="col">操作</th>
+                <th scope="col">状态</th>
+                <th scope="col" class="numeric">次数</th>
+                <th scope="col">处理</th>
+              </tr>
+            </thead>
+            <tbody id="ticket-rows"></tbody>
+          </table>
+        </div>
+        <nav class="pager" aria-label="工单分页">
+          <button id="ticket-prev" type="button" class="compact" disabled>上一页</button>
+          <span id="ticket-page" class="meta">第 1 页</span>
+          <button id="ticket-next" type="button" class="compact" disabled>下一页</button>
+        </nav>
+        <form id="ticket-editor" class="ticket-editor" aria-labelledby="ticket-editor-title" hidden>
+          <h3 id="ticket-editor-title"></h3>
+          <fieldset id="ticket-editor-fields">
+            <label for="ticket-edit-status">状态</label>
+            <select id="ticket-edit-status">
+              <option value="open">待处理</option><option value="in_progress">处理中</option><option value="resolved">已解决</option>
+            </select>
+            <label for="ticket-note">处理备注</label>
+            <textarea id="ticket-note" rows="3" placeholder="记录排查结论或处理说明…"></textarea>
+            <div class="profile-actions">
+              <button type="submit" class="primary">保存</button>
+              <button id="ticket-cancel" type="button">取消</button>
+            </div>
+          </fieldset>
+        </form>
+        <p id="ticket-update-status" class="meta ticket-update-status" role="status"></p>
+      </details>
     </section>
+
     <div class="workspace">
       <section class="panel" aria-labelledby="sessions-title">
-        <header class="panel-head"><h2 id="sessions-title">会话</h2><span id="results" class="meta" aria-live="polite"></span></header>
+        <header class="panel-head">
+          <h2 id="sessions-title">会话列表</h2>
+          <span id="results" class="count-chip" aria-live="polite"></span>
+        </header>
         <div class="filters">
-          <input id="query" type="search" placeholder="搜索标题、项目或 ID" aria-label="搜索会话">
+          <input id="query" type="search" placeholder="搜索标题、项目、模型或 ID" aria-label="搜索会话">
           <select id="status" aria-label="筛选会话状态">
             <option value="all">全部状态</option><option value="open">OMP 运行中</option><option value="closed">OMP 未打开</option><option value="unknown">未观测</option><option value="bound">仅有绑定或归档</option>
           </select>
@@ -79,21 +188,44 @@
         </div>
         <div class="table-scroll" role="region" tabindex="0" aria-labelledby="sessions-title">
           <table class="sessions">
-            <thead><tr><th scope="col">会话</th><th scope="col">状态</th><th scope="col">存储组 / Profile</th><th scope="col" class="numeric">原生折叠</th><th scope="col" class="numeric">累计净省 Token<br>（估算）</th></tr></thead>
+            <thead>
+              <tr>
+                <th scope="col">会话</th>
+                <th scope="col">状态</th>
+                <th scope="col">存储组 / Profile</th>
+                <th scope="col" class="numeric">原生折叠</th>
+                <th scope="col" class="numeric">累计净省 Token（估算）</th>
+              </tr>
+            </thead>
             <tbody id="sessions"></tbody>
           </table>
         </div>
         <p id="empty" class="empty" hidden>没有符合当前筛选条件的会话。</p>
-        <footer class="pager"><button id="prev" type="button" disabled>上一页</button><span id="page" class="meta">—</span><button id="next" type="button" disabled>下一页</button></footer>
+        <footer class="pager">
+          <button id="prev" type="button" class="compact" disabled>上一页</button>
+          <span id="page" class="meta">—</span>
+          <button id="next" type="button" class="compact" disabled>下一页</button>
+        </footer>
       </section>
+
       <section class="panel details" aria-labelledby="detail-title">
-        <header class="panel-head"><h2 id="detail-title">上下文详情</h2><span id="detail-group" class="group" hidden></span></header>
+        <header class="panel-head">
+          <h2 id="detail-title">上下文详情</h2>
+          <span id="detail-group" class="group" hidden></span>
+        </header>
         <p id="detail-message" class="empty" role="status">选择一个会话查看上下文与归档数据。</p>
         <div id="detail" hidden>
-          <div class="session-summary"><h3 id="detail-name"></h3><p id="detail-id" class="mono"></p><p id="detail-route" class="meta"></p></div>
+          <div class="session-summary">
+            <h3 id="detail-name"></h3>
+            <p id="detail-id" class="mono session-id-pill"></p>
+            <p id="detail-route" class="meta"></p>
+          </div>
           <form id="session-settings" class="profile-settings" action="/api/profiles" method="post" aria-labelledby="session-settings-title">
             <h3 id="session-settings-title"><label for="session-profile">会话 Profile</label></h3>
-            <div class="profile-actions"><select id="session-profile" name="profile" disabled></select><button type="submit" disabled>保存会话配置</button></div>
+            <div class="profile-actions">
+              <select id="session-profile" name="profile" disabled></select>
+              <button type="submit" class="primary compact" disabled>保存会话配置</button>
+            </div>
             <p id="session-profile-info" class="meta"></p>
             <p id="session-profile-status" class="meta" role="status"></p>
           </form>
@@ -103,17 +235,26 @@
             <div id="context-stats" hidden>
               <p class="meta">Token 数为代理估算。累计仅包含开始记录后已完成的请求，计费用量以服务商数据为准。</p>
               <dl class="detail-metrics" aria-label="会话累计用量">
-                <div><dt>累计净省 Token</dt><dd id="context-total-saved"></dd></div>
+                <div class="metric-highlight"><dt>累计净省 Token</dt><dd id="context-total-saved"></dd></div>
                 <div><dt>已记录的完成请求</dt><dd id="context-requests"></dd></div>
               </dl>
               <p class="meta">首条记录的转发时间 <span id="context-first-at"></span></p>
               <h4>最近一次已完成的 Responses 请求</h4>
               <p class="meta">转发于 <span id="context-at"></span> · 模型 <span id="context-model"></span></p>
+              <div id="window-gauge" class="window-gauge" hidden>
+                <div class="window-gauge-head">
+                  <span class="window-gauge-label">上下文窗口占用</span>
+                  <span id="window-gauge-value" class="window-gauge-value"></span>
+                </div>
+                <div class="window-track" aria-hidden="true">
+                  <div id="window-fill" class="window-fill"></div>
+                </div>
+              </div>
               <dl class="detail-metrics" aria-label="最近请求用量与节省">
                 <div><dt>处理前 Token</dt><dd id="context-input"></dd></div>
                 <div><dt>发往模型 Token</dt><dd id="context-sent"></dd></div>
                 <div><dt>Foldport 采用的窗口</dt><dd id="context-window"></dd></div>
-                <div><dt>该请求净省 Token</dt><dd id="context-saved"></dd></div>
+                <div class="metric-highlight"><dt>该请求净省 Token</dt><dd id="context-saved"></dd></div>
                 <div><dt>历史折叠贡献</dt><dd id="context-fold"></dd></div>
                 <div><dt>指针替换贡献</dt><dd id="context-pointer"></dd></div>
               </dl>
@@ -146,7 +287,7 @@
         </div>
       </section>
     </div>
-    <footer class="footnote">OMP 运行中指本机进程持有会话文件。字节对比来自已归档压缩块。</footer>
+    <footer class="footnote">OMP 运行中指本机进程持有会话文件 · 字节对比来自已归档压缩块</footer>
   </main>
 </body>
 </html>
