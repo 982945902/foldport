@@ -2,19 +2,15 @@
 package tooltrim
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
-	"net/http"
-	"net/url"
-	"os"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"foldport/internal/pluginrt"
+	"foldport/internal/provider"
 	"foldport/internal/toolresult"
 )
 
@@ -24,10 +20,8 @@ Only trim build, test, or runtime logs (kind build, test, or runtime). Keep stan
 For logs, remove redundant progress or repeated blocks. Keep provenance, the first and last failure, each distinct warning or error with its full stack and cause chain, meaningful values, and the final status or exit code. Keep complete lines as they appear. Never rewrite or invent text.`
 
 type config struct {
-	URL       string `json:"url"`
-	Model     string `json:"model"`
-	APIKeyEnv string `json:"api_key_env,omitempty"`
-	TimeoutMS int    `json:"timeout_ms,omitempty"`
+	provider.ModelSpec
+	TimeoutMS int `json:"timeout_ms,omitempty"`
 }
 
 var Plugin = pluginrt.Plugin{
@@ -35,23 +29,24 @@ var Plugin = pluginrt.Plugin{
 	Provides: []string{toolresult.TrimService}, Setup: setup,
 }
 
-var client = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-
 func setup(h pluginrt.Host, raw json.RawMessage) error {
-	cfg := config{URL: "http://127.0.0.1:3425/v1/chat/completions", Model: "group/foldport-summary", TimeoutMS: 4000}
+	cfg := config{TimeoutMS: 4000}
 	if err := pluginrt.Decode(raw, &cfg); err != nil {
 		return err
 	}
-	u, err := url.Parse(cfg.URL)
-	if err != nil || u == nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.TrimSpace(cfg.Model) == "" || cfg.TimeoutMS < 1 || cfg.TimeoutMS > 30000 {
-		return errors.New("tool_output_trim requires an HTTP(S) endpoint, a model and timeout_ms between 1 and 30000")
+	if cfg.TimeoutMS < 1 || cfg.TimeoutMS > 30000 {
+		return errors.New("tool_output_trim requires timeout_ms between 1 and 30000")
 	}
-	key := os.Getenv(cfg.APIKeyEnv)
-	if cfg.APIKeyEnv != "" && key == "" {
-		return errors.New("tool_output_trim API key environment variable is empty")
+	model, err := cfg.ResolveChat(h.Providers(), false)
+	if err != nil {
+		return err
+	}
+	model, err = model.WithCredentials()
+	if err != nil {
+		return err
 	}
 	return h.Provide(toolresult.TrimService, toolresult.Trimmer(func(ctx context.Context, task string, candidates []toolresult.TrimInput) map[int][]toolresult.LineRange {
-		return trim(ctx, cfg, key, task, candidates)
+		return trim(ctx, model, time.Duration(cfg.TimeoutMS)*time.Millisecond, task, candidates)
 	}))
 }
 
@@ -62,7 +57,7 @@ type item struct {
 	Lines     []string `json:"lines"` // Array index + 1 is the original line number.
 }
 
-func trim(ctx context.Context, cfg config, key, task string, candidates []toolresult.TrimInput) map[int][]toolresult.LineRange {
+func trim(ctx context.Context, model provider.Model, timeout time.Duration, task string, candidates []toolresult.TrimInput) (accepted map[int][]toolresult.LineRange) {
 	var items []item
 	remaining := 24 << 10
 	for i, c := range candidates {
@@ -89,46 +84,30 @@ func trim(ctx context.Context, cfg config, key, task string, candidates []toolre
 		Role    string `json:"role"`
 		Content string `json:"content"`
 	}
-	body, err := json.Marshal(struct {
+	payload := struct {
 		Model       string          `json:"model"`
 		Messages    []message       `json:"messages"`
 		MaxTokens   int             `json:"max_tokens"`
 		Temperature float64         `json:"temperature"`
 		Template    map[string]bool `json:"chat_template_kwargs"`
-	}{cfg.Model, []message{{"system", instructions}, {"user", string(input)}}, 768, 0, map[string]bool{"enable_thinking": false}})
-	if err != nil {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.TimeoutMS)*time.Millisecond)
+	}{model.ID, []message{{"system", instructions}, {"user", string(input)}}, 768, 0, map[string]bool{"enable_thinking": false}}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.URL, bytes.NewReader(body))
-	if err != nil {
-		return nil
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil
-	}
-	const limit = 64 << 10
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil || len(raw) > limit {
-		return nil
-	}
+	start := time.Now()
+	defer func() {
+		result := "inline_fallback"
+		if len(accepted) > 0 {
+			result = "ranges"
+		}
+		model.Log(ctx, "tool_output_trim", result, time.Since(start))
+	}()
 	var response struct {
 		Choices []struct {
 			Message message `json:"message"`
 			Finish  string  `json:"finish_reason"`
 		} `json:"choices"`
 	}
-	if json.Unmarshal(raw, &response) != nil || len(response.Choices) != 1 || response.Choices[0].Finish != "stop" {
+	if model.PostJSON(ctx, payload, 64<<10, &response) != nil || len(response.Choices) != 1 || response.Choices[0].Finish != "stop" {
 		return nil
 	}
 	var decision struct {
@@ -141,7 +120,7 @@ func trim(ctx context.Context, cfg config, key, task string, candidates []toolre
 	if json.Unmarshal([]byte(response.Choices[0].Message.Content), &decision) != nil || len(decision.Results) > len(items) {
 		return nil
 	}
-	accepted := make(map[int][]toolresult.LineRange)
+	accepted = make(map[int][]toolresult.LineRange)
 	seen := make(map[int]bool)
 	for _, result := range decision.Results {
 		if seen[result.ID] {

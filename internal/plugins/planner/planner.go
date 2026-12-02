@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"log"
 	"strconv"
+	"time"
 
 	"foldport/internal/frame"
 	"foldport/internal/pluginrt"
+	"foldport/internal/provider"
 	"foldport/internal/workflow"
 )
 
@@ -31,8 +33,14 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 	if cfg.MaxNodes < 1 {
 		return errors.New("planner max_nodes must be positive")
 	}
+	var model provider.Model
 	if cfg.Model != nil {
 		if err := cfg.Model.Validate(); err != nil {
+			return err
+		}
+		var err error
+		model, err = cfg.Model.ResolveChat(h.Providers(), true)
+		if err != nil {
 			return err
 		}
 	}
@@ -62,9 +70,11 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 		var results workflow.Inputs
 		source := "graph"
 		if cfg.Model != nil {
-			results, err = workflow.PlanAndRun(ctx, *cfg.Model, facts, allowed)
+			start := time.Now()
+			results, err = workflow.PlanAndRun(ctx, *cfg.Model, model, facts, allowed)
 			switch {
 			case ctx.Err() != nil:
+				model.Log(ctx, "planner", "cancelled", time.Since(start))
 				return nil, ctx.Err()
 			case err == nil:
 				source = "model"
@@ -74,6 +84,7 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 				log.Printf("context planner: %v", err)
 				source = "fallback"
 			}
+			model.Log(ctx, "planner", source, time.Since(start))
 		}
 		if source == "graph" || source == "fallback" {
 			results, err = fallback.Run(ctx, allowed, nil)

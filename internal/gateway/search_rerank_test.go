@@ -26,13 +26,14 @@ func TestSearchRerankCanary(t *testing.T) {
 	judge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		var req struct {
+			Model     string
 			State     map[string]string
 			Questions map[string]struct {
 				Type         string
 				Instructions map[string]string
 			}
 		}
-		if r.URL.Path != "/v1/systemone" || json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Questions) != 2 ||
+		if r.URL.Path != "/v1/systemone" || r.Header.Get("Authorization") != "Bearer test-key" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Model != "test-jev" || len(req.Questions) != 2 ||
 			(req.State["original_question"] != "why trim" && req.State["original_question"] != "folding rationale") {
 			t.Error("expected one batch with the query and two same-session passages")
 			w.WriteHeader(http.StatusBadRequest)
@@ -72,8 +73,7 @@ func TestSearchRerankCanary(t *testing.T) {
 		}
 		return path
 	}
-	t.Setenv("BILI_JEV_CONFIG", writeConfig("jev.json", fmt.Sprintf(`{"baseUrl":%q,"model":"test-jev"}`, judge.URL+"/v1/systemone")))
-	t.Setenv("BILI_JEV_API_KEY", "test-key")
+	t.Setenv("FOLDPORT_TEST_JEV_KEY", "test-key")
 
 	groups, err := archive.OpenGroups(state, []string{"work"}, nil)
 	if err != nil {
@@ -101,8 +101,10 @@ func TestSearchRerankCanary(t *testing.T) {
 	profile := func(extra string) string {
 		return `{"plugins":[{"use":"archive","config":{"retention":"0s"}},{"use":"search"},{"use":"retrieve"},{"use":"mcp"}` + extra + `],"routes":{"POST /mcp":{"endpoint":"mcp"},"GET /search":{"endpoint":"archive.search"}}}`
 	}
-	config := writeConfig("foldport.json", fmt.Sprintf(`{"upstream":%q,"default_profile":"control","storage_groups":["work"],"profiles":{"control":%s,"pilot":%s}}`,
-		judge.URL, profile(""), profile(`,{"use":"search_rerank"}`)))
+	config := writeConfig("foldport.json", fmt.Sprintf(`{"default_provider":"test","default_profile":"control","storage_groups":["work"],
+		"providers":{"test":{"base_url":%q,"endpoints":{"relay":{"auth":"passthrough"},"system_one":{"path":"/v1/systemone","api_key_env":"FOLDPORT_TEST_JEV_KEY"}}}},
+		"models":{"judge":{"provider":"test","endpoint":"system_one","model":"test-jev"}},"profiles":{"control":%s,"pilot":%s}}`,
+		judge.URL, profile(""), profile(`,{"use":"search_rerank","config":{"model_ref":"judge"}}`)))
 	srv, err := gateway.Open(config, state, plugins.Registry())
 	if err != nil {
 		t.Fatal(err)
@@ -180,5 +182,17 @@ func TestSearchRerankCanary(t *testing.T) {
 	selectProfile("")
 	if rolledBack := tool("pilot", "foldport_search", "why trim", 1); !slices.Equal(rolledBack, before) || calls.Load() != 5 {
 		t.Fatalf("session rollback did not restore local search: hits %+v, calls %d", rolledBack, calls.Load())
+	}
+
+	stall.Store(false)
+	invalid.Store(false)
+	selectProfile("pilot")
+	t.Setenv("FOLDPORT_TEST_JEV_KEY", "")
+	checkTop(tool("pilot", "foldport_search", "why trim", 1), "retained the error lines")
+	if err := srv.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if hits := tool("pilot", "foldport_search", "why trim", 1); !slices.Equal(hits, before) || calls.Load() != 6 {
+		t.Fatalf("missing credentials should preserve local ranking without another request: hits %+v, calls %d", hits, calls.Load())
 	}
 }

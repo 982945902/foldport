@@ -32,6 +32,9 @@ func setup(host pluginrt.Host, raw json.RawMessage) error {
 			return nil, errors.New("bind a workflow to a protocol endpoint")
 		}
 		if override != nil {
+			if route.Provider != "" {
+				return nil, errors.New("proxy upstream cannot override a named profile provider")
+			}
 			return override, nil
 		}
 		return route.Relay, nil

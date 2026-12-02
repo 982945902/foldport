@@ -6,6 +6,7 @@ import (
 	"strings"
 	"unicode"
 
+	"foldport/internal/provider"
 	"foldport/internal/toolresult"
 )
 
@@ -14,6 +15,7 @@ type Policy struct {
 	MaxHeadChars  int                `json:"max_head_chars"`
 	ExcludeTools  []string           `json:"exclude_tools"`
 	ToolName      string             `json:"tool_name"`
+	Judge         provider.Model     `json:"-"`
 	Trim          toolresult.Trimmer `json:"-"`
 }
 

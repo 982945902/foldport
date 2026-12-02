@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"foldport/internal/archive"
+	"foldport/internal/provider"
 )
 
 func triggerStore(t *testing.T) *archive.Store {
@@ -176,7 +177,7 @@ func TestAutomaticTokenGateBatchesEligibleRanges(t *testing.T) {
 	p := DefaultPolicy()
 	p.Author, p.TokenTrigger = "model", true
 	p = p.WithWindow(24000, nil)
-	s, err := NewSummarizer(SummarizerConfig{URL: model.URL, Model: "summary-test"}, p)
+	s, err := NewSummarizer(SummarizerConfig{ModelSpec: provider.ModelSpec{URL: model.URL, Model: "summary-test"}}, p, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

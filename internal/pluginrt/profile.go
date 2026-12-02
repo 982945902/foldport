@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 
+	"foldport/internal/provider"
 	"foldport/internal/storagecfg"
 	"foldport/internal/workflow"
 )
@@ -25,6 +26,7 @@ type Spec struct {
 }
 
 type Definition struct {
+	Provider  string             `json:"provider,omitempty"`
 	Plugins   []Spec             `json:"plugins"`
 	Workflows map[string]Graph   `json:"workflows,omitempty"`
 	Routes    map[string]Binding `json:"routes"`
@@ -36,6 +38,7 @@ type Resources struct {
 	Directory     string
 	GroupNames    []string
 	SQLiteOptions map[string]storagecfg.SQLite
+	Providers     *provider.Catalog
 	shared        map[string]io.Closer
 	closers       []func() error
 }
@@ -193,6 +196,7 @@ func (h *registrar) Groups() []string { return slices.Clone(h.resources.GroupNam
 func (h *registrar) SQLiteGroups() map[string]storagecfg.SQLite {
 	return maps.Clone(h.resources.SQLiteOptions)
 }
+func (h *registrar) Providers() *provider.Catalog { return h.resources.Providers }
 
 func (p *Profile) Tools() []Tool                 { return slices.Clone(p.toolList) }
 func (p *Profile) Tool(name string) (Tool, bool) { t, ok := p.tools[name]; return t, ok }
@@ -328,7 +332,7 @@ func Assemble(name string, def Definition, registry Registry, resources *Resourc
 				return nil, fmt.Errorf("route %s: unknown workflow %q", pattern, b.Workflow)
 			}
 		}
-		h, err := factory(Route{Workflow: b.Workflow, Profile: p, Relay: relay})
+		h, err := factory(Route{Workflow: b.Workflow, Profile: p, Provider: def.Provider, Relay: relay})
 		if err != nil {
 			return nil, fmt.Errorf("route %s: %w", pattern, err)
 		}

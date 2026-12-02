@@ -1,5 +1,20 @@
 {
-  "upstream": "http://127.0.0.1:3425",
+  "default_provider": "magpie",
+  "providers": {
+    "magpie": {
+      "base_url": "http://127.0.0.1:3425",
+      "endpoints": {
+        "relay": {"auth": "passthrough"},
+        "chat": {"path": "/v1/chat/completions", "auth": "none"},
+        "system_one": {"path": "/v1/systemone", "api_key_file": "jev-system-one.key"}
+      }
+    }
+  },
+  "models": {
+    "summary": {"provider": "magpie", "endpoint": "chat", "model": "group/foldport-summary"},
+    "planner": {"provider": "magpie", "endpoint": "chat", "model": "auto/gpt-6.2-sol"},
+    "jev": {"provider": "magpie", "endpoint": "system_one", "model": "group/jev"}
+  },
   "default_profile": "relay",
   "storage_groups": ["work", "scratch"],
   "sqlite": {"scratch": {"synchronous": "NORMAL"}},
@@ -15,7 +30,7 @@
         {"use": "archive", "config": {"retention": "0s"}},
         {"use": "retrieve"},
         {"use": "mcp"},
-        {"use": "jev"}
+        {"use": "jev", "config": {"model_ref": "jev"}}
       ],
       "workflows": {
         "chat": {"nodes": [
@@ -37,11 +52,11 @@
         {"use": "archive", "config": {"retention": "0s"}},
         {"use": "history", "config": {"author": "model", "token_trigger": true, "keep_recent": 3}},
         {"use": "search"},
-        {"use": "search_rerank"},
+        {"use": "search_rerank", "config": {"model_ref": "jev"}},
         {"use": "retrieve"},
         {"use": "expand"},
         {"use": "mcp"},
-        {"use": "tool_output_trim"},
+        {"use": "tool_output_trim", "config": {"model_ref": "summary"}},
         {"use": "jev"}
       ],
       "workflows": {
@@ -65,14 +80,14 @@
         {"use": "archive", "config": {"retention": "0s"}},
         {"use": "history", "config": {
           "author": "model", "token_trigger": true, "keep_recent": 32, "block_bytes": 8192,
-          "summarizer": {"url": "http://127.0.0.1:3425/v1/chat/completions", "model": "group/foldport-summary", "disable_thinking": true}
+          "summarizer": {"model_ref": "summary", "disable_thinking": true}
         }},
         {"use": "search"},
-        {"use": "search_rerank"},
+        {"use": "search_rerank", "config": {"model_ref": "jev"}},
         {"use": "retrieve"},
         {"use": "expand"},
         {"use": "mcp"},
-        {"use": "tool_output_trim"},
+        {"use": "tool_output_trim", "config": {"model_ref": "summary"}},
         {"use": "jev"}
       ],
       "workflows": {
@@ -98,7 +113,7 @@
         {"use": "history", "config": {"trigger_bytes": 32768, "keep_recent": 2, "block_bytes": 4096, "summary_bytes": 768}},
         {"use": "compress", "config": {"defaults": {"min_bytes": 4096, "max_bytes": 1536}}},
         {"use": "search"},
-        {"use": "search_rerank"},
+        {"use": "search_rerank", "config": {"model_ref": "jev"}},
         {"use": "retrieve"},
         {"use": "expand"},
         {"use": "mcp"},
@@ -106,8 +121,7 @@
           "allow": ["excerpt.compress", "recall.search", "recall.retrieve", "history.expand", "recall.lookup"],
           "fallback": [{"id": "excerpt", "op": "excerpt.compress"}],
           "model": {
-            "url": "http://127.0.0.1:3425/v1/chat/completions",
-            "model": "auto/gpt-6.2-sol",
+            "model_ref": "planner",
             "max_stages": 2,
             "max_nodes": 6,
             "timeout_ms": 20000

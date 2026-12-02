@@ -15,6 +15,16 @@ go build -o bin/foldport ./cmd/foldport
 
 OpenAI 兼容客户端的 base URL 是 `http://127.0.0.1:18643/v1`。`GET /_foldport/health` 返回当前配置的 `generation`。修改配置后向 Foldport 进程发送 `SIGHUP`。新配置通过路由注册、能力依赖和静态图校验后接收新请求，正在传输的流继续使用原配置。`SIGTERM` 排空请求并关闭存储。
 
+## Provider 和模型
+
+`providers` 给每个后端分配一个名称并设定 `base_url`。`relay` 保留客户端的路径、模型和认证，使用 `auth: "passthrough"`。`chat` 和 `system_one` 各自声明 `path`，并从 `auth: "none"`、`api_key_env`、`api_key_file` 选一个认证方式。相对密钥文件路径以 `-state` 目录为基准，文件只放 Bearer 密钥。随仓配置从该目录下的 `jev-system-one.key` 读取 Jev 密钥。也可以将它改为 `api_key_env: "FOLDPORT_JEV_API_KEY"`，由 Foldport 服务进程提供环境变量。
+
+Profile 可用 `provider` 覆盖 `default_provider`，该选择同时用于模型列表和流式推理。`models` 为辅助调用声明 `{provider, endpoint, model}`。摘要、裁剪、Planner 的 `model_ref` 指向 `chat`，首见判定和搜索重排的 `model_ref` 指向 `system_one`。具体引用可见随仓 [foldport.json](foldport.json)。Profile 继续选择插件与工作流，任务的超时和预算写在插件配置里。
+
+每代配置共用一个 Provider 注册表。未定义的引用和协议不匹配会拒绝启动或重载。缺少显式凭据时，摘要和裁剪会拒绝装配，Planner 和 Jev 保留各自的静态规划、全文或本地排序回退。变更密钥文件后发送 `SIGHUP`。辅助调用记录 Provider、模型和结果，流式转发记录 Provider、HTTP 状态，以及上下文处理已解析的模型。
+
+旧的顶层 `upstream` 和显式的 Chat Completions `url`、`model`、`api_key_env` 仍可读取。切换命名 Provider 时，用 `default_provider` 替换 `upstream`，将 `proxy.config.upstream` 移到 Profile 的 `provider`。从旧版迁移 Jev 时，先把原密钥放到配置指定的密钥文件或服务环境变量里，再为 `search_rerank` 和用于首见判定的 `jev` 添加 `model_ref`。使用 `tool_output_trim` 的配置须提供 `model_ref` 或完整的旧式模型和连接设置。
+
 ## 会话看板
 
 ```sh
@@ -98,7 +108,7 @@ Dashboard 记录经 Responses 工作流完成的请求。会话详情展示最�
 
 `quiet_history` 默认关闭。只想减少 `compress` 提示时，在目标 profile 的 `plugins` 中加入 `{"use":"quiet_history"}`。模型模式继续回放已提交的摘要；相同请求重试、成功的压缩回执和取回原文的操作不会单独发起新一批摘要。明确的零退出状态、通过汇总等状态回执可静默处理。带有警告、业务内容或无法判定的命令结果按有效内容处理。
 
-`tool_output_trim` 取代旧的 `build_logs`。它对首次发给模型、能确认归属且可回取的长工具结果做一次批量分类和裁剪，默认连接 Magpie 的 `group/foldport-summary`，关闭思考，超时 4 秒。单次最多提交 4 份、合计 24 KiB 的输出，每份须超过 512 字节且至少有 15 个换行符。模型只为构建、测试或运行日志返回保留行区间。Foldport 原样保留所选行、首尾和每条可识别的不同诊断，标明省略行，并附 `foldport_retrieve` 引用。原文或决策不可用、输出类型不明、裁剪收益不足时发全文。已发过全文的调用保持全文。成功裁剪的区间随首见记录保存，回放时直接重建摘录。可在插件 `config` 指定 `url`、`model`、`api_key_env` 或 `timeout_ms`。
+`tool_output_trim` 取代旧的 `build_logs`。它对首次发给模型、能确认归属且可回取的长工具结果做一次批量分类和裁剪。随仓通过 `model_ref: "summary"` 连接 Magpie 的 `group/foldport-summary`，关闭思考，默认超时 4 秒，可配置 `timeout_ms`。单次最多提交 4 份、合计 24 KiB 的输出，每份须超过 512 字节且至少有 15 个换行符。模型只为构建、测试或运行日志返回保留行区间。Foldport 原样保留所选行、首尾和每条可识别的不同诊断，标明省略行，并附 `foldport_retrieve` 引用。原文或决策不可用、输出类型不明、裁剪收益不足时发全文。已发过全文的调用保持全文。成功裁剪的区间随首见记录保存，回放时直接重建摘录。
 
 `routes` 把 ServeMux 路径绑定到 `endpoint` 和可选的 `workflow`。`workflows` 及插件贡献的具名子图共享算子命名空间。每个节点通过 `op` 选择一个算子或子图，`needs` 既确定顺序，也把指定节点的结果传给它。图的 `output` 选择返回给父节点的结果。子图根节点接收调用方传入的依赖结果和参数，运行时参数覆盖根节点默认参数。`when` 可读取依赖节点输出中的布尔字段。被跳过的节点返回 `null`。并行操作可以读取同一份请求，修改请求的节点须与其他读写节点显式排序。
 
@@ -116,7 +126,7 @@ Dashboard 记录经 Responses 工作流完成的请求。会话详情展示最�
 }
 ```
 
-规划插件的 `allow` 指定可选算子和子图，`model` 设置模型地址及 `max_stages`、`max_nodes`、`timeout_ms`。子图按内部叶子节点计入预算。`fallback` 只使用同一份允许列表。`X-Foldport-Plan` 表示 `model`、`model-partial`、`graph` 或 `fallback`。
+规划插件的 `allow` 指定可选算子和子图，`model` 设置 `model_ref` 及 `max_stages`、`max_nodes`、`timeout_ms`。子图按内部叶子节点计入预算。`fallback` 只使用同一份允许列表。`X-Foldport-Plan` 表示 `model`、`model-partial`、`graph` 或 `fallback`。
 
 ### 独立进程插件
 
@@ -130,9 +140,9 @@ Dashboard 记录经 Responses 工作流完成的请求。会话详情展示最�
 
 ### 搜索证据重排
 
-随仓的 `migrated`、`summary` 和 `notebook` Profile 默认加载 `search_rerank`。自定义 Profile 可以在 `plugins` 中搭配 `search` 和 `search_rerank`。OMP 继续调用 `foldport_search` 和 `search_context`，工具参数和结果结构保持一致。工作流 `recall.search` 及 `archive.search` HTTP 路由也使用该 Profile 的配置。
+随仓的 `migrated`、`summary` 和 `notebook` Profile 默认加载 `search_rerank`。自定义 Profile 可在 `plugins` 中搭配 `search` 和 `{"use":"search_rerank","config":{"model_ref":"jev"}}`。OMP 继续调用 `foldport_search` 和 `search_context`，工作流 `recall.search` 及 `archive.search` HTTP 路由也使用该 Profile 的配置。
 
-插件复用 Foldport 的 Jev System One 连接设置。每次最多把 12 个当前会话的候选片段交给 Jev 做一次证据评分。单个 ASCII 词、标识符和无空格路径直接走本地检索，评分超时或响应无效时返回本地顺序。超时上限为 1.2 秒，网关日志 `foldport search rerank` 记录结果、候选数和耗时。
+重排走 `model_ref` 指定的 System One 连接。每次最多把 12 个当前会话的候选片段交给 Jev 做一次证据评分。单个 ASCII 词、标识符和无空格路径直接走本地检索，评分超时或响应无效时返回本地顺序。超时上限为 1.2 秒，网关日志 `foldport search rerank` 记录 Provider、模型、结果、候选数和耗时。
 
 ### 迁移已有配置
 
@@ -181,15 +191,29 @@ BILI_JEV_CCR=1 omp --no-extensions -e ./clients/omp/foldport.mjs \
   --model foldport/auto/gpt-6.2-sol
 ```
 
-`BILI_JEV_CCR=1` 设在 **OMP 进程**。判定服务则由 **Foldport 进程**读取：默认 `http://127.0.0.1:3425/v1/systemone`、模型 `group/jev`，可通过 `BILI_JEV_CONFIG` 指向包含 `baseUrl`、`model`、`apiKey` 的配置；默认文件是 `~/.pi/agent/jev-harness.json`。`BILI_JEV_API_KEY` 优先于文件中的密钥。
+`BILI_JEV_CCR=1` 设在 **OMP 进程**，用于开启原生首见处理。`judged` 的 `jev` 插件从 `model_ref` 取得判定模型和连接。`migrated` 和 `summary` 通过 `tool_output_trim` 处理首见结果，也能独立调用 Jev 重排搜索结果。
 
 Jev 决定的是**这次要不要把工具全文交给主模型**，不是模型的 `reasoning_effort`。原生回取工具可用、请求属于同一 OMP 会话、调用与结果完整配对时，才判断末尾首次出现的大输出。每批最多 12 个。只有 `store` 且置信度在 `[0.8, 1]`、原文可读回、判定已落盘，才发引用。超时（1.2 秒）、低置信度、未启用、归档失败都保留全文。已经按全文发过的调用不会在重放时突然变成引用；已保存的引用可跨重启复用。`previous_response_id` 等增量请求不据残缺历史做首见判定。
 
 `FOLDPORT_BASE_URL` 可改为其他回环地址，`FOLDPORT_PROFILE` 可选另一个挂载 Responses、Jev 和 MCP 回取的组合。判断和回取都使用真实的 OMP 会话 ID，不使用共享的 prompt-cache key 或 `--provider-session-id`。原样转发的 `relay` 不是这个扩展的目标。
 
+设置 `FOLDPORT_CLIENT_CONFIG` 可让扩展加载显式客户端配置。`models_file` 指向 OMP 模型目录 JSON，可使用相对于配置文件的路径。会话启动时，`model_routes.providers` 列出的来源会自动切到 Foldport 目录中的同名模型。`model_routes.aliases` 可为这些来源及已经选用 Foldport 的会话指定替代模型。别名目标须在目录中。
+
+```json
+{
+  "base_url": "http://127.0.0.1:18643/v1",
+  "profile": "migrated",
+  "models_file": "foldport-models.json",
+  "model_routes": {
+    "providers": ["magpie"],
+    "aliases": {"devin/swe-2-1": "auto/glm-5.3-flash"}
+  }
+}
+```
+
 `migrated` 会在触发压缩时列出可提交的起止引用，每行是一段连续范围。每份摘要从同一行复制两个完整引用。多段可以放在同一个 `content` 参数里，每个范围下方各写一份摘要。默认每批摘要合计至少 50 个 UTF-16 单元，每段最多 20,000 个，可用 `min_summary_chars`、`max_summary_chars` 调整。原文和摘要提交成功后，后续请求在原位置看到摘要。用 `foldport_expand` 可分页读回这段原始 items。
 
-`search_context` 先查本会话的折叠摘要。启用 Jev 时，搜索也会在首见判定保存的工具原文里取匹配片段，和摘要一起用 BM25 排序，再补入字面匹配和折叠原文命中。结果含匹配片段、引用和回取工具。查询在本地完成。通过导入命令更新旧迁移会话，可以补齐 Bili 工具输出的命令标题。
+`search_context` 先查本会话的折叠摘要。启用原生首见处理时，搜索也会在已归档的工具原文里取匹配片段。Foldport 先用本地检索选候选，再按 Profile 的 `search_rerank` 配置决定是否用 Jev 重排。结果含匹配片段、引用和回取工具。通过导入命令更新旧迁移会话，可以补齐 Bili 工具输出的命令标题。
 
 OMP 主会话和同进程子代理各自从发起请求的会话取得 ID、Profile 和工具目录。继承 provider 但未加载会话扩展的子代理仍可转发模型请求，这些请求跳过按会话的归档、折叠和统计。
 

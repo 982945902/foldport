@@ -46,7 +46,7 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 		if p.Author != "model" || !canRecover {
 			return errors.New("independent history summarization requires author=model and archive recovery")
 		}
-		summarizer, err = folds.NewSummarizer(*cfg.Summarizer, p)
+		summarizer, err = folds.NewSummarizer(*cfg.Summarizer, p, h.Providers())
 		if err != nil {
 			return err
 		}

@@ -24,7 +24,7 @@ func mountSearch(h pluginrt.Host, raw json.RawMessage) error {
 	if err != nil {
 		return err
 	}
-	rank, _ := h.Service(rerankService).(reranker)
+	rank, _ := h.Service(rerankService).(*reranker)
 	if err := registerOperation(h, raw, a, "recall.search", "Search this session's archive. query defaults to the latest user text; limit defaults to 5 (1–20). Returns ranked hits with refs and short snippets. A retrieve node can consume hits using needs. Rerankers receive {operation, hits:[{ref,kind,snippet},...]} and can emit an ordered refs array for recall.retrieve. Empty searches omit hits.", rank.search); err != nil {
 		return err
 	}
@@ -65,7 +65,7 @@ func validQuery(query string) bool {
 	return len(query) <= 8192 && n >= 1 && n <= 32
 }
 
-func (rank reranker) searchGET(r *http.Request, store *archive.Store, session string) (any, error) {
+func (rank *reranker) searchGET(r *http.Request, store *archive.Store, session string) (any, error) {
 	q := r.URL.Query()
 	query := q.Get("q")
 	if !validQuery(query) {
@@ -82,7 +82,7 @@ func (rank reranker) searchGET(r *http.Request, store *archive.Store, session st
 	return rank.archive(r.Context(), store, session, query, limit, nil)
 }
 
-func (rank reranker) searchTool(ctx context.Context, store *archive.Store, c *pluginrt.Call, args json.RawMessage) (any, error) {
+func (rank *reranker) searchTool(ctx context.Context, store *archive.Store, c *pluginrt.Call, args json.RawMessage) (any, error) {
 	a := queryArgs{Limit: 10}
 	if err := pluginrt.Decode(args, &a); err != nil {
 		return nil, err
@@ -93,7 +93,7 @@ func (rank reranker) searchTool(ctx context.Context, store *archive.Store, c *pl
 	return rank.archive(ctx, store, c.Session, a.Query, a.Limit, nil)
 }
 
-func (rank reranker) search(ctx context.Context, store *archive.Store, session string, t *projection.Turn, raw json.RawMessage, _ workflow.Inputs) (json.RawMessage, error) {
+func (rank *reranker) search(ctx context.Context, store *archive.Store, session string, t *projection.Turn, raw json.RawMessage, _ workflow.Inputs) (json.RawMessage, error) {
 	a := queryArgs{Limit: 5}
 	if err := projection.DecodeArgs(raw, &a); err != nil {
 		return nil, err

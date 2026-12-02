@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"sync"
 
+	"foldport/internal/provider"
 	"foldport/internal/storagecfg"
 	"foldport/internal/tickets"
 	"foldport/internal/workflow"
@@ -57,6 +58,7 @@ type Binding struct {
 type Route struct {
 	Workflow string
 	Profile  *Profile
+	Provider string
 	Relay    http.Handler
 }
 
@@ -83,6 +85,7 @@ type Host interface {
 	StateDir() string
 	Groups() []string
 	SQLiteGroups() map[string]storagecfg.SQLite
+	Providers() *provider.Catalog
 }
 
 // Call belongs to one invocation. Private Go values never cross the external RPC boundary.

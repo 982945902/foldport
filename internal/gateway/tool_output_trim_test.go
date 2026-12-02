@@ -47,10 +47,12 @@ func TestToolOutputTrim(t *testing.T) {
 	defer upstream.Close()
 	state := t.TempDir()
 	config := filepath.Join(state, "config.json")
-	data := fmt.Sprintf(`{"upstream":%q,"default_profile":"test","profiles":{"test":{
-	  "plugins":[{"use":"responses"},{"use":"archive","config":{"retention":"0s"}},{"use":"retrieve"},{"use":"mcp"},{"use":"tool_output_trim","config":{"url":%q}},{"use":"jev"}],
+	data := fmt.Sprintf(`{"default_provider":"test","default_profile":"test",
+	  "providers":{"test":{"base_url":%q,"endpoints":{"relay":{"auth":"passthrough"},"chat":{"path":"/v1/chat/completions","auth":"none"}}}},
+	  "models":{"trim":{"provider":"test","endpoint":"chat","model":"group/foldport-summary"}},"profiles":{"test":{
+	  "plugins":[{"use":"responses"},{"use":"archive","config":{"retention":"0s"}},{"use":"retrieve"},{"use":"mcp"},{"use":"tool_output_trim","config":{"model_ref":"trim"}},{"use":"jev"}],
 	  "routes":{"POST /v1/responses":{"endpoint":"responses","workflow":"jev.first_view"},"POST /mcp":{"endpoint":"mcp"}}
-	}}}`, upstream.URL, upstream.URL+"/v1/chat/completions")
+	}}}`, upstream.URL)
 	if err := os.WriteFile(config, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}

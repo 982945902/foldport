@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"foldport/internal/archive"
+	"foldport/internal/provider"
 )
 
 func TestSummarizerProjectsCompletedHistory(t *testing.T) {
@@ -49,7 +50,15 @@ func TestSummarizerProjectsCompletedHistory(t *testing.T) {
 	t.Cleanup(model.Close)
 	p := DefaultPolicy()
 	p.Author, p.TriggerBytes, p.BlockBytes = "model", 512, 256
-	s, err := NewSummarizer(SummarizerConfig{URL: model.URL, Model: "group/foldport-summary", DisableThinking: true}, p)
+	catalog, err := provider.NewCatalog(map[string]provider.Definition{
+		"test": {BaseURL: model.URL, Endpoints: map[provider.Protocol]provider.EndpointConfig{provider.Chat: {Path: "/v1/chat/completions", Auth: "none"}}},
+	}, map[string]provider.ModelConfig{
+		"summary": {Provider: "test", Endpoint: provider.Chat, Model: "group/foldport-summary"},
+	}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewSummarizer(SummarizerConfig{ModelSpec: provider.ModelSpec{Ref: "summary"}, DisableThinking: true}, p, catalog)
 	if err != nil {
 		t.Fatal(err)
 	}

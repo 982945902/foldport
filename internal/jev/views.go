@@ -267,7 +267,7 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 			}
 			trimInputs = append(trimInputs, toolresult.TrimInput{Tool: name, Arguments: x.args, Text: text})
 			trimIndexes = append(trimIndexes, i)
-		} else {
+		} else if policy.Judge.ID != "" {
 			if tokenCount(o.Text) < policy.MinToolTokens {
 				continue
 			}
@@ -277,7 +277,7 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 		verified[i] = o
 	}
 	if len(candidates) > 0 {
-		accepted := judge(ctx, r.task, candidates)
+		accepted := judge(ctx, policy.Judge, r.task, candidates)
 		for j, c := range candidates {
 			if accepted[c.ID] {
 				i := indexes[j]

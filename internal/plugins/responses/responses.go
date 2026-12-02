@@ -19,6 +19,7 @@ import (
 	"foldport/internal/ompwire"
 	"foldport/internal/pluginrt"
 	"foldport/internal/promptstats"
+	"foldport/internal/provider"
 )
 
 var Plugin = pluginrt.Plugin{ID: "responses", API: pluginrt.APIVersion, Setup: setup}
@@ -138,7 +139,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	snapshot := snapshotPrompt(original, body, window, trace)
-	ctx, completion := promptstats.WithCompletion(ctx)
+	ctx, completion := promptstats.WithCompletion(provider.WithRelayModel(ctx, snapshot.Model))
 	// ReverseProxy can abort when a client closes after the terminal event.
 	// Preserve a completed sample even if stream cleanup panics with ErrAbortHandler.
 	defer func() {

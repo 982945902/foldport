@@ -2,7 +2,8 @@
 // in OMP and select foldport/auto/gpt-6.2-astra. Responses and MCP use /v1/responses and /mcp by default.
 // These bare SDK imports are resolved by OMP's extension loader, including in the standalone binary.
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { basename, dirname } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { streamSimple } from '@oh-my-pi/pi-ai';
 import { buildModel } from '@oh-my-pi/pi-catalog/build';
@@ -82,20 +83,54 @@ function filterTools(payload, registered, selection) {
   if (tools) return payload.toolConfig ? { ...payload, toolConfig: { ...container, tools } } : { ...payload, tools };
 }
 
+export function loadFoldportClientConfig(filename) {
+  const config = JSON.parse(readFileSync(filename, 'utf8'));
+  if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('Foldport client config must be an object');
+  const { base_url: baseUrl, profile, models_file: modelsFile, model_routes: modelRoutes } = config;
+  if (modelsFile !== undefined && (typeof modelsFile !== 'string' || !modelsFile)) {
+    throw new Error('models_file must be a nonempty path');
+  }
+  const models = modelsFile === undefined ? undefined : JSON.parse(readFileSync(resolve(dirname(filename), modelsFile), 'utf8'));
+  return { baseUrl, profile, models, modelRoutes };
+}
+
 export default function foldport(pi) {
-  registerFoldport(pi);
+  const filename = process.env.FOLDPORT_CLIENT_CONFIG;
+  registerFoldport(pi, filename ? loadFoldportClientConfig(filename) : undefined);
 }
 
 export function registerFoldport(pi, {
   profile = process.env.FOLDPORT_PROFILE || 'judged',
   modelId = process.env.FOLDPORT_MODEL || 'auto/gpt-6.2-sol',
   baseUrl: address = process.env.FOLDPORT_BASE_URL || 'http://127.0.0.1:18643/v1',
+  models = [{
+    id: modelId, name: `Foldport (${modelId})`, input: ['text', 'image'], reasoning: true,
+    contextWindow: 262144, maxTokens: 32768, preferWebsockets: false,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  }],
+  modelRoutes = {},
 } = {}) {
   const baseUrl = loopbackBase(address);
   const responsesUrl = `${baseUrl}/responses`;
   const mcpUrl = new URL('../mcp', `${baseUrl}/`);
   const apiKey = process.env.FOLDPORT_API_KEY || localKey;
-  const isOurModel = model => model?.provider === provider && model.api === api && model.baseUrl === baseUrl && model.id === modelId;
+  if (!Array.isArray(models) || !models.length || models.some(model => typeof model?.id !== 'string' || !model.id)) {
+    throw new Error('Foldport requires a model catalog with nonempty model IDs');
+  }
+  const modelIds = new Set(models.map(model => model.id));
+  if (modelIds.size !== models.length) throw new Error('Duplicate Foldport model ID');
+  if (!modelRoutes || typeof modelRoutes !== 'object' || Array.isArray(modelRoutes)) throw new Error('model_routes must be an object');
+  const { providers: routeProviders = [], aliases = {} } = modelRoutes;
+  if (!Array.isArray(routeProviders) || routeProviders.some(name => typeof name !== 'string' || !name || name === provider)) {
+    throw new Error('model_routes.providers must list source providers other than foldport');
+  }
+  if (!aliases || typeof aliases !== 'object' || Array.isArray(aliases) ||
+      Object.entries(aliases).some(([from, to]) => !from || !modelIds.has(to))) {
+    throw new Error('model_routes.aliases must map model IDs to entries in the Foldport catalog');
+  }
+  const routedProviders = new Set(routeProviders);
+  const modelAliases = new Map(Object.entries(aliases));
+  const isOurModel = model => model?.provider === provider && model.api === api && model.baseUrl === baseUrl && modelIds.has(model.id);
   const registered = new Map(); // Native name -> last definition registered with OMP.
   const discovered = new Set();
   let selection;
@@ -149,11 +184,7 @@ export function registerFoldport(pi, {
 
   pi.registerProvider(provider, {
     api, baseUrl, apiKey,
-    models: [{
-      id: modelId, name: `Foldport (${modelId})`, input: ['text', 'image'], reasoning: true,
-      contextWindow: 262144, maxTokens: 32768, preferWebsockets: false,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    }],
+    models,
     streamSimple(model, context, options = {}) {
       if (model.provider !== provider || model.api !== api || model.baseUrl !== baseUrl) {
         throw new Error('Foldport provider endpoint mismatch');
@@ -329,6 +360,17 @@ export function registerFoldport(pi, {
       declarations = entry.tools;
     }
     if (current === revision) await applyTools(owner, declarations);
+  }
+  if (routedProviders.size || modelAliases.size) {
+    pi.on('session_start', async (_event, ctx) => {
+      const model = ctx.model;
+      if (!model) return;
+      const replacement = modelAliases.get(model.id) ?? model.id;
+      const shouldRoute = routedProviders.has(model.provider) || (model.provider === provider && replacement !== model.id);
+      if (!shouldRoute || !modelIds.has(replacement)) return;
+      const target = ctx.modelRegistry.find(provider, replacement);
+      if (!isOurModel(target) || !await pi.setModel(target)) throw new Error(`Could not route ${replacement} through Foldport`);
+    });
   }
   pi.on('session_start', selectTools);
   pi.on('before_agent_start', selectTools);

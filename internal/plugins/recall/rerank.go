@@ -13,6 +13,7 @@ import (
 	"foldport/internal/archive"
 	"foldport/internal/jev"
 	"foldport/internal/pluginrt"
+	"foldport/internal/provider"
 )
 
 const (
@@ -20,17 +21,27 @@ const (
 	rankPool      = 12
 )
 
-type reranker func(context.Context, string, []string) ([]float64, error)
+type reranker struct{ model provider.Model }
 
 var Rerank = pluginrt.Plugin{
 	ID: "search_rerank", API: pluginrt.APIVersion, Provides: []string{rerankService},
-	Setup: func(h pluginrt.Host, _ json.RawMessage) error {
-		return h.Provide(rerankService, reranker(jev.ScoreEvidence))
+	Setup: func(h pluginrt.Host, raw json.RawMessage) error {
+		var cfg struct {
+			ModelRef string `json:"model_ref"`
+		}
+		if err := pluginrt.Decode(raw, &cfg); err != nil {
+			return err
+		}
+		model, err := h.Providers().Model(cfg.ModelRef, provider.SystemOne)
+		if err != nil {
+			return err
+		}
+		return h.Provide(rerankService, &reranker{model})
 	},
 }
 
 // Single ASCII terms cover common exact searches such as symbols and paths.
-func (rank reranker) enabled(query string) bool {
+func (rank *reranker) enabled(query string) bool {
 	if rank == nil {
 		return false
 	}
@@ -42,7 +53,7 @@ func (rank reranker) enabled(query string) bool {
 	return false
 }
 
-func (rank reranker) archive(ctx context.Context, store *archive.Store, session, query string, limit int, omit []string) ([]archive.Hit, error) {
+func (rank *reranker) archive(ctx context.Context, store *archive.Store, session, query string, limit int, omit []string) ([]archive.Hit, error) {
 	pool := limit
 	if rank.enabled(query) {
 		pool = max(pool, rankPool)
@@ -55,7 +66,7 @@ func (rank reranker) archive(ctx context.Context, store *archive.Store, session,
 	return hits[:min(len(hits), limit)], err
 }
 
-func rerankHits[T any](ctx context.Context, rank reranker, query string, hits []T, snippet func(T) string) ([]T, error) {
+func rerankHits[T any](ctx context.Context, rank *reranker, query string, hits []T, snippet func(T) string) ([]T, error) {
 	n := min(len(hits), rankPool)
 	if n < 2 || !rank.enabled(query) {
 		return hits, nil
@@ -67,15 +78,15 @@ func rerankHits[T any](ctx context.Context, rank reranker, query string, hits []
 	start := time.Now()
 	call, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
 	defer cancel()
-	scores, err := rank(call, query, passages)
+	scores, err := jev.ScoreEvidence(call, rank.model, query, passages)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if err != nil || call.Err() != nil {
-		slog.InfoContext(ctx, "foldport search rerank", "result", "lexical_fallback", "candidates", n, "elapsed", time.Since(start))
+		slog.InfoContext(ctx, "foldport search rerank", "provider", rank.model.Provider, "model", rank.model.ID, "result", "lexical_fallback", "candidates", n, "elapsed", time.Since(start), "error", err)
 		return hits, nil
 	}
-	slog.InfoContext(ctx, "foldport search rerank", "result", "scored", "candidates", n, "elapsed", time.Since(start))
+	slog.InfoContext(ctx, "foldport search rerank", "provider", rank.model.Provider, "model", rank.model.ID, "result", "scored", "candidates", n, "elapsed", time.Since(start))
 	type scoredHit struct {
 		hit   T
 		score float64

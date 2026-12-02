@@ -13,6 +13,7 @@ import (
 	firstview "foldport/internal/jev"
 	"foldport/internal/ompwire"
 	"foldport/internal/pluginrt"
+	"foldport/internal/provider"
 	"foldport/internal/scoped"
 	"foldport/internal/toolresult"
 	"foldport/internal/workflow"
@@ -29,10 +30,14 @@ type policy struct {
 }
 
 func setup(h pluginrt.Host, raw json.RawMessage) error {
-	p := firstview.DefaultPolicy()
-	if err := pluginrt.Decode(raw, &p); err != nil {
+	cfg := struct {
+		firstview.Policy
+		ModelRef string `json:"model_ref,omitempty"`
+	}{Policy: firstview.DefaultPolicy()}
+	if err := pluginrt.Decode(raw, &cfg); err != nil {
 		return err
 	}
+	p := cfg.Policy
 	if err := p.Validate(); err != nil {
 		return err
 	}
@@ -41,6 +46,12 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 		return err
 	}
 	p.Trim, _ = h.Service(toolresult.TrimService).(toolresult.Trimmer)
+	if cfg.ModelRef != "" {
+		p.Judge, err = h.Providers().Model(cfg.ModelRef, provider.SystemOne)
+		if err != nil {
+			return err
+		}
+	}
 	j := policy{archive: a, policy: p}
 	if err := h.Provide("jev.native", true); err != nil {
 		return err

@@ -1,54 +1,17 @@
 package jev
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
-	"net/http"
-	"net/url"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"foldport/internal/provider"
 )
 
 type Candidate struct{ ID, Tool, Input, Text string }
-
-type endpoint struct {
-	URL   string `json:"baseUrl"`
-	Key   string `json:"apiKey"`
-	Model string `json:"model"`
-}
-
-func connection() (endpoint, bool) {
-	e := endpoint{URL: "http://127.0.0.1:3425/v1/systemone", Model: "group/jev"}
-	path, explicit := os.LookupEnv("BILI_JEV_CONFIG")
-	if !explicit {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return endpoint{}, false
-		}
-		path = filepath.Join(home, ".pi", "agent", "jev-harness.json")
-	}
-	data, err := os.ReadFile(path)
-	if err == nil {
-		if json.Unmarshal(data, &e) != nil {
-			return endpoint{}, false
-		}
-	} else if explicit || !os.IsNotExist(err) {
-		return endpoint{}, false
-	}
-	if key, ok := os.LookupEnv("BILI_JEV_API_KEY"); ok {
-		e.Key = key
-	}
-	u, err := url.Parse(e.URL)
-	return e, err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && u.User == nil && strings.TrimSpace(e.Key) != "" && strings.TrimSpace(e.Model) != ""
-}
 
 // System One measures its evidence in UTF-16 code units. Keep scalar boundaries
 // when a slice would split a surrogate pair; don't allocate a copy of a whole log.
@@ -96,8 +59,6 @@ func evidenceTail(s string, n int) string {
 	return s[i:]
 }
 
-var judgeClient = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-
 type judgeOutput struct {
 	ID     string `json:"id"`
 	Tool   string `json:"tool"`
@@ -113,12 +74,8 @@ type choiceQuestion struct {
 
 // judge returns only positive authorizations. Missing IDs, a bad reply, a
 // redirect, a timeout or absent credentials are not permission to hide text.
-func judge(ctx context.Context, task string, candidates []Candidate) map[string]bool {
+func judge(ctx context.Context, model provider.Model, task string, candidates []Candidate) map[string]bool {
 	if len(candidates) == 0 || strings.TrimSpace(task) == "" {
-		return nil
-	}
-	e, ok := connection()
-	if !ok {
 		return nil
 	}
 	batch := candidates[:min(12, len(candidates))]
@@ -140,8 +97,10 @@ func judge(ctx context.Context, task string, candidates []Candidate) map[string]
 	}
 	ctx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
 	defer cancel()
-	answers, err := requestDecisions(ctx, e, map[string]any{"task": evidenceTail(task, 2000), "outputs": out}, q)
+	start := time.Now()
+	answers, err := requestDecisions(ctx, model, map[string]any{"task": evidenceTail(task, 2000), "outputs": out}, q)
 	if err != nil {
+		model.Log(ctx, "jev_first_view", "inline_fallback", time.Since(start))
 		return nil
 	}
 	var store map[string]bool
@@ -158,40 +117,20 @@ func judge(ctx context.Context, task string, candidates []Candidate) map[string]
 			store[c.ID] = true
 		}
 	}
+	result := "inline"
+	if len(store) != 0 {
+		result = "selected"
+	}
+	model.Log(ctx, "jev_first_view", result, time.Since(start))
 	return store
 }
 
-func requestDecisions(ctx context.Context, e endpoint, state, questions any) (map[string]json.RawMessage, error) {
-	body, err := json.Marshal(map[string]any{"model": e.Model, "state": state, "questions": questions})
-	if err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.URL, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+e.Key)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := judgeClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("System One HTTP %d", resp.StatusCode)
-	}
-	const maxReply = 64 << 10
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxReply+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(data) > maxReply {
-		return nil, errors.New("System One response exceeds 64 KiB")
-	}
+func requestDecisions(ctx context.Context, model provider.Model, state, questions any) (map[string]json.RawMessage, error) {
+	payload := map[string]any{"model": model.ID, "state": state, "questions": questions}
 	var reply struct {
 		Answers map[string]json.RawMessage `json:"answers"`
 	}
-	if err := json.Unmarshal(data, &reply); err != nil {
+	if err := model.PostJSON(ctx, payload, 64<<10, &reply); err != nil {
 		return nil, err
 	}
 	return reply.Answers, nil
