@@ -112,6 +112,8 @@ Dashboard 记录经 Responses 工作流完成的请求。会话详情展示最�
 
 `tool_output_trim` 取代旧的 `build_logs`。它对首次发给模型、能确认归属且可回取的长工具结果做一次批量分类和裁剪。随仓通过 `model_ref: "summary"` 连接 Magpie 的 `group/foldport-summary`，关闭思考，默认超时 4 秒，可配置 `timeout_ms`。单次最多提交 4 份、合计 24 KiB 的输出，每份须超过 512 字节且至少有 15 个换行符。模型只为构建、测试或运行日志返回保留行区间。Foldport 原样保留所选行、首尾和每条可识别的不同诊断，标明省略行，并附 `foldport_retrieve` 引用。原文或决策不可用、输出类型不明、裁剪收益不足时发全文。已发过全文的调用保持全文。成功裁剪的区间随首见记录保存，回放时直接重建摘录。
 
+Jev 也会核对 BrowserOS Neo `run` 回执的 `return:` 和结构化 `value`。两份一致且附上回取引用后仍能缩短文本时，省去重复的 `return:`。保留完整的结构化结果、操作句柄和日志，原回执可用 `foldport_retrieve` 读取。错误、截断或无法确认重复的回执发全文。这个规则也识别通过 `bash` 或 `eval` 调用的 BrowserOS Neo 回执。
+
 `routes` 把 ServeMux 路径绑定到 `endpoint` 和可选的 `workflow`。`workflows` 及插件贡献的具名子图共享算子命名空间。每个节点通过 `op` 选择一个算子或子图，`needs` 既确定顺序，也把指定节点的结果传给它。图的 `output` 选择返回给父节点的结果。子图根节点接收调用方传入的依赖结果和参数，运行时参数覆盖根节点默认参数。`when` 可读取依赖节点输出中的布尔字段。被跳过的节点返回 `null`。并行操作可以读取同一份请求，修改请求的节点须与其他读写节点显式排序。
 
 下面的工作流可以绑定到 `responses` 入口。相同的 `recall.lookup` 子图也可以在其他图中复用。

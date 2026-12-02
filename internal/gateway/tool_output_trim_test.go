@@ -41,6 +41,9 @@ func TestToolOutputTrim(t *testing.T) {
 		if len(request.Messages) == 2 && strings.Contains(request.Messages[1].Content, "exact-limit progress") {
 			t.Error("512-byte output reached the model")
 		}
+		if len(request.Messages) == 2 && strings.Contains(request.Messages[1].Content, "mcp__browseros_neo_run") {
+			t.Error("a BrowserOS receipt reached the log classifier")
+		}
 		decision := `{"results":[{"id":1,"kind":"build","keep":[[1,1]]},{"id":2,"kind":"build","keep":[[1,9999]]}]}`
 		fmt.Fprintf(w, `{"choices":[{"message":{"content":%q},"finish_reason":"stop"}]}`, decision)
 	}))
@@ -85,6 +88,17 @@ func TestToolOutputTrim(t *testing.T) {
 	atLimit := strings.Repeat("exact-limit progress\n", 20)
 	atLimit += strings.Repeat("x", 512-len(atLimit))
 	args, _ := json.Marshal(map[string]string{"command": "sshpass -e ssh build-box 'python -' <<'PY'\nrun_build()\nPY"})
+	const browserTool = "mcp__browseros_neo_run"
+	const browserArgs = `{"code":"return receipts"}`
+	const shellBrowserArgs = `{"command":"mcp__browseros_neo_run 'return receipts'"}`
+	const evalBrowserArgs = `{"language":"js","code":"print(await sh('mcp__browseros_neo_run ...'))"}`
+	caption := strings.Repeat("Review the captured evidence before selecting the active page. ", 7)
+	structured := fmt.Sprintf("\n```json\n{\n  \"logs\": [\"Warning: next observation is partial\"],\n  \"ok\": true,\n  \"session\": \"browser-session\",\n  \"output\": {\"id\":\"output-one\"},\n  \"value\": {\"ref\":\"e17\",\"summary\":%q}\n}\n```", caption)
+	browserTail := "\n\n[browseros-neo session: browser-session]\n" + structured
+	browserReceipt := fmt.Sprintf("ok\nreturn: {\n  \"summary\": %q,\n  \"ref\": \"e17\"\n}", caption) + browserTail
+	shellBrowserReceipt := browserReceipt + "\n\n[took 2.29s]"
+	evalBrowserReceipt := "browser receipt\n" + browserReceipt
+	failedBrowserReceipt := strings.Replace(browserReceipt, `"ok": true`, `"ok": false`, 1)
 	body, err := json.Marshal(map[string]any{
 		"biliJevHostSession": "owner", "tools": []any{map[string]string{"type": "function", "name": "foldport_retrieve"}},
 		"input": []any{
@@ -92,9 +106,17 @@ func TestToolOutputTrim(t *testing.T) {
 			map[string]string{"type": "function_call", "call_id": "one", "name": "bash", "arguments": string(args)},
 			map[string]string{"type": "function_call", "call_id": "two", "name": "bash", "arguments": string(args)},
 			map[string]string{"type": "function_call", "call_id": "limit", "name": "bash", "arguments": string(args)},
+			map[string]string{"type": "function_call", "call_id": "browser", "name": browserTool, "arguments": browserArgs},
+			map[string]string{"type": "function_call", "call_id": "shell-browser", "name": "bash", "arguments": shellBrowserArgs},
+			map[string]string{"type": "function_call", "call_id": "eval-browser", "name": "eval", "arguments": evalBrowserArgs},
+			map[string]string{"type": "function_call", "call_id": "failed-browser", "name": browserTool, "arguments": browserArgs},
 			map[string]string{"type": "function_call_output", "call_id": "one", "output": log},
 			map[string]string{"type": "function_call_output", "call_id": "two", "output": schema},
 			map[string]string{"type": "function_call_output", "call_id": "limit", "output": atLimit},
+			map[string]string{"type": "function_call_output", "call_id": "browser", "output": browserReceipt},
+			map[string]string{"type": "function_call_output", "call_id": "shell-browser", "output": shellBrowserReceipt},
+			map[string]string{"type": "function_call_output", "call_id": "eval-browser", "output": evalBrowserReceipt},
+			map[string]string{"type": "function_call_output", "call_id": "failed-browser", "output": failedBrowserReceipt},
 		},
 	})
 	if err != nil {
@@ -103,16 +125,44 @@ func TestToolOutputTrim(t *testing.T) {
 	first := open()
 	trimmed, headers := request(first, "/v1/responses", "owner", string(body))
 	first.Close()
-	var wire struct{ Input []struct{ Output string } }
-	if err := json.Unmarshal([]byte(trimmed), &wire); err != nil || len(wire.Input) != 7 {
+	var wire struct {
+		Input []struct {
+			CallID string `json:"call_id"`
+			Output string
+		}
+	}
+	if err := json.Unmarshal([]byte(trimmed), &wire); err != nil {
 		t.Fatalf("invalid upstream request: %v", err)
 	}
-	view := wire.Input[4].Output
-	ref := regexp.MustCompile(`fp_[A-Za-z0-9_-]{22}`).FindString(view)
-	if ref == "" || headers.Get("X-Foldport-Jev-Refs") != "1" || strings.Contains(view, "verbose progress") ||
+	outputs := make(map[string]string)
+	for _, item := range wire.Input {
+		if item.Output != "" {
+			outputs[item.CallID] = item.Output
+		}
+	}
+	view := outputs["one"]
+	refPattern := regexp.MustCompile(`fp_[A-Za-z0-9_-]{22}`)
+	ref := refPattern.FindString(view)
+	if ref == "" || headers.Get("X-Foldport-Jev-Refs") != "4" || strings.Contains(view, "verbose progress") ||
 		!strings.Contains(view, "error: missing target γ\r\n") || !strings.Contains(view, "warning: target configuration differs\r\n") ||
-		!strings.Contains(view, "source lines 3–12") || !strings.HasSuffix(view, "exit code 2") || wire.Input[5].Output != schema || wire.Input[6].Output != atLimit {
+		!strings.Contains(view, "source lines 3–12") || !strings.HasSuffix(view, "exit code 2") || outputs["two"] != schema || outputs["limit"] != atLimit {
 		t.Fatalf("unexpected trim or fallback: %s", view)
+	}
+	originals := map[string]string{ref: log}
+	for _, example := range []struct{ id, full, kept string }{
+		{"browser", browserReceipt, "ok" + browserTail},
+		{"shell-browser", shellBrowserReceipt, "ok" + browserTail + "\n\n[took 2.29s]"},
+		{"eval-browser", evalBrowserReceipt, "browser receipt\nok" + browserTail},
+	} {
+		view := outputs[example.id]
+		ref := refPattern.FindString(view)
+		if ref == "" || strings.Contains(view, "\nreturn: ") || !strings.HasSuffix(view, example.kept) || len(view) >= len(example.full) {
+			t.Fatalf("%s changed the structured result or kept the duplicate: %q", example.id, view)
+		}
+		originals[ref] = example.full
+	}
+	if outputs["failed-browser"] != failedBrowserReceipt {
+		t.Fatal("an unsuccessful browser receipt was shortened")
 	}
 	second := open()
 	defer second.Close()
@@ -120,17 +170,19 @@ func TestToolOutputTrim(t *testing.T) {
 	if replayed != trimmed || modelCalls.Load() != 1 {
 		t.Fatalf("replay changed the wire view or called the model again; calls=%d", modelCalls.Load())
 	}
-	toolCall := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"foldport_retrieve","arguments":{"ref":%q,"max_bytes":8192}}}`, ref)
-	retrieved, _ := request(second, "/mcp", "owner", toolCall)
-	var receipt struct {
-		Result struct {
-			Content []struct{ Text string }
-			IsError bool
+	for ref, expected := range originals {
+		toolCall := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"foldport_retrieve","arguments":{"ref":%q,"max_bytes":8192}}}`, ref)
+		retrieved, _ := request(second, "/mcp", "owner", toolCall)
+		var receipt struct {
+			Result struct {
+				Content []struct{ Text string }
+				IsError bool
+			}
 		}
-	}
-	var original struct{ Text string }
-	if err := json.Unmarshal([]byte(retrieved), &receipt); err != nil || receipt.Result.IsError || len(receipt.Result.Content) != 1 ||
-		json.Unmarshal([]byte(receipt.Result.Content[0].Text), &original) != nil || original.Text != log {
-		t.Fatalf("original unavailable or changed: %s", retrieved)
+		var original struct{ Text string }
+		if err := json.Unmarshal([]byte(retrieved), &receipt); err != nil || receipt.Result.IsError || len(receipt.Result.Content) != 1 ||
+			json.Unmarshal([]byte(receipt.Result.Content[0].Text), &original) != nil || original.Text != expected {
+			t.Fatalf("original unavailable or changed: %s", retrieved)
+		}
 	}
 }

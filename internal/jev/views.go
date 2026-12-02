@@ -95,8 +95,8 @@ func (x *exchange) original() (archive.Original, bool) {
 }
 
 // Native text-part arrays can represent annotated or multi-part tool output.
-// Only a single plain text part has the same log boundaries as a shell result.
-func logText(o archive.Original) (string, bool) {
+// A single plain text part can be shortened without losing part boundaries.
+func plainText(o archive.Original) (string, bool) {
 	if o.Kind == "tool" {
 		return o.Text, true
 	}
@@ -223,8 +223,15 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 	var selected []int
 	var trimInputs []toolresult.TrimInput
 	var trimIndexes []int
-	var trimProofs map[int]string
-	var excerpts map[int]string
+	type viewExcerpt struct{ proof, text string }
+	var excerpts map[int]viewExcerpt
+	keepExcerpt := func(i int, proof, text string) {
+		if excerpts == nil {
+			excerpts = make(map[int]viewExcerpt)
+		}
+		excerpts[i] = viewExcerpt{proof, text}
+	}
+	trimOverhead := len(archive.ToolExcerpt("fp_AAAAAAAAAAAAAAAAAAAAAA", v.tool, ""))
 	hasTask := strings.TrimSpace(r.task) != ""
 	for i, x := range r.results {
 		old, seen := prior[x.id]
@@ -241,27 +248,40 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 			continue
 		}
 		if seen {
-			proof, _, shortened := strings.Cut(old.Proof, ".")
+			proof, mode, shortened := strings.Cut(old.Proof, ".")
 			if proof != x.proof(o) || !sameEntry(ctx, store, session, old.Ref, o) {
 				continue
 			}
 			if shortened {
-				if policy.Trim == nil {
+				text, ok := plainText(o)
+				if !ok {
 					continue
 				}
-				text, ok := logText(o)
-				excerpt := trimExcerpt(old.Proof, text)
-				if !ok || excerpt == "" {
+				var excerpt string
+				if mode == browserRunProof && isBrowserRun(name, x.args) {
+					excerpt = browserRunExcerpt(text, trimOverhead)
+				} else if policy.Trim != nil {
+					excerpt = trimExcerpt(old.Proof, text)
+				}
+				if excerpt == "" {
 					continue
 				}
-				if excerpts == nil {
-					excerpts = make(map[int]string)
-				}
-				excerpts[i] = excerpt
+				keepExcerpt(i, "", excerpt)
 			}
 			want[i] = old
+		} else if isBrowserRun(name, x.args) {
+			text, ok := plainText(o)
+			if !ok {
+				continue
+			}
+			excerpt := browserRunExcerpt(text, trimOverhead)
+			if excerpt == "" {
+				continue
+			}
+			keepExcerpt(i, "."+browserRunProof, excerpt)
+			selected = append(selected, i)
 		} else if policy.Trim != nil {
-			text, ok := logText(o)
+			text, ok := plainText(o)
 			if !ok || len(text) <= toolresult.TrimByteThreshold {
 				continue
 			}
@@ -288,25 +308,19 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 	if len(trimInputs) != 0 {
 		keep := policy.Trim(ctx, r.task, trimInputs)
 		if len(keep) != 0 {
-			trimProofs = make(map[int]string, len(keep))
-			if excerpts == nil {
-				excerpts = make(map[int]string, len(keep))
-			}
-			overhead := len(archive.ToolExcerpt("fp_AAAAAAAAAAAAAAAAAAAAAA", v.tool, ""))
 			for j, input := range trimInputs {
 				ranges := toolresult.ProtectDiagnostics(input.Text, keep[j])
 				if len(ranges) == 0 {
 					continue
 				}
 				excerpt := toolresult.TrimLines(input.Text, ranges)
-				saved := len(input.Text) - len(excerpt) - overhead
+				saved := len(input.Text) - len(excerpt) - trimOverhead
 				if excerpt == "" || saved < 256 || saved < len(input.Text)/10 {
 					continue
 				}
 				raw, _ := json.Marshal(ranges)
 				i := trimIndexes[j]
-				trimProofs[i] = trimProofMarker + base64.RawURLEncoding.EncodeToString(raw)
-				excerpts[i] = excerpt
+				keepExcerpt(i, trimProofMarker+base64.RawURLEncoding.EncodeToString(raw), excerpt)
 				selected = append(selected, i)
 			}
 		}
@@ -325,7 +339,7 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 		if confirmed {
 			titles = make(map[string]string, len(selected))
 			for j, i := range selected {
-				want[i].Proof = r.results[i].proof(verified[i]) + trimProofs[i]
+				want[i].Proof = r.results[i].proof(verified[i]) + excerpts[i].proof
 				want[i].Ref = refs[j]
 				x := r.results[i]
 				title := preview(x, "", policy.MaxHeadChars)
@@ -348,7 +362,7 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 			v.byID = make(map[string]replacement)
 		}
 		var text string
-		if excerpt := excerpts[i]; excerpt != "" {
+		if excerpt := excerpts[i].text; excerpt != "" {
 			text = archive.ToolExcerpt(row.Ref, v.tool, excerpt)
 		} else {
 			text = pointer(row.Ref, v.tool, preview(r.results[i], verified[i].Text, policy.MaxHeadChars))
