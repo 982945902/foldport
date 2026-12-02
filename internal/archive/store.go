@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"foldport/internal/storagecfg"
@@ -41,9 +42,13 @@ type Store struct {
 	done   chan struct{}
 }
 
-// Groups is immutable after opening. Each store owns its connections and expiry worker.
+// Shared stores are opened at startup. Exclusive stores open on first use.
 type Groups struct {
-	stores map[string]*Store
+	stores    map[string]*Store
+	stateDir  string
+	options   map[string]storagecfg.SQLite
+	mu        sync.Mutex
+	exclusive map[string]*Store
 }
 
 var groupName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
@@ -52,7 +57,7 @@ func OpenGroups(stateDir string, names []string, options map[string]storagecfg.S
 	if strings.TrimSpace(stateDir) == "" || len(names) == 0 {
 		return nil, errors.New("archive requires a state directory and storage groups")
 	}
-	groups := &Groups{stores: make(map[string]*Store, len(names))}
+	groups := &Groups{stores: make(map[string]*Store, len(names)), stateDir: stateDir, options: options, exclusive: make(map[string]*Store)}
 	for _, name := range names {
 		if _, exists := groups.stores[name]; exists || !groupName.MatchString(name) {
 			return nil, fmt.Errorf("invalid or duplicate storage group %q", name)
@@ -96,12 +101,40 @@ func (g *Groups) Store(group string) (*Store, bool) {
 	return s, ok
 }
 
+func exclusiveArchivePath(state, session string) string {
+	return filepath.Join(state, "exclusive", fmt.Sprintf("%x.sqlite", sha256.Sum256([]byte(session))))
+}
+
+// Exclusive opens an already provisioned private archive using its group's settings.
+func (g *Groups) Exclusive(group, session string) (*Store, error) {
+	if _, ok := g.Store(group); !ok || session == "" {
+		return nil, errors.New("exclusive archive requires a storage group and a session")
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if store := g.exclusive[session]; store != nil {
+		return store, nil
+	}
+	path := exclusiveArchivePath(g.stateDir, session)
+	if _, err := os.Stat(path); err != nil {
+		return nil, err
+	}
+	store, err := open(path, g.options[group])
+	if err == nil {
+		g.exclusive[session] = store
+	}
+	return store, err
+}
+
 func (g *Groups) Close() error {
 	var err error
 	for _, s := range g.stores {
 		if s != nil {
 			err = errors.Join(err, s.Close())
 		}
+	}
+	for _, s := range g.exclusive {
+		err = errors.Join(err, s.Close())
 	}
 	return err
 }

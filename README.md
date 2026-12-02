@@ -71,6 +71,26 @@ curl -N http://127.0.0.1:18643/v1/responses \
 
 后续请求只需带相同会话 ID。OMP 附带的 `X-Bili-Plugin` 和 `X-Bili-Plugin-Conversation` 也可标识会话。重新指定 `X-Foldport-Profile` 会持久切换组合。新会话的组依次由显式请求头、`default_storage_group`、会话 ID 的 rendezvous hash 选择。首次绑定在 `.state/sessions/` 下原子发布。已绑定会话请求更换组返回 HTTP 409。
 
+## 单会话 SQLite 备份与恢复
+
+本机管理接口 `/_foldport/session-backup` 使用 `X-Foldport-Session` 指定一个准确的会话 ID。`GET` 下载一份可独立打开的 SQLite，包含该会话的原文、折叠、工具回放、OMP 压缩交接和用量统计。`DELETE` 删除当前库里的这些记录，保留会话的组和 profile 绑定。`PUT` 读取备份文件，恢复原会话 ID 和归档引用。清理和导入成功返回 HTTP 204。
+
+```sh
+backup=http://127.0.0.1:18643/_foldport/session-backup
+session='你的会话 ID'
+curl --fail "$backup" -H "X-Foldport-Session: $session" -o session.sqlite
+
+# 备份验证完成且会话已停写后，才执行本地清理。
+curl --fail -X DELETE "$backup" -H "X-Foldport-Session: $session"
+
+curl --fail -X PUT "$backup" -H "X-Foldport-Session: $session" \
+  -H 'Content-Type: application/vnd.sqlite3' --data-binary @session.sqlite
+```
+
+普通会话使用组共享归档。导入默认使用 `exclusive` 策略，归档和后续写入使用 `.state/exclusive/<会话 ID 的 SHA-256>.sqlite` 和独立 WAL。原组仍用于运行配置和统计归属。已有共享归档须先清空才能切到独占。希望导入共享组时，`PUT` 加 `X-Foldport-Storage-Strategy: shared`。导入要求目标存在备份所用的组，新绑定还要求原 profile 可用。有请求在途、ID 或组不匹配，或者目标已有不同数据时返回 HTTP 409。
+
+导出仅作用于指定 ID，子会话各自备份。OMP 对话文件、附件和工单由各自的存储负责。原数据的到期时间会保留。共享库删除后的空间供 SQLite 后续复用。
+
 ## 插件与请求 DAG
 
 `internal/pluginrt` 为每个 profile 装配一份独立的服务、算子、子图、工具和协议入口注册表。Go 插件声明 `Plugin{ID, API, Requires, Optional, Provides, Setup}`，在 `Setup(Host, config)` 中按需注册。宿主先装配服务提供方，校验该 profile 的所有引用，再发布整代配置。`OnDispose` 在该代的最后一条请求及 SSE 结束后逆序释放资源。

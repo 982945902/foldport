@@ -153,10 +153,14 @@ func boundArchivePath(stateDir, session string) (string, error) {
 		return "", fmt.Errorf("read session binding: %w", err)
 	}
 	var binding struct {
-		Group string `json:"group"`
+		Group     string `json:"group"`
+		Exclusive bool   `json:"exclusive,omitempty"`
 	}
 	if json.Unmarshal(data, &binding) != nil || !groupName.MatchString(binding.Group) {
 		return "", errors.New("invalid storage group in session binding")
+	}
+	if binding.Exclusive {
+		return exclusiveArchivePath(root, session), nil
 	}
 	groups := filepath.Join(root, "groups")
 	group := filepath.Join(groups, binding.Group)
