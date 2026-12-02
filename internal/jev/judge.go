@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -136,35 +138,10 @@ func judge(ctx context.Context, task string, candidates []Candidate) map[string]
 		}
 		out[i] = judgeOutput{id, evidenceHead(c.Tool, 128), evidenceHead(c.Input, 400), units, sample}
 	}
-	body, err := json.Marshal(map[string]any{"model": e.Model, "state": map[string]any{"task": evidenceTail(task, 2000), "outputs": out}, "questions": q})
-	if err != nil {
-		return nil
-	}
 	ctx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.URL, bytes.NewReader(body))
+	answers, err := requestDecisions(ctx, e, map[string]any{"task": evidenceTail(task, 2000), "outputs": out}, q)
 	if err != nil {
-		return nil
-	}
-	req.Header.Set("Authorization", "Bearer "+e.Key)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := judgeClient.Do(req)
-	if err != nil {
-		return nil
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil
-	}
-	const maxReply = 64 << 10
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxReply+1))
-	if err != nil || len(data) > maxReply {
-		return nil
-	}
-	var reply struct {
-		Answers map[string]json.RawMessage `json:"answers"`
-	}
-	if json.Unmarshal(data, &reply) != nil {
 		return nil
 	}
 	var store map[string]bool
@@ -174,7 +151,7 @@ func judge(ctx context.Context, task string, candidates []Candidate) map[string]
 			Choice     string  `json:"choice"`
 			Confidence float64 `json:"confidence"`
 		}
-		if json.Unmarshal(reply.Answers[out[i].ID], &a) == nil && a.Type == "choice" && a.Choice == "store" && a.Confidence >= .8 && a.Confidence <= 1 {
+		if json.Unmarshal(answers[out[i].ID], &a) == nil && a.Type == "choice" && a.Choice == "store" && a.Confidence >= .8 && a.Confidence <= 1 {
 			if store == nil {
 				store = make(map[string]bool)
 			}
@@ -182,4 +159,40 @@ func judge(ctx context.Context, task string, candidates []Candidate) map[string]
 		}
 	}
 	return store
+}
+
+func requestDecisions(ctx context.Context, e endpoint, state, questions any) (map[string]json.RawMessage, error) {
+	body, err := json.Marshal(map[string]any{"model": e.Model, "state": state, "questions": questions})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.URL, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+e.Key)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := judgeClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("System One HTTP %d", resp.StatusCode)
+	}
+	const maxReply = 64 << 10
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxReply+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxReply {
+		return nil, errors.New("System One response exceeds 64 KiB")
+	}
+	var reply struct {
+		Answers map[string]json.RawMessage `json:"answers"`
+	}
+	if err := json.Unmarshal(data, &reply); err != nil {
+		return nil, err
+	}
+	return reply.Answers, nil
 }

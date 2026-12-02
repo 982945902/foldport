@@ -16,7 +16,7 @@ import (
 )
 
 var Search = pluginrt.Plugin{
-	ID: "search", API: pluginrt.APIVersion, Requires: []string{scoped.Service}, Optional: []string{"archive.retrieve", "jev.native"}, Setup: mountSearch,
+	ID: "search", API: pluginrt.APIVersion, Requires: []string{scoped.Service}, Optional: []string{"archive.retrieve", "jev.native", rerankService}, Setup: mountSearch,
 }
 
 func mountSearch(h pluginrt.Host, raw json.RawMessage) error {
@@ -24,14 +24,15 @@ func mountSearch(h pluginrt.Host, raw json.RawMessage) error {
 	if err != nil {
 		return err
 	}
-	if err := registerOperation(h, raw, a, "recall.search", "Search this session's archive. query defaults to the latest user text; limit defaults to 5 (1–20). Returns ranked hits with refs and short snippets. A retrieve node can consume hits using needs. Rerankers receive {operation, hits:[{ref,kind,snippet},...]} and can emit an ordered refs array for recall.retrieve. Empty searches omit hits.", search); err != nil {
+	rank, _ := h.Service(rerankService).(reranker)
+	if err := registerOperation(h, raw, a, "recall.search", "Search this session's archive. query defaults to the latest user text; limit defaults to 5 (1–20). Returns ranked hits with refs and short snippets. A retrieve node can consume hits using needs. Rerankers receive {operation, hits:[{ref,kind,snippet},...]} and can emit an ordered refs array for recall.retrieve. Empty searches omit hits.", rank.search); err != nil {
 		return err
 	}
 	tool := pluginrt.Tool{Name: "foldport_search", Description: "Search originals in this conversation. Returns ranked references with snippets.", InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["query"],"additionalProperties":false}`), Target: "archive.search.tool"}
-	if err := registerTool(h, a, tool, searchTool); err != nil {
+	if err := registerTool(h, a, tool, rank.searchTool); err != nil {
 		return err
 	}
-	if err := endpoint(h, a, "archive.search", searchGET); err != nil {
+	if err := endpoint(h, a, "archive.search", rank.searchGET); err != nil {
 		return err
 	}
 	if h.Service("archive.retrieve") == nil {
@@ -46,7 +47,11 @@ func mountSearch(h pluginrt.Host, raw json.RawMessage) error {
 		if err := pluginrt.Decode(args, &a); err != nil {
 			return nil, err
 		}
-		return store.SearchContext(ctx, c.Session, a.Query, a.Limit, native && c.Header.Get("X-Foldport-Jev-Ccr") == "1")
+		hits, err := store.SearchContext(ctx, c.Session, a.Query, a.Limit, native && c.Header.Get("X-Foldport-Jev-Ccr") == "1")
+		if err != nil {
+			return nil, err
+		}
+		return rerankHits(ctx, rank, a.Query, hits, func(hit archive.ContextHit) string { return hit.Snippet })
 	})
 }
 
@@ -60,7 +65,7 @@ func validQuery(query string) bool {
 	return len(query) <= 8192 && n >= 1 && n <= 32
 }
 
-func searchGET(r *http.Request, store *archive.Store, session string) (any, error) {
+func (rank reranker) searchGET(r *http.Request, store *archive.Store, session string) (any, error) {
 	q := r.URL.Query()
 	query := q.Get("q")
 	if !validQuery(query) {
@@ -74,10 +79,10 @@ func searchGET(r *http.Request, store *archive.Store, session string) (any, erro
 			return nil, pluginrt.Errorf(http.StatusBadRequest, "limit must be 1 to 100")
 		}
 	}
-	return store.Search(r.Context(), session, query, limit)
+	return rank.archive(r.Context(), store, session, query, limit, nil)
 }
 
-func searchTool(ctx context.Context, store *archive.Store, c *pluginrt.Call, args json.RawMessage) (any, error) {
+func (rank reranker) searchTool(ctx context.Context, store *archive.Store, c *pluginrt.Call, args json.RawMessage) (any, error) {
 	a := queryArgs{Limit: 10}
 	if err := pluginrt.Decode(args, &a); err != nil {
 		return nil, err
@@ -85,10 +90,10 @@ func searchTool(ctx context.Context, store *archive.Store, c *pluginrt.Call, arg
 	if !validQuery(a.Query) || a.Limit < 1 || a.Limit > 100 {
 		return nil, errors.New("query must have 1–32 terms, limit 1–100")
 	}
-	return store.Search(ctx, c.Session, a.Query, a.Limit)
+	return rank.archive(ctx, store, c.Session, a.Query, a.Limit, nil)
 }
 
-func search(ctx context.Context, store *archive.Store, session string, t *projection.Turn, raw json.RawMessage, _ workflow.Inputs) (json.RawMessage, error) {
+func (rank reranker) search(ctx context.Context, store *archive.Store, session string, t *projection.Turn, raw json.RawMessage, _ workflow.Inputs) (json.RawMessage, error) {
 	a := queryArgs{Limit: 5}
 	if err := projection.DecodeArgs(raw, &a); err != nil {
 		return nil, err
@@ -101,7 +106,7 @@ func search(ctx context.Context, store *archive.Store, session string, t *projec
 	}
 	r := projection.Result{Operation: "search"}
 	if strings.TrimSpace(a.Query) != "" {
-		hits, err := store.SearchOmitting(ctx, session, a.Query, a.Limit, t.QuestionRefs())
+		hits, err := rank.archive(ctx, store, session, a.Query, a.Limit, t.QuestionRefs())
 		if err != nil {
 			return nil, err
 		}

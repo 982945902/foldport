@@ -126,6 +126,12 @@ Dashboard 记录经 Responses 工作流完成的请求。会话详情展示最�
 
 插件进程通过标准输入输出交换按行分隔的 JSON-RPC 2.0 消息。`initialize` 核对 `api` 和 `id`，`activate` 接收 profile 配置，`invoke` 传递 `kernel`、`args`、`inputs` 和请求作用域。`$/cancelRequest` 携带待取消的请求 ID；`dispose` 释放该代插件实例。标准输出专用于协议，日志写入标准错误。`profile.start`、`profile.stop`、`request.start` 和 `request.end` 可用于生命周期观察。
 
+### 搜索重排灰度
+
+在单独的试点 Profile 的 `plugins` 中加入 `{"use":"search_rerank"}`，并确保该 Profile 同时加载 `search`。重载配置后，可在看板只给选定会话切换到试点 Profile。切回原 Profile 即可撤销。OMP 继续调用 `foldport_search` 和 `search_context`，工具参数和结果结构保持一致。工作流 `recall.search` 及 `archive.search` HTTP 路由也使用该 Profile 的配置。
+
+插件复用 Foldport 的 Jev System One 连接设置。每次最多把 12 个当前会话的候选片段交给 Jev 做一次证据评分。单个 ASCII 词、标识符和无空格路径直接走本地检索，评分超时或响应无效时返回本地顺序。超时上限为 1.2 秒，网关日志 `foldport search rerank` 记录结果、候选数和耗时。
+
 ### 迁移已有配置
 
 新版保留会话绑定和分组 SQLite 数据。旧配置里插件内嵌的 `route` 或 `routes` 移到 `profiles.<名称>.routes`；`dag.graph` 改为具名工作流或规划器的 `fallback`，并在模型入口显式绑定 `workflow`。使用当前随仓配置中的 `migrated` 和 `notebook` 可分别对照 Jev 首见路径与模型规划路径。启动时会拒绝缺失依赖、重名能力、循环子图、未排序的请求读写以及引用已移除算子的配置。

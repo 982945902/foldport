@@ -21,6 +21,7 @@ func Registry() pluginrt.Registry {
 	builtins := [...]pluginrt.Plugin{
 		proxy.Plugin, responses.Plugin, archive.Plugin, history.Plugin, jev.Plugin,
 		projection.Plugin, excerpt.Plugin, recall.Search, recall.Retrieve, recall.Expand,
+		recall.Rerank,
 		planner.Plugin, mcp.Plugin, quiethistory.Plugin, tooltrim.Plugin,
 	}
 	registry := make(pluginrt.Registry, len(builtins))
