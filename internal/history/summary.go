@@ -31,23 +31,26 @@ func IsSummary(text string) bool { return markerRef(text) != "" }
 // SummaryRef accepts only the two-field assistant envelope emitted by Project.
 // A ref identifies data within the caller's store and session only.
 func SummaryRef(raw json.RawMessage) string {
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(raw, &fields) != nil {
-		return ""
-	}
-	return summaryRef(fields)
+	ref, _ := SummaryContent(raw)
+	return ref
 }
 
-func summaryRef(fields map[string]json.RawMessage) string {
-	if len(fields) != 2 {
-		return ""
+// SummaryContent returns the archive reference and text of a projected fold.
+func SummaryContent(raw json.RawMessage) (string, string) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || len(fields) != 2 {
+		return "", ""
 	}
 	role, _ := stringField(fields["role"])
 	if role != "assistant" {
-		return ""
+		return "", ""
 	}
 	text, _ := stringField(fields["content"])
-	return markerRef(text)
+	ref := markerRef(text)
+	if ref == "" {
+		return "", ""
+	}
+	return ref, text[len(header)+len(ref)+len("]\n"):]
 }
 
 // Give the opening and most recent question, a call/result and the final

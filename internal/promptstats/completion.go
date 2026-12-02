@@ -18,6 +18,7 @@ type Completion struct {
 	line                          [192]byte
 	length                        int
 	event                         streamEvent
+	onSuccess                     func()
 }
 
 type streamEvent uint8
@@ -28,8 +29,8 @@ const (
 	failureEvent
 )
 
-func WithCompletion(ctx context.Context) (context.Context, *Completion) {
-	c := &Completion{}
+func WithCompletion(ctx context.Context, onSuccess func()) (context.Context, *Completion) {
+	c := &Completion{onSuccess: onSuccess}
 	return context.WithValue(ctx, completionKey{}, c), c
 }
 
@@ -67,6 +68,12 @@ func (r *observedBody) Read(buf []byte) (int, error) {
 	}
 	if err == io.EOF {
 		c.eof = true
+	}
+	// A client can immediately compact after reading the terminal event.
+	if c.onSuccess != nil && c.Successful() {
+		onSuccess := c.onSuccess
+		c.onSuccess = nil
+		onSuccess()
 	}
 	return n, err
 }

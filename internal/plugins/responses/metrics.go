@@ -2,7 +2,9 @@ package responses
 
 import (
 	"bytes"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"foldport/internal/archive"
 	"foldport/internal/history"
@@ -25,6 +27,7 @@ type promptMeasure struct {
 	weights       [len(partNames)]int
 	fold, pointer int
 	model         string
+	folds         []promptstats.HandoffFold
 }
 
 func (m promptMeasure) totalWeight() int {
@@ -35,11 +38,11 @@ func (m promptMeasure) totalWeight() int {
 	return total
 }
 
-func snapshotPrompt(before, sent []byte, window int, trace *promptstats.Trace) promptstats.Snapshot {
-	final := measurePrompt(sent, trace, true)
+func snapshotPrompt(before, sent []byte, window int, trace *promptstats.Trace, captureFolds bool) (promptstats.Snapshot, []promptstats.HandoffFold) {
+	final := measurePrompt(sent, trace, true, captureFolds)
 	original := final.totalWeight()
 	if len(before) != len(sent) || len(before) != 0 && &before[0] != &sent[0] {
-		original = measurePrompt(before, nil, false).totalWeight()
+		original = measurePrompt(before, nil, false, false).totalWeight()
 	}
 	s := promptstats.Snapshot{
 		At: time.Now().UTC(), Model: final.model, Window: window,
@@ -55,10 +58,10 @@ func snapshotPrompt(before, sent []byte, window int, trace *promptstats.Trace) p
 		s.Parts[part] = promptstats.Tokens(next) - promptstats.Tokens(weight)
 		weight = next
 	}
-	return s
+	return s, final.folds
 }
 
-func measurePrompt(body []byte, trace *promptstats.Trace, classify bool) (m promptMeasure) {
+func measurePrompt(body []byte, trace *promptstats.Trace, classify, captureFolds bool) (m promptMeasure) {
 	wireValue{raw: body}.children('{', func(key string, field wireValue) {
 		switch key {
 		case "model":
@@ -77,7 +80,7 @@ func measurePrompt(body []byte, trace *promptstats.Trace, classify bool) (m prom
 			field.children('[', func(_ string, item wireValue) {
 				category := other
 				if classify {
-					category = m.classify(item, trace)
+					category = m.classify(item, trace, captureFolds)
 				}
 				m.weights[category] += promptstats.Weight(item.raw)
 			})
@@ -86,7 +89,7 @@ func measurePrompt(body []byte, trace *promptstats.Trace, classify bool) (m prom
 	return m
 }
 
-func (m *promptMeasure) classify(item wireValue, trace *promptstats.Trace) int {
+func (m *promptMeasure) classify(item wireValue, trace *promptstats.Trace, captureFolds bool) int {
 	var role, kind string
 	var output, callID wireValue
 	item.children('{', func(key string, field wireValue) {
@@ -115,9 +118,15 @@ func (m *promptMeasure) classify(item wireValue, trace *promptstats.Trace) int {
 	case "developer", "system":
 		return instructions
 	case "assistant":
-		if bytes.Contains(item.raw, []byte("[Foldport history fold: ")) && history.SummaryRef(item.raw) != "" {
-			m.fold += trace.MatchHistory(item.raw)
-			return summaries
+		if bytes.Contains(item.raw, []byte("[Foldport history fold: ")) {
+			if ref, text := history.SummaryContent(item.raw); ref != "" {
+				delta, matched := trace.MatchHistory(item.raw)
+				m.fold += delta
+				if captureFolds && matched {
+					m.keepFold(ref, text)
+				}
+				return summaries
+			}
 		}
 		return dialogue
 	case "user":
@@ -125,4 +134,35 @@ func (m *promptMeasure) classify(item wireValue, trace *promptstats.Trace) int {
 	default:
 		return other
 	}
+}
+
+// Keep a small, chronological suffix and only one excerpt per archive ref.
+func (m *promptMeasure) keepFold(ref, text string) {
+	const maxFolds, maxExcerptBytes = 4, 384
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return
+	}
+	for i, fold := range m.folds {
+		if fold.Ref == ref {
+			copy(m.folds[i:], m.folds[i+1:])
+			m.folds = m.folds[:len(m.folds)-1]
+			break
+		}
+	}
+	if len(text) > maxExcerptBytes {
+		end := maxExcerptBytes - len("…")
+		for !utf8.RuneStart(text[end]) {
+			end--
+		}
+		ref, text = strings.Clone(ref), text[:end]+"…"
+	}
+	if m.folds == nil {
+		m.folds = make([]promptstats.HandoffFold, 0, maxFolds)
+	}
+	if len(m.folds) == maxFolds {
+		copy(m.folds, m.folds[1:])
+		m.folds = m.folds[:maxFolds-1]
+	}
+	m.folds = append(m.folds, promptstats.HandoffFold{Ref: ref, Text: text})
 }

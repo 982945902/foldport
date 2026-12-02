@@ -43,6 +43,11 @@ type Resources struct {
 	closers       []func() error
 }
 
+// LookupShared reads a resource from an assembled generation.
+func (r *Resources) LookupShared(plugin, key string) io.Closer {
+	return r.shared[plugin+"/"+key]
+}
+
 func (r *Resources) Close() {
 	for i := len(r.closers) - 1; i >= 0; i-- {
 		if err := guarded(r.closers[i]); err != nil {

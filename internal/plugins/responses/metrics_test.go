@@ -18,13 +18,17 @@ func TestPromptSnapshotOnlyCountsSurvivingReplacements(t *testing.T) {
 	originalMessage := []byte(fmt.Sprintf(`{"role":"assistant","content":%q}`, strings.Repeat("historical text ", 128)))
 	media := fmt.Sprintf(`{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,%s"}]}`, strings.Repeat("abcdef", 4096))
 	before := fmt.Appendf(nil, `{"model":"example","instructions":"Use tools.","tools":[{"name":"read"}],"input":[%s,%s,%s]}`, originalMessage, fmt.Sprintf(result, original), media)
-	after := fmt.Appendf(nil, `{"model":"example","instructions":"Use tools.","tools":[{"name":"read"}],"input":[%s,%s,%s]}`, summary, fmt.Sprintf(result, pointer), media)
+	after := fmt.Appendf(nil, `{"model":"example","instructions":"Use tools.","tools":[{"name":"read"}],"input":[%s,%s,%s,%s]}`, summary, fmt.Sprintf(result, pointer), media,
+		`{"role":"assistant","content":"[Foldport history fold: fp_CAAAAAAAAAAAAAAAAAAAAA]\nUnverified content."}`)
 	_, trace := promptstats.WithTrace(context.Background())
 	trace.RecordHistory(promptstats.Weight(originalMessage), []byte(summary))
 	trace.RecordHistory(promptstats.Weight(originalMessage), []byte(expanded))
 	trace.RecordPointer("visible", original, []byte(pointer))
 	trace.RecordPointer("removed", original, []byte(pointer))
-	s := snapshotPrompt(before, after, 4096, trace)
+	s, folds := snapshotPrompt(before, after, 4096, trace, true)
+	if len(folds) != 1 || folds[0].Ref != "fp_AAAAAAAAAAAAAAAAAAAAAA" || folds[0].Text != "The prior decision." {
+		t.Fatalf("handoff includes summaries absent from the final owned projection: %+v", folds)
+	}
 	if s.Model != "example" || s.Window != 4096 || s.Parts["pointers"] == 0 || s.Parts["summaries"] == 0 || s.Parts["dialogue"] > 50 {
 		t.Fatalf("unexpected composition: %+v", s)
 	}

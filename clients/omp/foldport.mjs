@@ -7,6 +7,7 @@ import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { streamSimple } from '@oh-my-pi/pi-ai';
 import { buildModel } from '@oh-my-pi/pi-catalog/build';
+import { registerHandoff, requestBranch } from './handoff.mjs';
 
 const provider = 'foldport';
 const api = 'foldport-openai-responses'; // A custom stream must not replace the built-in Responses API.
@@ -113,6 +114,7 @@ export function registerFoldport(pi, {
   const baseUrl = loopbackBase(address);
   const responsesUrl = `${baseUrl}/responses`;
   const mcpUrl = new URL('../mcp', `${baseUrl}/`);
+  const handoffUrl = new URL('../_foldport/omp/handoff-source', `${baseUrl}/`);
   const apiKey = process.env.FOLDPORT_API_KEY || localKey;
   if (!Array.isArray(models) || !models.length || models.some(model => typeof model?.id !== 'string' || !model.id)) {
     throw new Error('Foldport requires a model catalog with nonempty model IDs');
@@ -138,6 +140,7 @@ export function registerFoldport(pi, {
   let revision = 0;
   let summaryTurn = 0;
   let summaryVisible = false;
+  const dispatched = new WeakSet();
 
   function clearSummaryStatus(_event, ctx) {
     summaryTurn++;
@@ -161,6 +164,29 @@ export function registerFoldport(pi, {
     return headers;
   }
 
+  registerHandoff(pi, {
+    isOurModel, sessionId,
+    async sourceFor(owner, boundary) {
+      const url = new URL(handoffUrl);
+      if (boundary) url.searchParams.set('boundary', boundary);
+      const response = await localFetch(url, {
+        headers: headersFor(owner, { Accept: 'application/json' }),
+        signal: AbortSignal.timeout(1250), proxy: false, redirect: 'error',
+      });
+      if (response.status === 204) return;
+      if (!response.ok) {
+        await response.body?.cancel();
+        if (response.status === 404) return;
+        throw new Error(`Foldport handoff returned HTTP ${response.status}`);
+      }
+      return response.json();
+    },
+    expandTool(owner) {
+      if (selection?.owner !== owner) return;
+      for (const [name, tool] of selection.tools) if (tool.remote === 'foldport_expand') return name;
+    },
+  });
+
   // The request hook sees the local conversation even with --provider-session-id or a shared cache key.
   // Only the hook running for this request can supply its session and profile.
   pi.on('before_provider_request', ({ payload }, ctx) => {
@@ -173,6 +199,7 @@ export function registerFoldport(pi, {
     const ui = ctx.hasUI ? ctx.ui : undefined;
     binding.owner = {
       id, profile, registered, selection: selected,
+      branch: binding.main ? requestBranch(ctx.sessionManager) : undefined,
       showSummary: ui && (() => {
         if (turn !== summaryTurn || summaryVisible) return;
         summaryVisible = true;
@@ -190,7 +217,12 @@ export function registerFoldport(pi, {
         throw new Error('Foldport provider endpoint mismatch');
       }
       const wireModel = buildModel({ ...model, api: 'openai-responses', compat: model.compatConfig });
-      const binding = { model };
+      // The OMP agent loop passes its transform hook through to the stream.
+      // Side requests omit it. Cache refreshes reuse that same context object.
+      const main = typeof options.transformContext === 'function' && !options.prewarm &&
+        !(options.maxTokens === 1 && dispatched.has(context));
+      if (main) dispatched.add(context);
+      const binding = { model, main };
       return streamSimple(wireModel, context, {
         ...options,
         preferWebsockets: false, statefulResponses: false,
@@ -227,6 +259,13 @@ export function registerFoldport(pi, {
           }
           const owner = binding.owner;
           const headers = headersFor(owner?.id, init.headers, owner?.profile);
+          const branch = owner?.branch;
+          headers.delete('X-Foldport-Omp-Tip');
+          headers.delete('X-Foldport-Omp-Boundary');
+          if (branch) {
+            headers.set('X-Foldport-Omp-Tip', branch.tip);
+            if (branch.boundary) headers.set('X-Foldport-Omp-Boundary', branch.boundary);
+          }
           if (binding.native) {
             headers.set('X-Bili-Plugin', 'omp');
             headers.set('X-Bili-Plugin-Conversation', owner.id);

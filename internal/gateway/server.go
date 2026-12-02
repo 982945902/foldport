@@ -122,6 +122,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"ok":true,"generation":%d}`, g.number)
 		return
 	}
+	if r.URL.Path == ompHandoffSourceEndpoint {
+		s.serveOMPHandoffSource(w, r, g, settings)
+		return
+	}
 	sel, status, err := g.selectSession(s.state, r.Header, settings)
 	if err != nil {
 		if status >= 500 {

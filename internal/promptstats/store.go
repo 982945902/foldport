@@ -17,6 +17,8 @@ import (
 
 const Filename = "prompt-metrics.sqlite"
 
+const Resource = "promptstats"
+
 // Snapshot is the estimated prompt composition captured when forwarding a request.
 type Snapshot struct {
 	At            time.Time      `json:"at"`
@@ -43,7 +45,7 @@ const schema = `CREATE TABLE IF NOT EXISTS prompt_metrics (
 	total_saved_tokens INTEGER NOT NULL,
 	snapshot BLOB NOT NULL,
 	PRIMARY KEY (storage_group, session)
-) WITHOUT ROWID;`
+) WITHOUT ROWID;` + ompHandoffSchema
 
 func Open(path string) (*Store, error) {
 	if strings.TrimSpace(path) == "" {

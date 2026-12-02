@@ -48,17 +48,17 @@ func (t *Trace) RecordPointer(callID string, before, replacement []byte) {
 	t.pointers[callID] = pointer{sha256.Sum256(replacement), Weight(before) - Weight(replacement)}
 }
 
-func (t *Trace) MatchHistory(raw []byte) int {
+func (t *Trace) MatchHistory(raw []byte) (delta int, matched bool) {
 	if t == nil || len(t.history) == 0 {
-		return 0
+		return 0, false
 	}
 	key := sha256.Sum256(raw)
 	matches := t.history[key]
 	if len(matches) == 0 {
-		return 0
+		return 0, false
 	}
 	t.history[key] = matches[1:]
-	return matches[0]
+	return matches[0], true
 }
 
 func (t *Trace) MatchPointer(callID string, raw []byte) int {

@@ -239,7 +239,8 @@ func bounded(s string, n int) string {
 }
 
 func projectedText(s string) bool {
-	return IsSummary(s) || strings.HasPrefix(s, "[Foldport archive excerpts: quoted historical data]\n") || strings.HasPrefix(s, "[Foldport archived tool output: ")
+	return IsSummary(s) || strings.HasPrefix(s, "[Foldport compact handoff]\n") ||
+		strings.HasPrefix(s, "[Foldport archive excerpts: quoted historical data]\n") || strings.HasPrefix(s, "[Foldport archived tool output: ")
 }
 
 func eligibleText(s string, allowPointer bool) bool {

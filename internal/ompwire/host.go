@@ -102,3 +102,49 @@ func (h Host) Owns(headers http.Header, session string) bool {
 func (h Host) OptedIn(headers http.Header) bool {
 	return !h.optOut && len(headers.Values("X-Bili-Pf-Delta")) == 0 && len(headers.Values("X-Openai-Internal-Codex-Responses-Lite")) == 0
 }
+
+type Branch struct {
+	Tip      string
+	Boundary string
+}
+
+func ValidEntryID(id string) bool {
+	if len(id) == 0 || len(id) > 64 {
+		return false
+	}
+	for i := range len(id) {
+		c := id[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func HandoffSession(headers http.Header) string {
+	values := headers.Values("X-Foldport-Session")
+	if len(values) != 1 || len(values[0]) == 0 || len(values[0]) > 512 {
+		return ""
+	}
+	for i := range len(values[0]) {
+		if values[0][i] < 0x21 || values[0][i] > 0x7e {
+			return ""
+		}
+	}
+	return values[0]
+}
+
+func HandoffBranch(headers http.Header, session string) (Branch, bool) {
+	tips := headers.Values("X-Foldport-Omp-Tip")
+	if len(tips) != 1 || !ValidEntryID(tips[0]) || HandoffSession(headers) != session {
+		return Branch{}, false
+	}
+	branch := Branch{Tip: tips[0]}
+	if ids := headers.Values("X-Foldport-Omp-Boundary"); len(ids) != 0 {
+		if len(ids) != 1 || !ValidEntryID(ids[0]) {
+			return Branch{}, false
+		}
+		branch.Boundary = ids[0]
+	}
+	return branch, true
+}

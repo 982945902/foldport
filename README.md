@@ -186,6 +186,8 @@ go run ./cmd/foldport-import-bili \
 
 OMP 会把同一会话最近一次成功发现的工具目录缓存 30 秒。目录刷新超时或本地 Foldport 拒绝连接时，沿用此前发现的工具，至少间隔 5 秒后可在后续轮次重试。新会话独立发现自己的工具。
 
+OMP compact 成功后，扩展取当前分支最近一次成功主请求实际发出的 Foldport 历史摘要。它按原文引用去重，保留最多 4 条近期摘要摘录，每条最多 384 个 UTF-8 字节。交接小结随 `CompactionEntry.id` 写入 OMP 会话日志，恢复会话后也会在该条 OMP 摘要之后发给模型。再次 compact 时优先选近期摘要，并从上一份交接补齐剩余位置。切换分支和清空上下文时，以当前分支的压缩记录为准。模型可用 `foldport_expand` 按引用读取仍在保留期内的原文。
+
 ```sh
 BILI_JEV_CCR=1 omp --no-extensions -e ./clients/omp/foldport.mjs \
   --model foldport/auto/gpt-6.2-sol

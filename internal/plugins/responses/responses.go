@@ -42,7 +42,7 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 	if cfg.ContextTokens <= 0 || cfg.MaxBodyBytes <= 0 {
 		return errors.New("responses requires positive context_tokens and max_body_bytes")
 	}
-	shared, err := h.Shared("responses.promptstats", func() (io.Closer, error) {
+	shared, err := h.Shared(promptstats.Resource, func() (io.Closer, error) {
 		return promptstats.Open(filepath.Join(h.StateDir(), promptstats.Filename))
 	})
 	var metrics *promptstats.Store
@@ -138,8 +138,20 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.route.Relay.ServeHTTP(w, r)
 		return
 	}
-	snapshot := snapshotPrompt(original, body, window, trace)
-	ctx, completion := promptstats.WithCompletion(provider.WithRelayModel(ctx, snapshot.Model))
+	branch, captureFolds := ompwire.HandoffBranch(r.Header, call.Session)
+	snapshot, folds := snapshotPrompt(original, body, window, trace, captureFolds)
+	var onSuccess func()
+	if captureFolds {
+		onSuccess = func() {
+			storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+			defer cancel()
+			source := promptstats.HandoffSource{Tip: branch.Tip, Folds: folds}
+			if err := h.metrics.RecordHandoffSource(storeCtx, call.Group, call.Session, branch.Boundary, snapshot.At, source); err != nil {
+				log.Printf("record OMP handoff source for request %s: %v", call.RequestID, err)
+			}
+		}
+	}
+	ctx, completion := promptstats.WithCompletion(provider.WithRelayModel(ctx, snapshot.Model), onSuccess)
 	// ReverseProxy can abort when a client closes after the terminal event.
 	// Preserve a completed sample even if stream cleanup panics with ErrAbortHandler.
 	defer func() {
