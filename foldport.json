@@ -37,6 +37,7 @@
         {"use": "archive", "config": {"retention": "0s"}},
         {"use": "history", "config": {"author": "model", "token_trigger": true, "keep_recent": 3}},
         {"use": "search"},
+        {"use": "search_rerank"},
         {"use": "retrieve"},
         {"use": "expand"},
         {"use": "mcp"},
@@ -67,6 +68,7 @@
           "summarizer": {"url": "http://127.0.0.1:3425/v1/chat/completions", "model": "group/foldport-summary", "disable_thinking": true}
         }},
         {"use": "search"},
+        {"use": "search_rerank"},
         {"use": "retrieve"},
         {"use": "expand"},
         {"use": "mcp"},
@@ -96,6 +98,7 @@
         {"use": "history", "config": {"trigger_bytes": 32768, "keep_recent": 2, "block_bytes": 4096, "summary_bytes": 768}},
         {"use": "compress", "config": {"defaults": {"min_bytes": 4096, "max_bytes": 1536}}},
         {"use": "search"},
+        {"use": "search_rerank"},
         {"use": "retrieve"},
         {"use": "expand"},
         {"use": "mcp"},
