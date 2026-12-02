@@ -398,6 +398,7 @@ func ompMetadata(ctx context.Context, dir string, byKey map[string]*session) err
 }
 
 var sessionFile = regexp.MustCompile(`^n.*/agent/sessions/[^/]+/[^/]+_([0-9a-fA-F-]{36})\.jsonl$`)
+var sessionOwnerFile = regexp.MustCompile(`^n.*/run/session-owners/([0-9a-fA-F-]{36})\.lock$`)
 
 func openOMP(ctx context.Context, byKey map[string]*session) bool {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -413,21 +414,40 @@ func openOMP(ctx context.Context, byKey map[string]*session) bool {
 		}
 		// lsof exits with 1 for a selector that matches no processes.
 	}
+	applyOpenOMP(string(data), byKey)
+	return true
+}
+
+func applyOpenOMP(fields string, byKey map[string]*session) {
+	// An OMP process can close its journal while retaining the ownership lock.
+	// Prefer that lock's PID if a different process has the journal open.
+	owners := make(map[*session]bool)
 	var pid int
-	for rest := string(data); rest != ""; {
+	for rest := fields; rest != ""; {
 		var line string
 		line, rest, _ = strings.Cut(rest, "\n")
 		if strings.HasPrefix(line, "p") {
 			pid, _ = strconv.Atoi(line[1:])
 			continue
 		}
-		if m := sessionFile.FindStringSubmatch(line); m != nil {
-			if s := byKey[sessionKey(m[1])]; s != nil {
-				s.ID, s.OMP, s.PID = m[1], true, pid
+		if pid <= 0 || !strings.HasPrefix(line, "n") {
+			continue
+		}
+		match := sessionOwnerFile.FindStringSubmatch(line)
+		owner := match != nil
+		if !owner {
+			match = sessionFile.FindStringSubmatch(line)
+		}
+		if match == nil {
+			continue
+		}
+		if s := byKey[sessionKey(match[1])]; s != nil && (owner || !owners[s]) {
+			s.ID, s.OMP, s.PID = match[1], true, pid
+			if owner {
+				owners[s] = true
 			}
 		}
 	}
-	return true
 }
 
 func proxyHealth(ctx context.Context, address string) (string, uint64) {
