@@ -31,9 +31,10 @@ func validateGroups(names []string, preferred string) (map[string]bool, error) {
 }
 
 type Selection struct {
-	Session string `json:"-"`
-	Group   string `json:"group"`
-	Profile string `json:"profile"`
+	Session   string `json:"-"`
+	Group     string `json:"group"`
+	Profile   string `json:"profile"`
+	Exclusive bool   `json:"exclusive,omitempty"`
 }
 
 func sessionID(h http.Header) string {
@@ -75,6 +76,15 @@ func (g *generation) chooseGroup(id string) string {
 	return group
 }
 
+func sessionDigest(id string) string {
+	digest := sha256.Sum256([]byte(id))
+	return hex.EncodeToString(digest[:])
+}
+
+func sessionBindingPath(dir, key string) string {
+	return filepath.Join(dir, "sessions", key[:2], key+".json")
+}
+
 func (g *generation) selectSession(dir string, h http.Header, settings profileSettings) (Selection, int, error) {
 	id, group, profile := sessionID(h), h.Get("X-Foldport-Storage-Group"), h.Get("X-Foldport-Profile")
 	if len(id) > 1024 || (group != "" && !g.groups[group]) {
@@ -82,8 +92,7 @@ func (g *generation) selectSession(dir string, h http.Header, settings profileSe
 	}
 	var key, managed string
 	if id != "" {
-		digest := sha256.Sum256([]byte(id))
-		key = hex.EncodeToString(digest[:])
+		key = sessionDigest(id)
 		managed = settings.Sessions[key]
 		if managed == "" {
 			managed = settings.Global
@@ -105,7 +114,7 @@ func (g *generation) selectSession(dir string, h http.Header, settings profileSe
 	if id == "" {
 		return s, 0, nil
 	}
-	path := filepath.Join(dir, "sessions", key[:2], key+".json")
+	path := sessionBindingPath(dir, key)
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		err = writeState(path, s, true)

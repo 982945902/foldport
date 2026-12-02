@@ -90,14 +90,15 @@ type Host interface {
 
 // Call belongs to one invocation. Private Go values never cross the external RPC boundary.
 type Call struct {
-	Session   string
-	Group     string
-	Profile   string
-	RequestID string
-	Header    http.Header
-	Tickets   *tickets.Store
-	mu        sync.RWMutex
-	values    map[any]any
+	Session          string
+	Group            string
+	ExclusiveArchive bool
+	Profile          string
+	RequestID        string
+	Header           http.Header
+	Tickets          *tickets.Store
+	mu               sync.RWMutex
+	values           map[any]any
 }
 
 func (c *Call) Set(key, value any) {

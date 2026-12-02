@@ -43,6 +43,7 @@ type Server struct {
 	profiles      profileSettings
 	retired       sync.WaitGroup
 	closed        bool
+	sessionClaims map[string]int
 
 	tickets        *tickets.Store
 	ticketRequests sync.WaitGroup
@@ -122,6 +123,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"ok":true,"generation":%d}`, g.number)
 		return
 	}
+	if r.URL.Path == sessionBackupEndpoint {
+		s.serveSessionBackup(w, r, g)
+		return
+	}
+	if id := sessionID(r.Header); id != "" && len(id) <= 1024 {
+		if !s.claimSession(id, false) {
+			http.Error(w, "session is undergoing backup maintenance", http.StatusConflict)
+			return
+		}
+		defer s.releaseSession(id)
+	}
 	if r.URL.Path == ompHandoffSourceEndpoint {
 		s.serveOMPHandoffSource(w, r, g, settings)
 		return
@@ -138,7 +150,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("X-Foldport-Profile", sel.Profile)
 	w.Header().Set("X-Foldport-Storage-Group", sel.Group)
-	call := &pluginrt.Call{Session: sel.Session, Profile: sel.Profile, Group: sel.Group, Header: r.Header}
+	if sel.Exclusive {
+		w.Header().Set("X-Foldport-Storage-Strategy", "exclusive")
+	}
+	call := &pluginrt.Call{Session: sel.Session, Profile: sel.Profile, Group: sel.Group, ExclusiveArchive: sel.Exclusive, Header: r.Header}
 	if sel.Session != "" {
 		var requestID [12]byte
 		if _, err := rand.Read(requestID[:]); err != nil {

@@ -196,26 +196,29 @@ function ticketRow(ticket, expanded) {
   if (ticket.updated_at) details.append(element('p', `更新于 ${ticketTime(ticket.updated_at)}`, 'meta'));
   name.append(details);
 
-  const session = element('td', '—');
+  const session = element('td', '—', 'ticket-session-cell');
   if (ticket.session) {
     session.dataset.ticketSession = ticket.session;
-    const title = element('div');
+    const title = element('div', '', 'ticket-session-title');
     title.hidden = true;
     session.replaceChildren(title, element('div', ticket.session, 'mono'));
   }
-  const operation = element('td', ticket.operation || '—');
+  const operation = element('td', '', 'ticket-op-cell');
+  operation.append(element('code', ticket.operation || '—', 'op-code'));
   const route = [ticket.group, ticket.profile].filter(Boolean).join(' / ');
   if (route) operation.append(element('div', route, 'meta'));
-  const status = document.createElement('td');
-  status.append(element('span', ticketLabels.get(ticket.status) ?? ticket.status, 'status'));
-  const action = document.createElement('td');
-  const button = element('button', '处理');
+  const status = element('td', '', 'ticket-status-cell');
+  const statusBadge = element('span', ticketLabels.get(ticket.status) ?? ticket.status, 'status');
+  statusBadge.dataset.state = `ticket-${ticket.status}`;
+  status.append(statusBadge);
+  const action = element('td', '', 'ticket-action-cell');
+  const button = element('button', '处理', 'compact');
   button.type = 'button';
   button.dataset.ticket = id;
   button.setAttribute('aria-label', `处理工单 #${id}`);
   button.addEventListener('click', () => openTicketEditor(ticket));
   action.append(button);
-  row.append(name, session, operation, status, element('td', numbers.format(ticket.count), 'numeric'), action);
+  row.append(name, session, operation, status, element('td', numbers.format(ticket.count), 'numeric ticket-count-cell'), action);
   return row;
 }
 
@@ -261,6 +264,13 @@ async function loadTickets(cursors = ticketState.cursors) {
     ticketState.cursors = cursors;
     renderTicketPage();
     const count = page.tickets?.length ?? 0;
+    const more = page.next_before != null ? '+' : '';
+    const statusLabel = ticketState.status ? (ticketLabels.get(ticketState.status) ?? '') : '全部';
+    const pill = $('ticket-count-pill');
+    if (pill) {
+      pill.dataset.empty = String(count === 0);
+      pill.textContent = count ? `${statusLabel} ${numbers.format(count)}${more} 张` : '暂无工单';
+    }
     ticketListStatus(count ? `本页 ${numbers.format(count)} 张工单` : '没有符合当前筛选条件的工单。');
     return true;
   } catch (error) {
@@ -387,19 +397,22 @@ function renderTable() {
   const focused = body.contains(document.activeElement) ? document.activeElement.dataset.key : null;
   body.replaceChildren(...rows.map(session => {
     const tr = document.createElement('tr');
-    const button = element('button', sessionName(session), 'session-button');
+    const titleText = sessionName(session);
+    const button = element('button', '', 'session-button');
     const selected = session.key === state.selected;
     tr.classList.toggle('selected', selected);
     button.type = 'button';
     button.dataset.key = session.key;
+    button.title = titleText;
     button.setAttribute('aria-pressed', selected);
+    button.append(element('span', titleText, 'session-title-text'));
     if (session.title || session.project) {
       const secondary = [session.project?.split('/').filter(Boolean).at(-1), session.id?.slice(0, 12)].filter(Boolean);
       if (secondary.length) button.append(element('span', secondary.join(' · '), 'meta'));
     }
     button.addEventListener('click', () => {
       selectSession(session.key);
-      if (matchMedia('(max-width: 67rem)').matches) $('detail-title').scrollIntoView({ block: 'start' });
+      if (matchMedia('(max-width: 68rem)').matches) $('detail-title').scrollIntoView({ block: 'start' });
     });
     const name = document.createElement('th');
     name.scope = 'row';
@@ -409,11 +422,13 @@ function renderTable() {
     indicator.dataset.state = type;
     const statusCell = document.createElement('td');
     statusCell.append(indicator);
-    const route = element('td', session.group);
+    const route = document.createElement('td');
+    route.append(element('span', session.group, 'route-group-pill'));
     const [profile, source] = sessionProfile(session);
-    if (profile) route.append(element('div', `${profile} · ${source}`, 'meta'));
+    if (profile) route.append(element('div', `${profile} · ${source}`, 'route-profile'));
+    const savedClass = session.savedTokens > 0 ? 'numeric savings-positive' : 'numeric savings-zero';
     tr.append(name, statusCell, route, element('td', numbers.format(session.native), 'numeric'),
-      element('td', contextTokens(session.savedTokens, true), 'numeric'));
+      element('td', contextTokens(session.savedTokens, true), savedClass));
     return tr;
   }));
   if (focused) [...body.querySelectorAll('button')].find(button => button.dataset.key === focused)?.focus({ preventScroll: true });
@@ -464,6 +479,20 @@ function renderContext(context, message = '暂无已完成的 Responses 请求�
   text('context-saved', contextTokens(context.savedTokens, true));
   text('context-fold', contextTokens(context.foldTokens, true));
   text('context-pointer', contextTokens(context.pointerTokens, true));
+
+  const gauge = $('window-gauge');
+  if (gauge) {
+    const validWindow = Number.isFinite(context.window) && context.window > 0 && Number.isFinite(context.sentTokens);
+    gauge.hidden = !validWindow;
+    if (validWindow) {
+      const ratio = Math.max(0, context.sentTokens / context.window);
+      const pct = Math.min(100, ratio * 100);
+      text('window-gauge-value', `${numbers.format(context.sentTokens)} / ${numbers.format(context.window)} (${percentages.format(ratio)})`);
+      const fill = $('window-fill');
+      fill.style.width = `${pct.toFixed(1)}%`;
+      fill.dataset.level = ratio >= 0.85 ? 'high' : ratio >= 0.65 ? 'warn' : 'ok';
+    }
+  }
 
   const parts = contextParts.map(([key, label]) => [key, label, context.parts?.[key] ?? 0]);
   const total = parts.reduce((sum, [, , tokens]) => sum + tokens, 0);
@@ -526,17 +555,18 @@ function renderFolds() {
   text('fold-note', folds.length ? `共 ${folds.length} 个块。${note}` : '这个会话暂无此来源的压缩块。');
   $('fold-list').replaceChildren(...folds.slice(0, state.limit).map(fold => {
     const li = element('li', '', 'fold-card');
+    const head = element('div', '', 'fold-card-head');
+    head.append(element('h3', fold.topic || '未命名压缩块'));
+    if (fold.originalBytes > 0) {
+      const ratio = fold.summaryBytes / fold.originalBytes;
+      const ratioText = ratio > 0 && ratio < 0.001 ? '<0.1%' : percentages.format(ratio);
+      head.append(element('span', `摘要占 ${ratioText}`, 'fold-ratio-pill'));
+    }
     const ref = element('span', fold.ref, 'mono');
-    li.append(element('h3', fold.topic || '未命名压缩块'), ref);
+    li.append(head, ref);
     const labels = [`摘要 ${bytes(fold.summaryBytes)}`];
     if (fold.originalBytes === null) labels.push('原文未归档');
-    else {
-      labels.push(`${fold.original === 'bili-reconstructed' ? '重建原文' : '原文'} ${bytes(fold.originalBytes)}`);
-      if (fold.originalBytes > 0) {
-        const ratio = fold.summaryBytes / fold.originalBytes;
-        labels.push(`摘要占 ${ratio > 0 && ratio < 0.001 ? '<0.1%' : percentages.format(ratio)}`);
-      }
-    }
+    else labels.push(`${fold.original === 'bili-reconstructed' ? '重建原文' : '原文'} ${bytes(fold.originalBytes)}`);
     if (fold.state) labels.push(fold.state === 'active' ? '迁移时启用' : '迁移时停用');
     li.append(element('span', labels.join(' · '), 'meta'));
     if (fold.originalBytes > 0 && fold.summaryBytes <= fold.originalBytes) {
