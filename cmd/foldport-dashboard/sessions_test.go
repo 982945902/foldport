@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"strings"
+	"testing"
+	"time"
+)
 
 func TestOpenOMPSessionOwners(t *testing.T) {
 	const (
@@ -27,5 +31,37 @@ func TestOpenOMPSessionOwners(t *testing.T) {
 	}
 	if s := byKey[sessionKey(advisor)]; s.PID != 0 {
 		t.Errorf("advisor transcript alone marked its parent as running: %+v", s)
+	}
+}
+
+func TestOpenOMPKeepsRecentObservationOnFailure(t *testing.T) {
+	const id = "01a21194-0719-7611-99ce-acbf11ba8f4d"
+	key := sessionKey(id)
+	at := time.Date(2026, time.December, 2, 10, 30, 0, 0, time.UTC)
+	first := overview{Sessions: []*session{{Key: key, ID: id, OMP: true, PID: 62360}}}
+	first.setOMPObservation(nil, nil, true, at)
+
+	rows := map[string]*session{key: {Key: key}}
+	var unavailable overview
+	unavailable.setOMPObservation(rows, &first, false, at.Add(snapshotInterval))
+	if !unavailable.OMPObserved || rows[key].PID != 62360 || !rows[key].OMP || rows[key].ID != id {
+		t.Fatalf("a temporary probe failure hid the running session: %+v, %+v", unavailable, rows[key])
+	}
+	if !unavailable.ompObservedAt.Equal(at) || len(unavailable.Issues) != 1 || !strings.Contains(unavailable.Issues[0], "10:30:00") {
+		t.Fatalf("the fallback must report the original scan time: %+v", unavailable)
+	}
+	unavailable.Sessions = []*session{rows[key]}
+
+	rows = map[string]*session{key: {Key: key, ID: id, OMP: true}}
+	var expired overview
+	expired.setOMPObservation(rows, &unavailable, false, at.Add(ompObservationMaxAge))
+	if expired.OMPObserved || rows[key].PID != 0 {
+		t.Fatalf("repeated failures extended the cached running state: %+v, %+v", expired, rows[key])
+	}
+
+	var recovered overview
+	recovered.setOMPObservation(rows, &unavailable, true, at.Add(2*snapshotInterval))
+	if !recovered.OMPObserved || rows[key].PID != 0 || len(recovered.Issues) != 0 {
+		t.Fatalf("a successful scan with no owner must clear the old PID: %+v, %+v", recovered, rows[key])
 	}
 }

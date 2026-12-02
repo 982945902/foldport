@@ -37,6 +37,8 @@ GOMAXPROCS=1 go run -p 1 ./cmd/foldport-dashboard -state .state -omp-agent "$HOM
 
 首次打开时后台读取会话目录。后续刷新即刻返回最近的状态快照，并按需在后台更新；关闭页面后停止发起新的扫描。
 
+OMP 进程扫描临时失败时，看板保留一分钟内最近一次成功的会话状态，并标出原采样时间。没有近期成功的采样时，显示「未观测」。
+
 ### 故障工单
 
 有会话 ID 的客户端可从 MCP `tools/list` 发现 `foldport_submit_ticket`。工具接收 `operation`、`summary` 和可选的 `details`，自动绑定当前会话、Profile 和存储组，返回 `ticket_id`。已报工单的错误可直接引用原编号。

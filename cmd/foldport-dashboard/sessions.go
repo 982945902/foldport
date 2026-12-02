@@ -40,6 +40,8 @@ type overview struct {
 	BindingsReady bool       `json:"bindingsReady"`
 	Issues        []string   `json:"issues"`
 	Sessions      []*session `json:"sessions"`
+
+	ompObservedAt time.Time
 }
 
 type session struct {
@@ -58,6 +60,7 @@ type session struct {
 }
 
 const snapshotInterval = 15 * time.Second
+const ompObservationMaxAge = time.Minute
 
 // Requests share the last complete inventory while one worker refreshes it.
 // A closed dashboard does not keep scanning the archive in the background.
@@ -209,10 +212,7 @@ func (d *dashboard) collect(byKey map[string]*session, bindingsReady bool, previ
 			log.Printf("dashboard OMP metadata: %v", err)
 			out.Issues = append(out.Issues, "OMP 标题或项目索引暂时不可读")
 		}
-		out.OMPObserved = openOMP(ctx, byKey)
-		if !out.OMPObserved {
-			out.Issues = append(out.Issues, "OMP 进程状态暂时不可读")
-		}
+		out.setOMPObservation(byKey, previous, openOMP(ctx, byKey), time.Now())
 	}
 	if d.routes != "" {
 		receipts, _ := filepath.Glob(filepath.Join(d.routes, "*.json"))
@@ -397,6 +397,24 @@ func ompMetadata(ctx context.Context, dir string, byKey map[string]*session) err
 	return files.Err()
 }
 
+func (o *overview) setOMPObservation(byKey map[string]*session, previous *overview, observed bool, now time.Time) {
+	if observed {
+		o.OMPObserved, o.ompObservedAt = true, now
+		return
+	}
+	if previous == nil || !previous.OMPObserved || now.Sub(previous.ompObservedAt) >= ompObservationMaxAge {
+		o.Issues = append(o.Issues, "OMP 进程状态暂时不可读")
+		return
+	}
+	for _, row := range previous.Sessions {
+		if s := byKey[row.Key]; row.OMP && s != nil {
+			s.ID, s.OMP, s.PID = row.ID, true, row.PID
+		}
+	}
+	o.OMPObserved, o.ompObservedAt = true, previous.ompObservedAt
+	o.Issues = append(o.Issues, "OMP 状态刷新失败，显示 "+o.ompObservedAt.Format("15:04:05")+" 的观测结果")
+}
+
 var sessionFile = regexp.MustCompile(`^n.*/agent/sessions/[^/]+/[^/]+_([0-9a-fA-F-]{36})\.jsonl$`)
 var sessionOwnerFile = regexp.MustCompile(`^n.*/run/session-owners/([0-9a-fA-F-]{36})\.lock$`)
 
@@ -410,6 +428,7 @@ func openOMP(ctx context.Context, byKey map[string]*session) bool {
 	if err != nil {
 		exit, ok := err.(*exec.ExitError)
 		if ctx.Err() != nil || !ok || exit.ExitCode() != 1 || stderr.Len() != 0 {
+			log.Printf("dashboard OMP lsof: %v (context: %v, stderr: %q)", err, ctx.Err(), strings.TrimSpace(stderr.String()))
 			return false
 		}
 		// lsof exits with 1 for a selector that matches no processes.
