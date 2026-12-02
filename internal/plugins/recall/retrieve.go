@@ -27,7 +27,7 @@ var Retrieve = pluginrt.Plugin{ID: "retrieve", API: pluginrt.APIVersion, Require
 	if err := h.Provide("archive.retrieve", true); err != nil {
 		return err
 	}
-	if err := registerTool(h, a, pluginrt.Tool{Name: "foldport_retrieve", Description: "Read original text by reference. Continue with next_offset; omit offset to start at byte zero.", InputSchema: json.RawMessage(pageSchema), Target: "archive.retrieve.page"}, readPage("")); err != nil {
+	if err := registerTool(h, a, pluginrt.Tool{Name: "foldport_retrieve", Description: "Read an original using its exact case-sensitive Foldport ref from this conversation. Use read for local:// artifacts. Omit offset for the first page, copy next_offset verbatim for later pages, and stop when it is absent.", InputSchema: json.RawMessage(pageSchema), Target: "archive.retrieve.page"}, readPage("")); err != nil {
 		return err
 	}
 	return endpoint(h, a, "archive.get", byRef(func(ctx context.Context, store *archive.Store, session, ref string) (any, error) {

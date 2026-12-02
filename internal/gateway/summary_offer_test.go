@@ -138,11 +138,15 @@ func TestSummaryOfferProtocol(t *testing.T) {
 	}
 	// A fork changing only the later range leaves the earlier prefix valid.
 	request("/v1/responses", session, body("", oldLeft, oldRight+"changed on the fork"))
-	if stale := submit(session, id1)[0]; stale.Ref != "" || !strings.Contains(stale.Error, "no longer active") {
+	if stale := submit(session, id1)[0]; stale.Ref != "" || !strings.Contains(stale.Error, "no longer active for the current history") {
 		t.Fatalf("changed branch accepted an old offer: %+v", stale)
 	}
 	if retry := submit(session, id0)[0]; retry.Ref != mixed[1].Ref || retry.Error != "" {
 		t.Fatalf("non-idempotent retry: %+v", retry)
+	}
+	changed := map[string]any{"summaries": []map[string]string{{"offer_id": id0, "summary": summary + " Updated wording."}}}
+	if text, failed := call(session, "foldport_submit_summary", changed); failed || !strings.Contains(text, "already summarized. Skip this ID") || strings.Contains(text, `"ref":`) {
+		t.Fatalf("covered offer should direct the caller to skip it: %s", text)
 	}
 	if text, failed := call(session, "foldport_retrieve", map[string]any{"ref": mixed[1].Ref, "max_bytes": 256}); failed || !strings.Contains(text, "source left") {
 		t.Fatalf("structured receipt could not recover the source: %s", text)

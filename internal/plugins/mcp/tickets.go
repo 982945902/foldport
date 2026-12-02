@@ -73,6 +73,17 @@ func ticketToolError(ctx context.Context, call *pluginrt.Call, tool pluginrt.Too
 			strings.HasPrefix(text, "the submitted summaries need at least"):
 			summary = text
 		}
+	case tool.Target == "archive.retrieve.page" || tool.Target == "archive.expand.page":
+		switch {
+		case strings.HasPrefix(text, "local:// is an OMP artifact URI"):
+			summary, details = "OMP artifact URI used as an archive reference", text
+		case strings.HasPrefix(text, "reference not found in this conversation"):
+			summary, details = "Archive reference not found in this conversation", text
+		case strings.HasPrefix(text, "invalid archive page range"):
+			summary, details = "Archive pagination is out of range or misaligned", text
+		case strings.HasPrefix(text, "reference is not a folded history block"):
+			summary, details = "Archive reference is not a folded history block", text
+		}
 	}
 	if id := call.RecordFailure(ctx, tool.Name, summary, details); id != 0 {
 		return fmt.Sprintf("%s\nFoldport ticket #%d", text, id)

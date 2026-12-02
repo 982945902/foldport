@@ -33,6 +33,8 @@ GOMAXPROCS=1 go run -p 1 ./cmd/foldport-dashboard -state .state -omp-agent "$HOM
 
 Foldport 工具执行失败会在错误正文附上工单编号。会话绑定的 `POST /v1/responses` 返回 HTTP 4xx 或 5xx 时，通过 `X-Foldport-Ticket` 返回编号。自动登记保留诊断信息，不保存请求正文。流式响应已发出 HTTP 成功状态后遇到的故障，可以在后续请求通过工单工具报告。重复的未结工单累计次数，结案后再发生则创建新工单。
 
+归档工单会区分引用缺失、引用类型错误和分页错误。按回执原样传入 `next_offset`，普通归档用 `foldport_retrieve`，折叠块可用 `foldport_expand`。压缩回执会提示跳过已覆盖的候选，过期或当前历史变化时等待新的候选。
+
 在看板的「工单」区查看、筛选和编辑处理状态及备注。本机管理 API 提供 `GET /_foldport/tickets`、`GET /_foldport/tickets/{id}` 和 `PATCH /_foldport/tickets/{id}`。列表可传 `status`、`session` 和 `before`，按返回的 `next_before` 翻页。状态值为 `open`、`in_progress`、`resolved`。
 
 ```sh

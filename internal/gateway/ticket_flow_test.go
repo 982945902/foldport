@@ -1,6 +1,7 @@
 package gateway_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"foldport/internal/archive"
 	"foldport/internal/gateway"
 	"foldport/internal/plugins"
 	"foldport/internal/tickets"
@@ -34,11 +36,22 @@ func TestTicketFlow(t *testing.T) {
 	state := t.TempDir()
 	config := filepath.Join(state, "config.json")
 	data := fmt.Sprintf(`{"upstream":%q,"default_profile":"test","profiles":{"test":{
-	  "plugins":[{"use":"proxy"},{"use":"archive","config":{"retention":"0s"}},{"use":"retrieve"},{"use":"history","config":{"author":"model"}},{"use":"mcp"}],
+	  "plugins":[{"use":"proxy"},{"use":"archive","config":{"retention":"0s"}},{"use":"retrieve"},{"use":"expand"},{"use":"history","config":{"author":"model"}},{"use":"mcp"}],
 	  "routes":{"POST /v1/responses":{"endpoint":"proxy"},"POST /mcp":{"endpoint":"mcp"}}
 	}}}`, upstream.URL)
 	if err := os.WriteFile(config, []byte(data), 0600); err != nil {
 		t.Fatal(err)
+	}
+	const session = "ticket-flow"
+	groups, err := archive.OpenGroups(state, []string{"default"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, _ := groups.Store("default")
+	refs, seedErr := store.PutBatch(context.Background(), session, []archive.Original{{Kind: "tool", Text: "ab中def"}}, 0)
+	closeErr := groups.Close()
+	if seedErr != nil || closeErr != nil {
+		t.Fatalf("seed archive: %v; close: %v", seedErr, closeErr)
 	}
 	server, err := gateway.Open(config, state, plugins.Registry())
 	if err != nil {
@@ -61,7 +74,6 @@ func TestTicketFlow(t *testing.T) {
 		server.ServeHTTP(w, r)
 		return w
 	}
-	const session = "ticket-flow"
 	mcp := func(method, params string) *httptest.ResponseRecorder {
 		t.Helper()
 		return request(http.MethodPost, "/mcp", session, fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":%q,"params":%s}`, method, params), false)
@@ -79,6 +91,25 @@ func TestTicketFlow(t *testing.T) {
 			t.Fatalf("compression failure lost its receipt: %d %s", w.Code, w.Body)
 		}
 	}
+	for _, tc := range []struct{ tool, ref, options, hint string }{
+		{"foldport_expand", refs[0], "", "Use foldport_retrieve"},
+		{"foldport_retrieve", "local://private-artifact.log", "", "Use read to open it"},
+		{"foldport_retrieve", strings.ToUpper(refs[0]), "", "Copy the exact case-sensitive ref"},
+		{"foldport_retrieve", refs[0], `,"offset":4000`, "copy next_offset verbatim"},
+	} {
+		args := fmt.Sprintf(`{"name":%q,"arguments":{"ref":%q%s}}`, tc.tool, tc.ref, tc.options)
+		if w := mcp("tools/call", args); !strings.Contains(w.Body.String(), `"isError":true`) || !strings.Contains(w.Body.String(), tc.hint) || !strings.Contains(w.Body.String(), "Foldport ticket #") {
+			t.Fatalf("expected actionable %s receipt: %s", tc.tool, w.Body)
+		}
+	}
+	page := mcp("tools/call", fmt.Sprintf(`{"name":"foldport_retrieve","arguments":{"ref":%q,"max_bytes":4}}`, refs[0]))
+	if !strings.Contains(page.Body.String(), `\"next_offset\":2`) || !strings.Contains(page.Body.String(), `\"text\":\"ab\"`) {
+		t.Fatalf("first page does not give the next UTF-8 boundary: %s", page.Body)
+	}
+	page = mcp("tools/call", fmt.Sprintf(`{"name":"foldport_retrieve","arguments":{"ref":%q,"offset":2}}`, refs[0]))
+	if strings.Contains(page.Body.String(), `\"next_offset\"`) || !strings.Contains(page.Body.String(), `\"text\":\"中def\"`) {
+		t.Fatalf("continuation does not end at the original text boundary: %s", page.Body)
+	}
 	failed := request(http.MethodPost, "/v1/responses", session, `{}`, true)
 	httpID, err := strconv.ParseInt(failed.Header().Get("X-Foldport-Ticket"), 10, 64)
 	if failed.Code != http.StatusBadGateway || err != nil || httpID <= 0 || !strings.Contains(failed.Body.String(), "upstream-private-body") {
@@ -95,14 +126,19 @@ func TestTicketFlow(t *testing.T) {
 	var list struct {
 		Tickets []tickets.Ticket `json:"tickets"`
 	}
-	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &list) != nil || len(list.Tickets) != 3 {
-		t.Fatalf("want three tickets: %d %s", w.Code, w.Body)
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &list) != nil || len(list.Tickets) != 7 {
+		t.Fatalf("want seven tickets: %d %s", w.Code, w.Body)
 	}
-	if strings.Contains(w.Body.String(), "private summary body") || strings.Contains(w.Body.String(), "upstream-private-body") {
+	if strings.Contains(w.Body.String(), "private summary body") || strings.Contains(w.Body.String(), "upstream-private-body") || strings.Contains(w.Body.String(), "private-artifact.log") {
 		t.Fatal("ticket contains request or response body")
 	}
-	if got := list.Tickets[1]; got.Operation != "compress" || got.Count != 2 || got.Session != session {
+	if got := list.Tickets[5]; got.Operation != "compress" || got.Count != 2 || got.Session != session {
 		t.Fatalf("unexpected grouped compression ticket: %+v", got)
+	}
+	for i, want := range []string{"Archive pagination is out of range or misaligned", "Archive reference not found in this conversation", "OMP artifact URI used as an archive reference", "Archive reference is not a folded history block"} {
+		if got := list.Tickets[i+1]; got.Summary != want || got.Details == "" {
+			t.Fatalf("unexpected archive ticket: %+v", got)
+		}
 	}
 	w = request(http.MethodPatch, fmt.Sprintf("%s/%d", endpoint, httpID), "", `{"status":"resolved","note":"Gateway recovered"}`, false)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Gateway recovered") {

@@ -58,11 +58,19 @@ func registerSummaryTool(h pluginrt.Host, a *scoped.Archive, p folds.Policy, nud
 					switch {
 					case errors.Is(err, archive.ErrInvalidOffer):
 						reason = "invalid_id"
-						r.Error = "Invalid offer ID. Copy the short ID from the current Foldport offer."
+						r.Error = "Invalid offer ID. Copy the exact case-sensitive ID from the current Foldport offer."
 					case errors.As(err, &rejected):
 						reason, batch = rejected.Reason, rejected.BatchID
 						r.Error = "Offer is no longer active. Wait for a fresh Foldport offer."
 						details = s.OfferID
+						switch reason {
+						case "covered":
+							r.Error = "Offer is no longer active because this history was already summarized. Skip this ID."
+						case "expired":
+							r.Error = "Offer is no longer active because it expired. Wait for a fresh Foldport offer."
+						case "branch_changed":
+							r.Error = "Offer is no longer active for the current history. Wait for a fresh Foldport offer."
+						}
 					default:
 						msg := err.Error()
 						if strings.HasPrefix(msg, "summary must contain ") || strings.HasPrefix(msg, "topic must contain ") || strings.HasPrefix(msg, "fold summary must be smaller") || strings.HasPrefix(msg, "fold range overlaps") {

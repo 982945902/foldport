@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 
 	"foldport/internal/archive"
 	"foldport/internal/pluginrt"
@@ -67,9 +68,17 @@ func readPage(kind string) readTool {
 		if a.Ref == "" || a.Max > 65536 {
 			return nil, errors.New("supply ref and max_bytes 4–65536")
 		}
+		if strings.HasPrefix(a.Ref, "local://") {
+			return nil, errors.New("local:// is an OMP artifact URI. Use read to open it, or pass an exact Foldport archive ref.")
+		}
 		p, err := store.ReadPage(ctx, c.Session, a.Ref, a.Offset, a.Max)
-		if errors.Is(err, sql.ErrNoRows) || (err == nil && kind != "" && p.Kind != kind) {
-			return nil, errors.New("reference not found in this conversation")
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return nil, errors.New("reference not found in this conversation. Copy the exact case-sensitive ref from a Foldport result in this conversation.")
+		case errors.Is(err, archive.ErrPageRange):
+			return nil, errors.New("invalid archive page range. Use max_bytes 4–65536. Omit offset for the first page and copy next_offset verbatim for later pages. When next_offset is absent, the entry is complete.")
+		case err == nil && kind != "" && p.Kind != kind:
+			return nil, errors.New("reference is not a folded history block. Use foldport_retrieve for this archive ref.")
 		}
 		return p, err
 	}
