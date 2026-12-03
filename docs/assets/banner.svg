@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1200" y2="300" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="55%" stop-color="#111C33"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <radialGradient id="glowCyan" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(920 140) rotate(135) scale(340 240)">
+      <stop offset="0%" stop-color="#22D3EE" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#22D3EE" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowAmber" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(180 260) rotate(-30) scale(260 180)">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="foldA" x1="760" y1="60" x2="1080" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#2DD4BF" stop-opacity="0.25"/>
+    </linearGradient>
+    <linearGradient id="foldB" x1="800" y1="90" x2="1120" y2="230" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#818CF8" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.2"/>
+    </linearGradient>
+    <linearGradient id="pillStroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.5"/>
+      <stop offset="100%" stop-color="#2DD4BF" stop-opacity="0.2"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <circle cx="1.5" cy="1.5" r="1" fill="#94A3B8" fill-opacity="0.14"/>
+    </pattern>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="1199" height="299" rx="20" fill="url(#bg)" stroke="#1E293B"/>
+  <rect x="1" y="1" width="1198" height="298" rx="19" fill="url(#grid)"/>
+  <rect x="1" y="1" width="1198" height="298" rx="19" fill="url(#glowCyan)"/>
+  <rect x="1" y="1" width="1198" height="298" rx="19" fill="url(#glowAmber)"/>
+
+  <!-- Left: Brand Identity -->
+  <g transform="translate(68, 66)">
+    <!-- Eyebrow Pill -->
+    <rect x="0" y="0" width="214" height="28" rx="14" fill="#0F223A" stroke="url(#pillStroke)"/>
+    <circle cx="16" cy="14" r="4" fill="#2DD4BF"/>
+    <text x="29" y="18.5" fill="#99F6E4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" letter-spacing="0.08em">GO CONTEXT PROXY · DAG</text>
+
+    <!-- Title -->
+    <text x="0" y="84" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="52" font-weight="800" letter-spacing="-0.025em">Foldport</text>
+    <text x="228" y="81" fill="#38BDF8" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="34" font-weight="600" letter-spacing="0.04em">· 折津</text>
+
+    <!-- Subtitle -->
+    <text x="2" y="122" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', Roboto, sans-serif" font-size="17" font-weight="400">独立的 Go 模型代理 — 按会话装配上下文折叠、归档检索与插件工作流</text>
+
+    <!-- Tech chips -->
+    <g transform="translate(0, 146)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">
+      <rect x="0" y="0" width="144" height="28" rx="8" fill="#162238" stroke="#253654"/>
+      <text x="72" y="18" text-anchor="middle" fill="#CBD5E1">OpenAI Responses</text>
+
+      <rect x="156" y="0" width="116" height="28" rx="8" fill="#162238" stroke="#253654"/>
+      <text x="214" y="18" text-anchor="middle" fill="#CBD5E1">SQLite + ICU</text>
+
+      <rect x="284" y="0" width="146" height="28" rx="8" fill="#162238" stroke="#253654"/>
+      <text x="357" y="18" text-anchor="middle" fill="#CBD5E1">Hertz / net/http</text>
+
+      <rect x="442" y="0" width="98" height="28" rx="8" fill="#162238" stroke="#253654"/>
+      <text x="491" y="18" text-anchor="middle" fill="#CBD5E1">MCP + OMP</text>
+    </g>
+  </g>
+
+  <!-- Right: Abstract Context Folding Diagram -->
+  <g transform="translate(730, 42)">
+    <!-- Incoming stream cards -->
+    <rect x="16" y="24" width="116" height="26" rx="6" fill="#17253D" stroke="#334155"/>
+    <rect x="28" y="34" width="66" height="6" rx="3" fill="#475569"/>
+    <rect x="100" y="34" width="20" height="6" rx="3" fill="#38BDF8" fill-opacity="0.7"/>
+
+    <rect x="16" y="62" width="116" height="26" rx="6" fill="#17253D" stroke="#334155"/>
+    <rect x="28" y="72" width="84" height="6" rx="3" fill="#475569"/>
+
+    <rect x="16" y="100" width="116" height="26" rx="6" fill="#17253D" stroke="#334155"/>
+    <rect x="28" y="110" width="54" height="6" rx="3" fill="#475569"/>
+    <rect x="88" y="110" width="32" height="6" rx="3" fill="#818CF8" fill-opacity="0.8"/>
+
+    <rect x="16" y="138" width="116" height="26" rx="6" fill="#17253D" stroke="#334155"/>
+    <rect x="28" y="148" width="76" height="6" rx="3" fill="#475569"/>
+
+    <rect x="16" y="176" width="116" height="26" rx="6" fill="#17253D" stroke="#334155"/>
+    <rect x="28" y="186" width="60" height="6" rx="3" fill="#475569"/>
+    <rect x="94" y="186" width="26" height="6" rx="3" fill="#2DD4BF" fill-opacity="0.75"/>
+
+    <!-- Folding curves into hub -->
+    <path d="M132 37 C185 37, 185 112, 232 112" stroke="url(#foldA)" stroke-width="2" fill="none"/>
+    <path d="M132 75 C180 75, 185 112, 232 112" stroke="url(#foldB)" stroke-width="1.8" fill="none"/>
+    <path d="M132 113 L232 113" stroke="#38BDF8" stroke-width="2" stroke-opacity="0.8"/>
+    <path d="M132 151 C180 151, 185 114, 232 114" stroke="url(#foldB)" stroke-width="1.8" fill="none"/>
+    <path d="M132 189 C185 189, 185 114, 232 114" stroke="url(#foldA)" stroke-width="2" fill="none"/>
+
+    <!-- Origami Fold Core -->
+    <g transform="translate(232, 68)">
+      <rect x="0" y="0" width="88" height="88" rx="18" fill="#0F253E" stroke="#38BDF8" stroke-opacity="0.65" stroke-width="1.5"/>
+      <polygon points="22,30 44,18 66,30 44,42" fill="#38BDF8" fill-opacity="0.9"/>
+      <polygon points="22,44 44,56 66,44 44,32" fill="#2DD4BF" fill-opacity="0.7"/>
+      <polygon points="22,58 44,70 66,58 44,46" fill="#818CF8" fill-opacity="0.65"/>
+    </g>
+
+    <!-- Output: Compact summary + Archive ref -->
+    <path d="M320 112 C345 112, 345 78, 366 78" stroke="#2DD4BF" stroke-width="2" fill="none"/>
+    <path d="M320 112 C345 112, 345 148, 366 148" stroke="#F59E0B" stroke-width="1.8" stroke-dasharray="4 4" fill="none"/>
+
+    <rect x="366" y="54" width="66" height="48" rx="10" fill="#102C37" stroke="#2DD4BF" stroke-opacity="0.6"/>
+    <text x="380" y="75" fill="#99F6E4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">fp_ref</text>
+    <rect x="380" y="84" width="38" height="5" rx="2.5" fill="#2DD4BF" fill-opacity="0.7"/>
+
+    <rect x="366" y="124" width="66" height="48" rx="10" fill="#271F14" stroke="#F59E0B" stroke-opacity="0.55"/>
+    <text x="378" y="145" fill="#FDE68A" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">SQLite</text>
+    <rect x="378" y="154" width="42" height="5" rx="2.5" fill="#F59E0B" fill-opacity="0.65"/>
+  </g>
+</svg>
