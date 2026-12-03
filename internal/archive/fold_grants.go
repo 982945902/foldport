@@ -51,7 +51,7 @@ func (trace FoldOfferTrace) issued(ctx context.Context, session string, offers [
 		"session", session, "profile", trace.Profile, "group", trace.Group, "offer_ids", ids)
 }
 
-// FoldOfferProof returns the authenticated end anchor at the given exclusive item position.
+// FoldOfferProof returns the authenticated end anchor at a position relative to the leading instructions.
 // Archive calls it in ascending position order for a single projection.
 type FoldOfferProof func(past int) (string, error)
 
@@ -81,7 +81,10 @@ func checkFoldOfferBranch(ctx context.Context, tx *sql.Tx, session string, proof
 	if proof == nil {
 		return nil
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT id,past,end_ref FROM history_fold_grants WHERE session=? AND expires>? AND reason='' ORDER BY past`, session, now)
+	// The end ref encodes a history-relative position. The saved past is a wire
+	// position from issuance, so inserting or removing instructions can shift it.
+	rows, err := tx.QueryContext(ctx, `SELECT id,end_ref,CAST(substr(end_ref,2,instr(end_ref,'_')-2) AS INTEGER) AS position
+	    FROM history_fold_grants WHERE session=? AND expires>? AND reason='' ORDER BY position`, session, now)
 	if err != nil {
 		return err
 	}
@@ -90,7 +93,7 @@ func checkFoldOfferBranch(ctx context.Context, tx *sql.Tx, session string, proof
 	for rows.Next() {
 		var id, end string
 		var past int
-		if err := rows.Scan(&id, &past, &end); err != nil {
+		if err := rows.Scan(&id, &end, &past); err != nil {
 			return err
 		}
 		actual, err := proof(past)

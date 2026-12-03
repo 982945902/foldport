@@ -221,16 +221,16 @@ func TestLeadingDeveloperInstructionChangePreservesFoldAnchors(t *testing.T) {
 	const tool = `[{"type":"function","name":"foldport_submit_summary","description":"Submit Foldport summaries."}]`
 	const saved = "Earlier CANN 9.2.1 baseline verified on .101 without graph update error 207019."
 	oldBody := strings.Repeat("verbose verification output ", 220)
-	makeReq := func(devPrefix string) []byte {
+	makeReq := func(tools, devPrefix string) []byte {
 		return fmt.Appendf(nil, `{"tools":%s,"input":[%s{"role":"user","content":"start"},{"role":"assistant","content":%q},{"role":"user","content":"follow-up"},{"role":"assistant","content":"recent"}]}`,
-			tool, devPrefix, oldBody)
+			tools, devPrefix, oldBody)
 	}
 	p := DefaultPolicy()
 	p.Author = "model"
 	p.TriggerBytes = 100
 	p.BlockBytes = 100
 	p.KeepRecent = 2
-	out, err := Project(context.Background(), store, session, 0, makeReq(`{"type":"message","role":"developer","content":[{"type":"input_text","text":"initial host prompt"}]},`), p)
+	out, err := Project(context.Background(), store, session, 0, makeReq(tool, `{"type":"message","role":"developer","content":[{"type":"input_text","text":"initial host prompt"}]},`), p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,19 +238,25 @@ func TestLeadingDeveloperInstructionChangePreservesFoldAnchors(t *testing.T) {
 	if offerID == "" {
 		t.Fatalf("expected offer ID in projection: %s", out)
 	}
-	if _, err := SubmitSummary(context.Background(), store, session, 0, p, offerID, "CANN baseline", saved); err != nil {
-		t.Fatal(err)
-	}
-	// Editing or adding/removing leading developer instructions must keep committed summaries active.
-	for _, tc := range []struct {
+	cases := []struct {
 		name   string
 		prefix string
 	}{
 		{"edited developer prefix", `{"type":"message","role":"developer","content":[{"type":"input_text","text":"updated host prompt with extra runtime notice"}]},`},
 		{"extra developer item", `{"role":"system","content":"outer system"},{"type":"message","role":"developer","content":[{"type":"input_text","text":"updated host prompt"}]},`},
 		{"removed developer prefix", ``},
-	} {
-		projected, err := Project(context.Background(), store, session, 0, makeReq(tc.prefix), p)
+	}
+	// Validate the original grant without reissuing it at the new wire position.
+	for _, tc := range cases {
+		if _, err := Project(context.Background(), store, session, 0, makeReq(`[]`, tc.prefix), p); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+	}
+	if _, err := SubmitSummary(context.Background(), store, session, 0, p, offerID, "CANN baseline", saved); err != nil {
+		t.Fatalf("instruction changes invalidated a live offer: %v", err)
+	}
+	for _, tc := range cases {
+		projected, err := Project(context.Background(), store, session, 0, makeReq(tool, tc.prefix), p)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}

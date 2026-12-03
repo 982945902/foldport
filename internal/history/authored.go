@@ -171,11 +171,15 @@ func quietResultBatch(items []item) bool {
 	return true
 }
 
-func foldAnchors(ctx context.Context, session string, body []byte, items []item) archive.FoldOfferProof {
+func leadingInstructions(items []item) int {
 	base := 0
 	for base < len(items) && items[base].kind == "instruction" {
 		base++
 	}
+	return base
+}
+
+func foldAnchors(ctx context.Context, session string, body []byte, items []item, base int) func(int) (string, error) {
 	h := sha256.New()
 	fmt.Fprintf(h, "%d:%s:", len(session), session)
 	last := 0
@@ -200,8 +204,8 @@ func foldAnchors(ctx context.Context, session string, body []byte, items []item)
 }
 
 func grantProof(ctx context.Context, session string, body []byte, items []item, p Policy) archive.FoldOfferProof {
-	var anchor archive.FoldOfferProof
-	var limit int
+	var anchor func(int) (string, error)
+	var base, limit int
 	initialized := false
 	return func(past int) (string, error) {
 		if !initialized {
@@ -218,15 +222,16 @@ func grantProof(ctx context.Context, session string, body []byte, items []item, 
 					}
 				}
 			}
-			limit = len(items) - p.KeepRecent
-			if len(items) != 0 {
-				anchor = foldAnchors(ctx, session, body, items)
+			base = leadingInstructions(items)
+			limit = len(items) - base - p.KeepRecent
+			if limit > 0 {
+				anchor = foldAnchors(ctx, session, body, items, base)
 			}
 		}
 		if past <= 0 || past > limit {
 			return "", nil
 		}
-		return anchor(past)
+		return anchor(base + past)
 	}
 }
 
@@ -235,7 +240,7 @@ func foldOffers(ctx context.Context, session string, body []byte, items []item, 
 		return nil, ctx.Err()
 	}
 	// The rolling digest authenticates the wire prefix, including the endpoint.
-	anchor := foldAnchors(ctx, session, body, items)
+	anchor := foldAnchors(ctx, session, body, items, leadingInstructions(items))
 	offers := make([]archive.FoldOffer, len(groups))
 	for i, g := range groups {
 		start, err := anchor(g.first + 1)
