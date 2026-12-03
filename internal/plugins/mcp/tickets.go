@@ -13,11 +13,27 @@ import (
 )
 
 const ticketTarget = "tickets.submit"
+const requestTarget = "tickets.request"
 
 func registerTicketTool(h pluginrt.Host) error {
+	if err := registerTicketSubmission(h, pluginrt.Tool{
+		Name: "foldport_submit_ticket", Target: ticketTarget, Approval: "write",
+		Description: "Report an unresolved failure in this conversation to the Foldport Dashboard. Include the failing operation, a short symptom, and useful evidence such as error codes or offer references. The conversation is attached automatically. Reuse an existing ticket number if the failure already returned one. Omit credentials and full request bodies.",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"operation":{"type":"string","minLength":1,"maxLength":128},"summary":{"type":"string","minLength":1,"maxLength":256},"details":{"type":"string","maxLength":1024}},"required":["operation","summary"],"additionalProperties":false}`),
+	}, tickets.IncidentKind); err != nil {
+		return err
+	}
+	return registerTicketSubmission(h, pluginrt.Tool{
+		Name: "foldport_submit_request", Target: requestTarget, Approval: "write",
+		Description: "Submit a feature request or workflow pain point to the Foldport Dashboard. Include a short title, what happens today, and what would help. The current conversation is attached automatically. Omit credentials and full request bodies.",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"summary":{"type":"string","minLength":1,"maxLength":256},"details":{"type":"string","minLength":1,"maxLength":1024}},"required":["summary","details"],"additionalProperties":false}`),
+	}, tickets.RequestKind)
+}
+
+func registerTicketSubmission(h pluginrt.Host, tool pluginrt.Tool, kind string) error {
 	if err := h.Kernel(pluginrt.Kernel{
-		Name:        ticketTarget,
-		Description: "File a local operator ticket for an issue in the current conversation.",
+		Name:        tool.Target,
+		Description: tool.Description,
 		Run: func(ctx context.Context, c *pluginrt.Call, args json.RawMessage, _ workflow.Inputs) (json.RawMessage, error) {
 			if c.Tickets == nil || c.Session == "" {
 				return nil, pluginrt.Errorf(http.StatusServiceUnavailable, "ticket store unavailable for this conversation")
@@ -31,7 +47,7 @@ func registerTicketTool(h pluginrt.Host) error {
 				return nil, err
 			}
 			ticket, err := c.Tickets.Report(ctx, tickets.Report{
-				Session: c.Session, Group: c.Group, Profile: c.Profile, Source: "manual",
+				Session: c.Session, Group: c.Group, Profile: c.Profile, Kind: kind, Source: "manual",
 				Operation: input.Operation, Summary: input.Summary, Details: input.Details,
 			})
 			if err != nil {
@@ -45,15 +61,11 @@ func registerTicketTool(h pluginrt.Host) error {
 	}); err != nil {
 		return err
 	}
-	return h.Tool(pluginrt.Tool{
-		Name: "foldport_submit_ticket", Target: ticketTarget, Approval: "write",
-		Description: "Report an unresolved failure in this conversation to the Foldport Dashboard. Include the failing operation, a short symptom, and useful evidence such as error codes or offer references. The conversation is attached automatically. Reuse an existing ticket number if the failure already returned one. Omit credentials and full request bodies.",
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"operation":{"type":"string","minLength":1,"maxLength":128},"summary":{"type":"string","minLength":1,"maxLength":256},"details":{"type":"string","maxLength":1024}},"required":["operation","summary"],"additionalProperties":false}`),
-	})
+	return h.Tool(tool)
 }
 
 func ticketToolError(ctx context.Context, call *pluginrt.Call, tool pluginrt.Tool, text string) string {
-	if tool.Target == ticketTarget {
+	if tool.Target == ticketTarget || tool.Target == requestTarget {
 		return text
 	}
 	summary, details := "Tool execution failed", ""

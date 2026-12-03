@@ -166,14 +166,16 @@ Open `http://127.0.0.1:18645` (loopback-only, separate process, opens archives r
 - **Live Profile Overrides**: Set a global default profile or per-session overrides persisted in `-state`. Precedence: **session override → global override → client header → existing session binding** (choose client-decided globally to restore default routing; clear active overrides in the Dashboard before deleting a profile from `foldport.json`).
 - **OMP Process Detection**: Uses `lsof` to detect OMP session ownership locks and legacy session files. Initial open loads in the background, subsequent refreshes serve cached snapshots instantly, and transient scan failures retain the last good status for 1 minute before showing unobserved.
 
-### Incident Tickets
+### Incidents & Feature Requests
 
 - **Agent-Reported Tickets**: Session-scoped clients discover `foldport_submit_ticket(operation, summary, details?)` via MCP `tools/list`, automatically binding session, profile, and storage group and returning `ticket_id`.
+- **Feature Requests**: Use **提需求** in the Dashboard, or call `foldport_submit_request(summary, details)` from a session-scoped client. Requests use the same ticket IDs, status updates, and notes. The Dashboard filters by ticket type, and existing incident pollers can keep their original queries.
 - **Automatic Filing**: Failed Foldport tool calls include the ticket ID in the error payload; failed session-bound `POST /v1/responses` (HTTP 4xx/5xx) return `X-Foldport-Ticket` (diagnostics only — raw request bodies are never stored). Duplicate open tickets increment a counter; recurring issues after resolution open a new ticket.
 - **Management API**:
 
 ```sh
-# List tickets (supports status=open|in_progress|resolved, session, and before cursor)
+# List incidents (supports status=open|in_progress|resolved, session, and before cursor).
+# Add kind=request for feature requests or kind=all for both types.
 curl 'http://127.0.0.1:18643/_foldport/tickets?status=open'
 
 # Update status and note (GET /_foldport/tickets/{id} is also available)

@@ -78,11 +78,21 @@ func TestTicketFlow(t *testing.T) {
 		t.Helper()
 		return request(http.MethodPost, "/mcp", session, fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":%q,"params":%s}`, method, params), false)
 	}
-	if w := mcp("tools/list", `{}`); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"name":"foldport_submit_ticket"`) {
-		t.Fatalf("ticket tool missing: %d %s", w.Code, w.Body)
+	if w := mcp("tools/list", `{}`); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"name":"foldport_submit_ticket"`) ||
+		!strings.Contains(w.Body.String(), `"name":"foldport_submit_request"`) {
+		t.Fatalf("ticket tools missing: %d %s", w.Code, w.Body)
 	}
 	if w := mcp("tools/call", `{"name":"foldport_submit_ticket","arguments":{"operation":"read cache","summary":"cache unavailable"}}`); !strings.Contains(w.Body.String(), `\"ticket_id\":`) || strings.Contains(w.Body.String(), `"isError":true`) {
 		t.Fatalf("manual ticket failed: %d %s", w.Code, w.Body)
+	}
+	const feature = `{"name":"foldport_submit_request","arguments":{"summary":"Show cache details","details":"I need to compare repeated requests."}}`
+	for range 2 {
+		if w := mcp("tools/call", feature); !strings.Contains(w.Body.String(), `\"ticket_id\":`) || strings.Contains(w.Body.String(), `"isError":true`) {
+			t.Fatalf("session request failed: %d %s", w.Code, w.Body)
+		}
+	}
+	if w := mcp("tools/call", `{"name":"foldport_submit_request","arguments":{"summary":"Empty details","details":"  "}}`); !strings.Contains(w.Body.String(), `"isError":true`) || strings.Contains(w.Body.String(), "Foldport ticket #") {
+		t.Fatalf("invalid feature request was accepted or created an incident: %s", w.Body)
 	}
 	const badFold = `{"name":"compress","arguments":{"content":"m00001_aaaaaaaaaaaaaaaaaaaaaaaa–m00002_bbbbbbbbbbbbbbbbbbbbbbb\nprivate summary body"}}`
 	for range 2 {
@@ -122,6 +132,30 @@ func TestTicketFlow(t *testing.T) {
 		t.Fatalf("stateless request received a ticket: %v", w.Header())
 	}
 	endpoint := "/_foldport/tickets"
+	if w := request(http.MethodPost, endpoint, "", `{"summary":"Add graph export","details":"Export a compact CSV for comparisons."}`, false); w.Code != http.StatusOK {
+		t.Fatalf("dashboard request failed: %d %s", w.Code, w.Body)
+	}
+	for _, test := range []struct {
+		query string
+		count int
+	}{
+		{"kind=request&status=open", 2},
+		{"kind=all&status=open", 9},
+	} {
+		w := request(http.MethodGet, endpoint+"?"+test.query, "", "", false)
+		var page tickets.Page
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &page) != nil || len(page.Tickets) != test.count {
+			t.Fatalf("unexpected list for %s: %d %s", test.query, w.Code, w.Body)
+		}
+		if got := page.Tickets[0]; got.Kind != tickets.RequestKind || got.Source != "dashboard" || got.Session != "" {
+			t.Fatalf("unexpected dashboard request: %+v", got)
+		}
+		if test.query == "kind=request&status=open" {
+			if got := page.Tickets[1]; got.Kind != tickets.RequestKind || got.Session != session || got.Count != 2 {
+				t.Fatalf("unexpected session request: %+v", got)
+			}
+		}
+	}
 	w := request(http.MethodGet, endpoint+"?status=open&session="+session, "", "", false)
 	var list struct {
 		Tickets []tickets.Ticket `json:"tickets"`

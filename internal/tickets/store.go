@@ -20,6 +20,9 @@ const (
 	InProgressStatus = "in_progress"
 	ResolvedStatus   = "resolved"
 
+	IncidentKind = "incident"
+	RequestKind  = "request"
+
 	maxSessionBytes = 1024
 	pageSize        = 50
 )
@@ -31,7 +34,7 @@ var (
 )
 
 type Report struct {
-	Session, Profile, Group, Operation, Summary, Details, Source string
+	Session, Profile, Group, Kind, Operation, Summary, Details, Source string
 }
 
 type Ticket struct {
@@ -39,6 +42,7 @@ type Ticket struct {
 	Session   string    `json:"session"`
 	Profile   string    `json:"profile"`
 	Group     string    `json:"group"`
+	Kind      string    `json:"kind"`
 	Operation string    `json:"operation"`
 	Summary   string    `json:"summary"`
 	Details   string    `json:"details,omitempty"`
@@ -51,8 +55,8 @@ type Ticket struct {
 }
 
 type Filter struct {
-	Status, Session string
-	Before          int64
+	Status, Session, Kind string
+	Before                int64
 }
 
 type Page struct {
@@ -149,8 +153,22 @@ func (s *Store) Report(ctx context.Context, input Report) (Ticket, error) {
 	if strings.TrimSpace(input.Details) == "" {
 		input.Details = ""
 	}
-	if input.Operation == "" || input.Summary == "" || input.Source == "" {
-		return Ticket{}, fmt.Errorf("%w: operation, summary and source are required", ErrInvalid)
+	if input.Summary == "" || input.Source == "" {
+		return Ticket{}, fmt.Errorf("%w: summary and source are required", ErrInvalid)
+	}
+	// Feature requests have no failing operation. Existing incident reports
+	// always have one, so their stored representation remains valid.
+	switch input.Kind {
+	case "", IncidentKind:
+		if input.Operation == "" {
+			return Ticket{}, fmt.Errorf("%w: incident operation is required", ErrInvalid)
+		}
+	case RequestKind:
+		if input.Details == "" || input.Operation != "" {
+			return Ticket{}, fmt.Errorf("%w: a feature request requires details and has no failing operation", ErrInvalid)
+		}
+	default:
+		return Ticket{}, fmt.Errorf("%w: unknown ticket kind", ErrInvalid)
 	}
 	now := time.Now().UnixMilli()
 	ticket, err := scan(s.db.QueryRowContext(ctx, `
@@ -174,6 +192,15 @@ func (s *Store) List(ctx context.Context, filter Filter) (Page, error) {
 	}
 	query := `SELECT ` + columns + ` FROM tickets WHERE true`
 	var args []any
+	switch filter.Kind {
+	case "", IncidentKind:
+		query += ` AND operation <> ''`
+	case RequestKind:
+		query += ` AND operation = ''`
+	case "all":
+	default:
+		return Page{}, fmt.Errorf("%w: invalid ticket kind", ErrInvalid)
+	}
 	if filter.Status != "" {
 		query += ` AND status = ?`
 		args = append(args, filter.Status)
@@ -258,6 +285,10 @@ func scan(row interface{ Scan(...any) error }) (Ticket, error) {
 	if err := row.Scan(&t.ID, &t.Session, &t.Profile, &t.Group, &t.Operation, &t.Summary,
 		&t.Details, &t.Source, &t.Status, &t.Count, &created, &updated, &t.Note); err != nil {
 		return Ticket{}, err
+	}
+	t.Kind = IncidentKind
+	if t.Operation == "" {
+		t.Kind = RequestKind
 	}
 	t.CreatedAt = time.UnixMilli(created).UTC()
 	t.UpdatedAt = time.UnixMilli(updated).UTC()

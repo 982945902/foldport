@@ -21,7 +21,7 @@ const state = {
 const ticketLabels = new Map([['open', '待处理'], ['in_progress', '处理中'], ['resolved', '已解决']]);
 const ticketDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
 const ticketState = {
-  status: 'open', session: '', cursors: [null], page: null, request: null, version: null,
+  kind: 'all', status: 'open', session: '', cursors: [null], page: null, request: null, version: null,
   selected: null, saving: false,
 };
 
@@ -204,7 +204,11 @@ function ticketRow(ticket, expanded) {
     session.replaceChildren(title, element('div', ticket.session, 'mono'));
   }
   const operation = element('td', '', 'ticket-op-cell');
-  operation.append(element('code', ticket.operation || '—', 'op-code'));
+  if (ticket.kind === 'request') {
+    operation.append(element('span', '需求'));
+  } else {
+    operation.append(element('span', '故障', 'meta'), element('code', ticket.operation || '—', 'op-code'));
+  }
   const route = [ticket.group, ticket.profile].filter(Boolean).join(' / ');
   if (route) operation.append(element('div', route, 'meta'));
   const status = element('td', '', 'ticket-status-cell');
@@ -252,7 +256,7 @@ async function loadTickets(cursors = ticketState.cursors) {
   ticketState.request?.abort();
   const request = new AbortController();
   ticketState.request = request;
-  const params = new URLSearchParams();
+  const params = new URLSearchParams({ kind: ticketState.kind });
   if (ticketState.status) params.set('status', ticketState.status);
   if (ticketState.session) params.set('session', ticketState.session);
   const before = cursors.at(-1);
@@ -280,6 +284,46 @@ async function loadTickets(cursors = ticketState.cursors) {
     return false;
   } finally {
     if (ticketState.request === request) ticketState.request = null;
+  }
+}
+
+function showTicketRequest(open) {
+  $('ticket-create').hidden = !open;
+  $('ticket-new').setAttribute('aria-expanded', String(open));
+  $(open ? 'ticket-request-summary' : 'ticket-new').focus();
+}
+
+async function createTicketRequest(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const fields = $('ticket-create-fields');
+  if (fields.disabled) return;
+  const input = {};
+  for (const field of [form.elements.summary, form.elements.details]) {
+    input[field.name] = field.value.trim();
+    field.setCustomValidity(input[field.name] ? '' : '请输入非空内容。');
+  }
+  if (!form.reportValidity()) return;
+
+  fields.disabled = true;
+  text('ticket-create-status', '正在提交需求…');
+  try {
+    const ticket = await requestTickets('/api/tickets', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input),
+    });
+    form.reset();
+    showTicketRequest(false);
+    $('ticket-kind').value = 'request';
+    $('ticket-status').value = ticket.status;
+    $('ticket-session').value = '';
+    $('ticket-filters').requestSubmit();
+    text('ticket-create-status', `需求 #${ticket.id} 已提交。`);
+  } catch (error) {
+    text('ticket-create-status', `提交失败（${error.message}）。`);
+    fields.disabled = false;
+    if (document.activeElement === document.body) form.elements.summary.focus();
+  } finally {
+    fields.disabled = false;
   }
 }
 
@@ -671,6 +715,7 @@ $('more').addEventListener('click', () => { state.limit += foldPage; renderFolds
 for (const scope of ['global', 'session']) $(`${scope}-settings`).addEventListener('submit', event => { void saveSettings(event, scope); });
 $('ticket-filters').addEventListener('submit', event => {
   event.preventDefault();
+  ticketState.kind = $('ticket-kind').value;
   ticketState.status = $('ticket-status').value;
   ticketState.session = $('ticket-session').value.trim();
   ticketState.page = null;
@@ -691,6 +736,14 @@ for (const id of ['ticket-prev', 'ticket-next']) $(id).addEventListener('click',
     }
   }
 });
+$('ticket-new').addEventListener('click', () => {
+  if ($('ticket-create-fields').disabled) return;
+  text('ticket-create-status', '');
+  showTicketRequest($('ticket-create').hidden);
+});
+$('ticket-create-cancel').addEventListener('click', () => showTicketRequest(false));
+$('ticket-create').addEventListener('submit', createTicketRequest);
+$('ticket-create').addEventListener('input', event => event.target.setCustomValidity(''));
 $('ticket-editor').addEventListener('submit', saveTicket);
 $('ticket-cancel').addEventListener('click', () => {
   closeTicketEditor();

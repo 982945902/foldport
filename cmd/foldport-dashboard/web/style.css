@@ -839,7 +839,7 @@ table { inline-size: 100%; border-collapse: separate; border-spacing: 0; text-al
   min-inline-size: 0;
 }
 .ticket-editor label { font-size: .79rem; font-weight: 640; color: var(--muted); }
-.ticket-editor :is(select, textarea) { padding: .48rem .7rem; background: var(--surface); }
+.ticket-editor :is(input, select, textarea) { padding: .48rem .7rem; background: var(--surface); }
 .ticket-editor textarea { inline-size: min(100%, 36rem); resize: vertical; }
 .ticket-update-status:not(:empty) { padding: .6rem 1.2rem; border-block-start: 1px solid var(--line); }
 

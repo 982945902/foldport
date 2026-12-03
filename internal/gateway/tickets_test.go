@@ -10,6 +10,7 @@ func TestTicketAdminRoutesRequireLocalRequests(t *testing.T) {
 	var server Server
 	for _, route := range []struct{ method, path string }{
 		{http.MethodGet, ticketsEndpoint},
+		{http.MethodPost, ticketsEndpoint},
 		{http.MethodGet, ticketsEndpoint + "/1"},
 		{http.MethodPatch, ticketsEndpoint + "/1"},
 	} {

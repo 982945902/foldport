@@ -39,12 +39,15 @@ func (s *Server) serveTickets(w http.ResponseWriter, r *http.Request) {
 	defer s.ticketRequests.Done()
 
 	if r.URL.Path == ticketsEndpoint {
-		if r.Method != http.MethodGet {
-			w.Header().Set("Allow", http.MethodGet)
+		switch r.Method {
+		case http.MethodGet:
+			s.listTickets(w, r)
+		case http.MethodPost:
+			s.createFeatureRequest(w, r)
+		default:
+			w.Header().Set("Allow", "GET, POST")
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
 		}
-		s.listTickets(w, r)
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodPatch {
@@ -77,7 +80,7 @@ func (s *Server) listTickets(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid ticket filters", http.StatusBadRequest)
 		return
 	}
-	filter := tickets.Filter{Status: query.Get("status"), Session: query.Get("session")}
+	filter := tickets.Filter{Status: query.Get("status"), Session: query.Get("session"), Kind: query.Get("kind")}
 	if query.Has("before") {
 		filter.Before, err = strconv.ParseInt(query.Get("before"), 10, 64)
 		if err != nil || filter.Before <= 0 {
@@ -91,20 +94,28 @@ func (s *Server) listTickets(w http.ResponseWriter, r *http.Request) {
 	writeTicketResponse(w, page, err)
 }
 
-func (s *Server) updateTicket(w http.ResponseWriter, r *http.Request, id int64) {
-	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/json" {
-		http.Error(w, "expected application/json", http.StatusUnsupportedMediaType)
+func (s *Server) createFeatureRequest(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Summary string `json:"summary"`
+		Details string `json:"details"`
+	}
+	if !decodeTicketJSON(w, r, &input) {
 		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	ticket, err := s.tickets.Report(ctx, tickets.Report{
+		Kind: tickets.RequestKind, Summary: input.Summary, Details: input.Details, Source: "dashboard",
+	})
+	writeTicketResponse(w, ticket, err)
+}
+
+func (s *Server) updateTicket(w http.ResponseWriter, r *http.Request, id int64) {
 	var update struct {
 		Status string          `json:"status"`
 		Note   json.RawMessage `json:"note"`
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&update) != nil || decoder.Decode(new(any)) != io.EOF {
-		http.Error(w, "invalid ticket update", http.StatusBadRequest)
+	if !decodeTicketJSON(w, r, &update) {
 		return
 	}
 	var note *string
@@ -116,6 +127,21 @@ func (s *Server) updateTicket(w http.ResponseWriter, r *http.Request, id int64) 
 	defer cancel()
 	ticket, err := s.tickets.Update(ctx, id, update.Status, note)
 	writeTicketResponse(w, ticket, err)
+}
+
+func decodeTicketJSON(w http.ResponseWriter, r *http.Request, input any) bool {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		http.Error(w, "expected application/json", http.StatusUnsupportedMediaType)
+		return false
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(input) != nil || decoder.Decode(new(any)) != io.EOF {
+		http.Error(w, "invalid ticket JSON", http.StatusBadRequest)
+		return false
+	}
+	return true
 }
 
 func writeTicketResponse(w http.ResponseWriter, value any, err error) {

@@ -118,13 +118,16 @@
             <svg class="disclosure-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M6 3.5L10.5 8 6 12.5" />
             </svg>
-            <span id="tickets-title" class="tickets-summary-title">异常与处理工单</span>
+            <span id="tickets-title" class="tickets-summary-title">工单与需求</span>
             <span id="ticket-count-pill" class="ticket-count-pill" data-empty="true">读取中…</span>
           </span>
           <span class="tickets-summary-hint">展开查看与处理</span>
         </summary>
         <div class="tickets-body-head">
           <form id="ticket-filters" class="filters" aria-label="筛选工单">
+            <select id="ticket-kind" aria-label="工单类型">
+              <option value="all">全部类型</option><option value="incident">故障</option><option value="request">需求</option>
+            </select>
             <select id="ticket-status" aria-label="工单状态">
               <option value="open">待处理</option><option value="in_progress">处理中</option><option value="resolved">已解决</option><option value="">全部状态</option>
             </select>
@@ -132,7 +135,22 @@
             <button type="submit">筛选</button>
           </form>
           <button id="ticket-refresh" type="button" class="compact">刷新工单</button>
+          <button id="ticket-new" type="button" class="compact primary" aria-controls="ticket-create" aria-expanded="false">提需求</button>
         </div>
+        <form id="ticket-create" class="ticket-editor" method="post" aria-labelledby="ticket-create-title" hidden>
+          <h3 id="ticket-create-title">提需求</h3>
+          <fieldset id="ticket-create-fields">
+            <label for="ticket-request-summary">标题</label>
+            <input id="ticket-request-summary" name="summary" type="text" required maxlength="256">
+            <label for="ticket-request-details">痛点与期望</label>
+            <textarea id="ticket-request-details" name="details" required maxlength="1024" rows="4" placeholder="描述使用场景、遇到的痛点和希望改善的行为"></textarea>
+            <div class="profile-actions">
+              <button type="submit" class="primary">提交需求</button>
+              <button id="ticket-create-cancel" type="button">取消</button>
+            </div>
+          </fieldset>
+        </form>
+        <p id="ticket-create-status" class="meta ticket-update-status" role="status"></p>
         <p id="ticket-list-status" class="meta ticket-list-status" role="status" tabindex="-1">正在读取工单…</p>
         <div id="ticket-table" class="table-scroll" role="region" tabindex="0" aria-labelledby="tickets-title">
           <table class="ticket-table">
@@ -140,7 +158,7 @@
               <tr>
                 <th scope="col">工单</th>
                 <th scope="col">会话</th>
-                <th scope="col">操作</th>
+                <th scope="col">类型 / 操作</th>
                 <th scope="col">状态</th>
                 <th scope="col" class="numeric">次数</th>
                 <th scope="col">处理</th>

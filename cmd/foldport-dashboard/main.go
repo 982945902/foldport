@@ -55,6 +55,7 @@ func main() {
 	mux.HandleFunc("GET /api/profiles", d.serveProfiles)
 	mux.HandleFunc("POST /api/profiles", d.serveProfiles)
 	mux.HandleFunc("GET /api/tickets", d.serveTickets)
+	mux.HandleFunc("POST /api/tickets", d.serveTickets)
 	mux.HandleFunc("PATCH /api/tickets/{id}", d.serveTickets)
 	server := &http.Server{
 		Addr: *listen, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 12 * time.Second, WriteTimeout: 15 * time.Second,
@@ -134,15 +135,18 @@ func (d *dashboard) serveTickets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body io.Reader
-	if r.Method == http.MethodPatch {
+	if r.Method != http.MethodGet {
 		if r.Header.Get("Origin") != "http://"+r.Host {
 			http.Error(w, "same-origin request required", http.StatusForbidden)
 			return
 		}
-		id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-		if err != nil || id <= 0 {
-			http.Error(w, "invalid ticket ID", http.StatusBadRequest)
-			return
+		if r.Method == http.MethodPatch {
+			id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+			if err != nil || id <= 0 {
+				http.Error(w, "invalid ticket ID", http.StatusBadRequest)
+				return
+			}
+			path, query = endpoint+"/"+strconv.FormatInt(id, 10), ""
 		}
 		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
 		if err != nil {
@@ -155,7 +159,6 @@ func (d *dashboard) serveTickets(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		body = bytes.NewReader(data)
-		path, query = endpoint+"/"+strconv.FormatInt(id, 10), ""
 	}
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, d.adminURL(path, query), body)
 	if err != nil {
