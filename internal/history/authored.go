@@ -172,18 +172,30 @@ func quietResultBatch(items []item) bool {
 }
 
 func foldAnchors(ctx context.Context, session string, body []byte, items []item) archive.FoldOfferProof {
+	base := 0
+	for base < len(items) && items[base].kind == "instruction" {
+		base++
+	}
 	h := sha256.New()
 	fmt.Fprintf(h, "%d:%s:", len(session), session)
-	last := items[0].start
+	last := 0
+	if base < len(items) {
+		last = items[base].start
+	}
 	var digest [sha256.Size]byte
 	return func(past int) (string, error) {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
+		if past <= base || past > len(items) {
+			return "", nil
+		}
 		end := items[past-1].end
-		h.Write(body[last:end])
-		last = end
-		return fmt.Sprintf("m%05d_%s", past, hex.EncodeToString(h.Sum(digest[:0])[:12])), nil
+		if end > last {
+			h.Write(body[last:end])
+			last = end
+		}
+		return fmt.Sprintf("m%05d_%s", past-base, hex.EncodeToString(h.Sum(digest[:0])[:12])), nil
 	}
 }
 
@@ -386,7 +398,7 @@ func renderAuthored(ctx context.Context, body []byte, items []item, views []arch
 		o := offers[i]
 		if hint.Len() == 0 {
 			if structured {
-				fmt.Fprintf(&hint, "Use %s to summarize consumed history. Submit {\"summaries\":[{\"offer_id\":\"<offered ID>\",\"summary\":\"…\",\"topic\":\"optional\"}]}. Submit up to %d IDs from this list, with %d–%d UTF-16 units per summary. Each byte budget covers JSON-escaped summary and optional topic together (including the topic newline). Use a shorter summary and omit the topic when the budget is tight. Preserve decisions, evidence, and outstanding work. Item numbers locate the source.\n", tool, archive.MaxFoldOfferBatch, p.MinSummaryChars, p.MaxSummaryChars)
+				fmt.Fprintf(&hint, "Use %s to summarize consumed history. Submit {\"summaries\":[{\"offer_id\":\"<offered ID>\",\"topic\":\"short title\",\"summary\":\"…\"}]}. Submit up to %d IDs from this list, with %d–%d UTF-16 units per summary. Include a concise topic (a few words) for each item; omit topic only when the byte budget is too tight. Each byte budget covers JSON-escaped summary and topic together (including the topic newline). Preserve decisions, evidence, and outstanding work. Item numbers locate the source.\n", tool, archive.MaxFoldOfferBatch, p.MinSummaryChars, p.MaxSummaryChars)
 			} else {
 				fmt.Fprintf(&hint, "Use %s for consumed history. Copy the full start and end refs from the same offered line, including their hash suffixes. Submit one batched content string with a '<start-ref>–<end-ref> optional topic' header and a newline before each summary. Each line is a separate contiguous range; submit separate summaries for separate lines. Item numbers are only for locating the source. Preserve decisions, evidence, and outstanding work. Write at least %d UTF-16 units of summary across the batch and at most %d per summary.\n", tool, p.MinSummaryChars, p.MaxSummaryChars)
 			}

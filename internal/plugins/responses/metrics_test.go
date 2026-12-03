@@ -37,3 +37,16 @@ func TestPromptSnapshotOnlyCountsSurvivingReplacements(t *testing.T) {
 		t.Fatalf("invisible replacements affected savings: %+v", s)
 	}
 }
+
+func TestPromptSnapshotCountsCompactHandoffAsSummary(t *testing.T) {
+	const handoff = `{"type":"message","role":"user","content":[{"type":"input_text","text":"[Foldport compact handoff]\nArchived summaries for context. To read the original, call foldport_expand with the ref.\n\nfp_AAAAAAAAAAAAAAAAAAAAAA\nPrior summary carried across OMP compaction."}]}`
+	body := fmt.Appendf(nil, `{"model":"example","input":[%s,{"role":"user","content":"next step"}]}`, handoff)
+	_, trace := promptstats.WithTrace(context.Background())
+	s, folds := snapshotPrompt(body, body, 4096, trace, true)
+	if s.Parts["summaries"] == 0 {
+		t.Fatalf("expected compact handoff tokens in summaries bucket: %+v", s.Parts)
+	}
+	if len(folds) != 0 {
+		t.Fatalf("compact handoff should not duplicate newly captured folds: %+v", folds)
+	}
+}

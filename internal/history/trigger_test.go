@@ -214,3 +214,48 @@ func TestAutomaticTokenGateBatchesEligibleRanges(t *testing.T) {
 		t.Fatal("expected both summaries while retaining the active user turn")
 	}
 }
+
+func TestLeadingDeveloperInstructionChangePreservesFoldAnchors(t *testing.T) {
+	store := triggerStore(t)
+	const session = "dev-prefix"
+	const tool = `[{"type":"function","name":"foldport_submit_summary","description":"Submit Foldport summaries."}]`
+	const saved = "Earlier CANN 9.2.1 baseline verified on .101 without graph update error 207019."
+	oldBody := strings.Repeat("verbose verification output ", 220)
+	makeReq := func(devPrefix string) []byte {
+		return fmt.Appendf(nil, `{"tools":%s,"input":[%s{"role":"user","content":"start"},{"role":"assistant","content":%q},{"role":"user","content":"follow-up"},{"role":"assistant","content":"recent"}]}`,
+			tool, devPrefix, oldBody)
+	}
+	p := DefaultPolicy()
+	p.Author = "model"
+	p.TriggerBytes = 100
+	p.BlockBytes = 100
+	p.KeepRecent = 2
+	out, err := Project(context.Background(), store, session, 0, makeReq(`{"type":"message","role":"developer","content":[{"type":"input_text","text":"initial host prompt"}]},`), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offerID := string(regexp.MustCompile(`o_[A-Za-z0-9_-]{11}`).Find(out))
+	if offerID == "" {
+		t.Fatalf("expected offer ID in projection: %s", out)
+	}
+	if _, err := SubmitSummary(context.Background(), store, session, 0, p, offerID, "CANN baseline", saved); err != nil {
+		t.Fatal(err)
+	}
+	// Editing or adding/removing leading developer instructions must keep committed summaries active.
+	for _, tc := range []struct {
+		name   string
+		prefix string
+	}{
+		{"edited developer prefix", `{"type":"message","role":"developer","content":[{"type":"input_text","text":"updated host prompt with extra runtime notice"}]},`},
+		{"extra developer item", `{"role":"system","content":"outer system"},{"type":"message","role":"developer","content":[{"type":"input_text","text":"updated host prompt"}]},`},
+		{"removed developer prefix", ``},
+	} {
+		projected, err := Project(context.Background(), store, session, 0, makeReq(tc.prefix), p)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if !bytes.Contains(projected, []byte(saved)) || bytes.Contains(projected, []byte(oldBody)) {
+			t.Fatalf("%s: expected committed summary to remain projected, got %s", tc.name, projected)
+		}
+	}
+}

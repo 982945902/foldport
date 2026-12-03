@@ -556,7 +556,7 @@ function renderFolds() {
   $('fold-list').replaceChildren(...folds.slice(0, state.limit).map(fold => {
     const li = element('li', '', 'fold-card');
     const head = element('div', '', 'fold-card-head');
-    head.append(element('h3', fold.topic || '未命名压缩块'));
+    head.append(element('h3', fold.topic || fold.preview || '未命名压缩块'));
     if (fold.originalBytes > 0) {
       const ratio = fold.summaryBytes / fold.originalBytes;
       const ratioText = ratio > 0 && ratio < 0.001 ? '<0.1%' : percentages.format(ratio);

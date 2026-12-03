@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 
 	"foldport/internal/promptstats"
@@ -18,6 +19,7 @@ import (
 type fold struct {
 	Ref           string `json:"ref"`
 	Topic         string `json:"topic"`
+	Preview       string `json:"preview,omitempty"`
 	SummaryBytes  int64  `json:"summaryBytes"`
 	OriginalBytes *int64 `json:"originalBytes"`
 	Original      string `json:"original"`
@@ -132,12 +134,14 @@ func readDetail(ctx context.Context, path, id string, out *detail) error {
 	return err
 }
 
-const nativeFolds = `SELECT e.ref,s.topic,length(cast(s.summary AS blob)),length(cast(e.body AS blob)),e.kind,''
+const nativeFolds = `SELECT e.ref,s.topic,CASE WHEN trim(s.topic)='' THEN substr(s.summary,1,160) ELSE '' END,length(cast(s.summary AS blob)),length(cast(e.body AS blob)),e.kind,''
 	FROM history_summaries s JOIN archive_entries e ON e.session=s.session AND e.ref=s.ref
 	WHERE s.session=?1 AND e.kind='history_block' AND (e.expires IS NULL OR e.expires>?2)
 	ORDER BY s.rowid DESC`
 
-const importedFolds = `SELECT s.ref,coalesce(json_extract(m.body,'$.topic'),''),length(cast(s.body AS blob)),
+const importedFolds = `SELECT s.ref,coalesce(json_extract(m.body,'$.topic'),''),
+	CASE WHEN trim(coalesce(json_extract(m.body,'$.topic'),''))='' THEN substr(s.body,1,160) ELSE '' END,
+	length(cast(s.body AS blob)),
 	length(cast(o.body AS blob)),coalesce(o.kind,''),
 	CASE json_type(m.body,'$.active') WHEN 'true' THEN 'active' WHEN 'false' THEN 'inactive' ELSE '' END
 	FROM archive_entries s
@@ -145,6 +149,19 @@ const importedFolds = `SELECT s.ref,coalesce(json_extract(m.body,'$.topic'),''),
 	LEFT JOIN archive_entries o ON o.session=s.session AND o.ref=s.ref||':full' AND o.kind IN ('bili-original','bili-reconstructed')
 	AND (o.expires IS NULL OR o.expires>?2)
 	WHERE s.session=?1 AND s.kind='bili-summary' AND (s.expires IS NULL OR s.expires>?2) ORDER BY s.id DESC`
+
+func foldPreview(raw string) string {
+	text := strings.Join(strings.Fields(raw), " ")
+	if text == "" {
+		return ""
+	}
+	const maxRunes = 48
+	runes := []rune(text)
+	if len(runes) <= maxRunes {
+		return text
+	}
+	return strings.TrimRight(string(runes[:maxRunes]), " ,;:.，；：。") + "…"
+}
 
 func readFolds(ctx context.Context, tx *sql.Tx, query, id string, now int64) ([]fold, error) {
 	rows, err := tx.QueryContext(ctx, query, id, now)
@@ -155,8 +172,13 @@ func readFolds(ctx context.Context, tx *sql.Tx, query, id string, now int64) ([]
 	out := []fold{}
 	for rows.Next() {
 		var f fold
-		if err := rows.Scan(&f.Ref, &f.Topic, &f.SummaryBytes, &f.OriginalBytes, &f.Original, &f.State); err != nil {
+		var rawPreview string
+		if err := rows.Scan(&f.Ref, &f.Topic, &rawPreview, &f.SummaryBytes, &f.OriginalBytes, &f.Original, &f.State); err != nil {
 			return nil, err
+		}
+		f.Topic = strings.TrimSpace(f.Topic)
+		if f.Topic == "" {
+			f.Preview = foldPreview(rawPreview)
 		}
 		out = append(out, f)
 	}

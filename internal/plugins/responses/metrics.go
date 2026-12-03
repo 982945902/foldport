@@ -130,6 +130,9 @@ func (m *promptMeasure) classify(item wireValue, trace *promptstats.Trace, captu
 		}
 		return dialogue
 	case "user":
+		if history.IsCompactHandoff(item.raw) {
+			return summaries
+		}
 		return dialogue
 	default:
 		return other

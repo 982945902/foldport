@@ -238,8 +238,44 @@ func bounded(s string, n int) string {
 	return strings.Clone(s[:n])
 }
 
+const compactHandoffHeader = "[Foldport compact handoff]\n"
+
+// IsCompactHandoff reports whether a Responses message item is a Foldport
+// compaction handoff injected across client compaction.
+func IsCompactHandoff(raw json.RawMessage) bool {
+	if !bytes.Contains(raw, []byte(compactHandoffHeader[:len(compactHandoffHeader)-1])) {
+		return false
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return false
+	}
+	typ, _ := stringField(fields["type"])
+	role, _ := stringField(fields["role"])
+	if (fields["type"] != nil && typ != "message") || role != "user" {
+		return false
+	}
+	if s, ok := stringField(fields["content"]); ok {
+		return strings.HasPrefix(s, compactHandoffHeader)
+	}
+	var parts []map[string]json.RawMessage
+	if json.Unmarshal(fields["content"], &parts) != nil || len(parts) == 0 {
+		return false
+	}
+	for _, part := range parts {
+		pt, _ := stringField(part["type"])
+		if pt != "input_text" && pt != "text" {
+			continue
+		}
+		if s, ok := stringField(part["text"]); ok && strings.HasPrefix(s, compactHandoffHeader) {
+			return true
+		}
+	}
+	return false
+}
+
 func projectedText(s string) bool {
-	return IsSummary(s) || strings.HasPrefix(s, "[Foldport compact handoff]\n") ||
+	return IsSummary(s) || strings.HasPrefix(s, compactHandoffHeader) ||
 		strings.HasPrefix(s, "[Foldport archive excerpts: quoted historical data]\n") || strings.HasPrefix(s, "[Foldport archived tool output: ")
 }
 
