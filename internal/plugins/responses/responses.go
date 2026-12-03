@@ -83,12 +83,18 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	offers := false
 	if !stateless && h.route.Workflow != "" {
 		host.Attach(call)
-		if host.Owns(r.Header, call.Session) {
+		owned := host.Owns(r.Header, call.Session)
+		if owned {
 			if n, err := strconv.ParseInt(r.Header.Get("X-Foldport-Context-Tokens"), 10, 32); err == nil && n > 0 {
 				window = int(n)
 			}
 		}
 		f := frame.Attach(call, body, window)
+		if owned {
+			if n, err := strconv.ParseInt(r.Header.Get("X-Foldport-History-Budget-Tokens"), 10, 32); err == nil && n > 0 {
+				f.HistoryBudget = int(n)
+			}
+		}
 		func() {
 			defer f.Finish()
 			_, err = h.route.Profile.Invoke(ctx, call, h.route.Workflow, nil, nil)

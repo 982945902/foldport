@@ -18,6 +18,7 @@ type Frame struct {
 	Original      []byte
 	Body          []byte
 	ContextTokens int
+	HistoryBudget int // optional trigger window below the model context window
 	PreserveTools bool
 	HistoryOffers bool // the projection appended a structured history offer
 	Header        http.Header

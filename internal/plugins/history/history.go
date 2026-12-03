@@ -63,7 +63,11 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 			if err != nil {
 				return nil, err
 			}
-			policy := p.WithWindow(f.ContextTokens, &nudges).WithOfferTrace(archive.FoldOfferTrace{RequestID: c.RequestID, Profile: c.Profile, Group: c.Group})
+			window := f.ContextTokens
+			if f.HistoryBudget > 0 && (window <= 0 || f.HistoryBudget < window) {
+				window = f.HistoryBudget
+			}
+			policy := p.WithWindow(window, &nudges).WithOfferTrace(archive.FoldOfferTrace{RequestID: c.RequestID, Profile: c.Profile, Group: c.Group})
 			var body []byte
 			var started bool
 			if summarizer == nil {

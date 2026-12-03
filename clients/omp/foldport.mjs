@@ -2,6 +2,7 @@
 // in OMP and select foldport/auto/gpt-6.2-astra. Responses and MCP use /v1/responses and /mcp by default.
 // These bare SDK imports are resolved by OMP's extension loader, including in the standalone binary.
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +17,7 @@ const api = 'foldport-openai-responses'; // A custom stream must not replace the
 const requestKey = Symbol.for('foldport.omp.responses.request.v1');
 const request = globalThis[requestKey] ??= new AsyncLocalStorage();
 const toolPrefix = '[Foldport] ';
+const advisorToolNames = new Set(['foldport_submit_summary', 'foldport_expand', 'foldport_retrieve', 'foldport_search']);
 const extensionPath = fileURLToPath(import.meta.url);
 
 // OMP joins an upgraded extension before suspending the preceding one. During
@@ -54,6 +56,11 @@ function sessionId(ctx) {
   return id;
 }
 
+function advisorSessionId({ parentSessionId, slug, generation }) {
+  const key = JSON.stringify([parentSessionId, slug, generation]);
+  return `omp-advisor-${createHash('sha256').update(key).digest('hex')}`;
+}
+
 // A per-request fallback can use the selected model's tool snapshot without a new agent-start event.
 // Filter declarations only. Prior calls/results stay intact on provider or profile changes.
 function filterTools(payload, registered, selection) {
@@ -87,12 +94,16 @@ function filterTools(payload, registered, selection) {
 export function loadFoldportClientConfig(filename) {
   const config = JSON.parse(readFileSync(filename, 'utf8'));
   if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('Foldport client config must be an object');
-  const { base_url: baseUrl, profile, models_file: modelsFile, model_routes: modelRoutes } = config;
+  const { base_url: baseUrl, profile, advisor_profile: advisorProfile, advisor_context_budget_tokens: advisorContextBudgetTokens,
+    models_file: modelsFile, model_routes: modelRoutes } = config;
+  if (advisorProfile !== undefined && (typeof advisorProfile !== 'string' || !advisorProfile)) {
+    throw new Error('advisor_profile must be a nonempty profile name');
+  }
   if (modelsFile !== undefined && (typeof modelsFile !== 'string' || !modelsFile)) {
     throw new Error('models_file must be a nonempty path');
   }
   const models = modelsFile === undefined ? undefined : JSON.parse(readFileSync(resolve(dirname(filename), modelsFile), 'utf8'));
-  return { baseUrl, profile, models, modelRoutes };
+  return { baseUrl, profile, advisorProfile, advisorContextBudgetTokens, models, modelRoutes };
 }
 
 export default function foldport(pi) {
@@ -102,6 +113,8 @@ export default function foldport(pi) {
 
 export function registerFoldport(pi, {
   profile = process.env.FOLDPORT_PROFILE || 'judged',
+  advisorProfile = process.env.FOLDPORT_ADVISOR_PROFILE || 'migrated',
+  advisorContextBudgetTokens = 128000,
   modelId = process.env.FOLDPORT_MODEL || 'auto/gpt-6.2-sol',
   baseUrl: address = process.env.FOLDPORT_BASE_URL || 'http://127.0.0.1:18643/v1',
   models = [{
@@ -111,6 +124,9 @@ export function registerFoldport(pi, {
   }],
   modelRoutes = {},
 } = {}) {
+  if (!Number.isSafeInteger(advisorContextBudgetTokens) || advisorContextBudgetTokens <= 0 || advisorContextBudgetTokens > 2147483647) {
+    throw new Error('advisor_context_budget_tokens must be a positive 32-bit integer');
+  }
   const baseUrl = loopbackBase(address);
   const responsesUrl = `${baseUrl}/responses`;
   const mcpUrl = new URL('../mcp', `${baseUrl}/`);
@@ -135,6 +151,7 @@ export function registerFoldport(pi, {
   const isOurModel = model => model?.provider === provider && model.api === api && model.baseUrl === baseUrl && modelIds.has(model.id);
   const registered = new Map(); // Native name -> last definition registered with OMP.
   const discovered = new Set();
+  const advisorSelections = new WeakMap();
   let selection;
   let catalog;
   let revision = 0;
@@ -187,12 +204,39 @@ export function registerFoldport(pi, {
     },
   });
 
+  pi.on('advisor_prepare', async ({ advisor, signal }, ctx) => {
+    if (!isOurModel(ctx.model)) return;
+    let selected = advisorSelections.get(advisor);
+    if (!selected) {
+      selected = { owner: advisorSessionId(advisor), profile: advisorProfile, tools: [], nextCheck: 0 };
+      advisorSelections.set(advisor, selected);
+    }
+    if (performance.now() >= selected.nextCheck) await (selected.pending ??= refreshCatalog(selected, signal));
+    if (selected.snapshot?.catalog !== selected.tools) {
+      const definitions = selected.tools.filter(tool => advisorToolNames.has(tool.name)).map(tool =>
+        toolDefinition(tool, tool.name, (callId, args, signal, ctx) => {
+          if (ctx.advisor !== advisor || !isOurModel(ctx.model)) throw new Error(`${tool.name} is inactive for this advisor`);
+          return executeTool(tool.name, callId, args, signal, selected.owner, selected.profile);
+        }));
+      selected.snapshot = { catalog: selected.tools, definitions,
+        tools: new Map(definitions.map(tool => [tool.name, tool])), conflicts: new Set() };
+    }
+    return { tools: selected.snapshot.definitions, contextBudgetTokens: advisorContextBudgetTokens };
+  });
+
   // The request hook sees the local conversation even with --provider-session-id or a shared cache key.
   // Only the hook running for this request can supply its session and profile.
-  pi.on('before_provider_request', ({ payload }, ctx) => {
+  pi.on('before_provider_request', ({ payload, advisor }, ctx) => {
     if (!isOurModel(ctx.model)) return filterTools(payload, registered);
     const binding = request.getStore();
     if (binding?.model !== ctx.model) return filterTools(payload, registered);
+    if (advisor) {
+      const selected = advisorSelections.get(advisor);
+      const selection = selected?.snapshot;
+      binding.owner = { id: selected?.owner ?? advisorSessionId(advisor), profile: advisorProfile,
+        registered, selection, advisor: true };
+      return filterTools(payload, registered, selection);
+    }
     const id = sessionId(ctx);
     const selected = selection?.owner === id ? selection : undefined;
     const turn = summaryTurn;
@@ -242,6 +286,11 @@ export function registerFoldport(pi, {
           // Ownership also permits authored history when Jev must keep tools inline.
           // The gateway verifies the exact native retrieval declaration before emitting a pointer.
           binding.native = owner?.selection?.tools.get('foldport_retrieve')?.remote === 'foldport_retrieve';
+          if (owner?.advisor) {
+            binding.native = Array.isArray(body.tools) && body.tools.some(tool => tool.type === 'function' &&
+              tool.name === 'foldport_retrieve' && tool.description?.startsWith(toolPrefix) &&
+              owner.selection?.tools.has(tool.name));
+          }
           if (binding.native) {
             body.biliJevHostSession = owner.id;
             if (process.env.BILI_JEV_CCR === '1') delete body.biliJevCcr;
@@ -262,6 +311,7 @@ export function registerFoldport(pi, {
           const branch = owner?.branch;
           headers.delete('X-Foldport-Omp-Tip');
           headers.delete('X-Foldport-Omp-Boundary');
+          headers.delete('X-Foldport-History-Budget-Tokens');
           if (branch) {
             headers.set('X-Foldport-Omp-Tip', branch.tip);
             if (branch.boundary) headers.set('X-Foldport-Omp-Boundary', branch.boundary);
@@ -273,6 +323,7 @@ export function registerFoldport(pi, {
             if (Number.isSafeInteger(model.contextWindow) && model.contextWindow > 0) {
               headers.set('X-Foldport-Context-Tokens', String(model.contextWindow));
             }
+            if (owner.advisor) headers.set('X-Foldport-History-Budget-Tokens', String(advisorContextBudgetTokens));
           }
           if (headers.get('authorization') === `Bearer ${localKey}`) headers.delete('authorization');
           const response = await localFetch(input, { ...init, headers, proxy: false, redirect: 'error' });
@@ -285,8 +336,8 @@ export function registerFoldport(pi, {
     },
   });
 
-  async function mcp(id, method, params, signal, owner) {
-    const headers = headersFor(owner, { 'Content-Type': 'application/json', Accept: 'application/json' });
+  async function mcp(id, method, params, signal, owner, requestProfile) {
+    const headers = headersFor(owner, { 'Content-Type': 'application/json', Accept: 'application/json' }, requestProfile);
     headers.set('X-Foldport-Jev-Ccr', process.env.BILI_JEV_CCR === '1' ? '1' : '0');
     const response = await localFetch(mcpUrl, {
       method: 'POST', headers, signal, proxy: false, redirect: 'error',
@@ -303,31 +354,39 @@ export function registerFoldport(pi, {
     return rpc.result;
   }
 
+  async function executeTool(name, callId, args, signal, owner, requestProfile) {
+    const result = await mcp(callId, 'tools/call', { name, arguments: args }, signal, owner, requestProfile);
+    const content = result?.content;
+    if (!Array.isArray(content) || !content.length || content.some(part => part.type !== 'text' || typeof part.text !== 'string')) {
+      throw new Error('Foldport MCP did not return text');
+    }
+    if (result.isError) throw new Error(content[0].text);
+    return { content, details: {} };
+  }
+
+  function toolDefinition(tool, name, execute) {
+    const approval = tool['x-foldport-approval'];
+    return {
+      name, label: name, description: toolPrefix + tool.description,
+      // The OMP MCP bridge also passes plain JSON Schema to the shared argument validator.
+      parameters: tool.inputSchema, approval: ['read', 'write', 'exec'].includes(approval) ? approval : 'exec',
+      loadMode: 'essential', defaultInactive: true, strict: false,
+      execute: (callId, args, signal, _onUpdate, ctx) => execute(callId, args, signal, ctx),
+    };
+  }
+
   function register(tool, name, present) {
     const signature = JSON.stringify([tool.description, tool.inputSchema, tool['x-foldport-approval']]);
     const previous = registered.get(name);
     if (present && previous?.remote === tool.name && previous.signature === signature) return previous;
     const entry = { remote: tool.name, signature };
-    const approval = tool['x-foldport-approval'];
-    pi.registerTool({
-      name, label: name, description: toolPrefix + tool.description,
-      // The OMP MCP bridge also passes plain JSON Schema to the shared argument validator.
-      parameters: tool.inputSchema, approval: ['read', 'write', 'exec'].includes(approval) ? approval : 'exec',
-      loadMode: 'essential', defaultInactive: true, strict: false,
-      async execute(callId, args, signal, _onUpdate, ctx) {
-        const owner = sessionId(ctx);
-        if (!isOurModel(ctx.model) || selection?.owner !== owner || selection.tools.get(name) !== entry) {
-          throw new Error(`${name} is inactive for this conversation or profile`);
-        }
-        const result = await mcp(callId, 'tools/call', { name: entry.remote, arguments: args }, signal, owner);
-        const content = result?.content;
-        if (!Array.isArray(content) || !content.length || content.some(part => part.type !== 'text' || typeof part.text !== 'string')) {
-          throw new Error('Foldport MCP did not return text');
-        }
-        if (result.isError) throw new Error(content[0].text);
-        return { content, details: {} };
-      },
-    });
+    pi.registerTool(toolDefinition(tool, name, (callId, args, signal, ctx) => {
+      const owner = sessionId(ctx);
+      if (!isOurModel(ctx.model) || selection?.owner !== owner || selection.tools.get(name) !== entry) {
+        throw new Error(`${name} is inactive for this conversation or profile`);
+      }
+      return executeTool(entry.remote, callId, args, signal, owner);
+    }));
     registered.set(name, entry);
     return entry;
   }
@@ -371,10 +430,11 @@ export function registerFoldport(pi, {
     if (changed || keep.length !== active.length || keep.some((name, i) => name !== active[i])) await pi.setActiveTools(keep);
   }
 
-  async function refreshCatalog(entry) {
-    const signal = AbortSignal.timeout(3000);
+  async function refreshCatalog(entry, reviewSignal) {
+    const deadline = AbortSignal.timeout(3000);
+    const signal = reviewSignal ? AbortSignal.any([reviewSignal, deadline]) : deadline;
     try {
-      const result = await mcp('profile-tools', 'tools/list', {}, signal, entry.owner);
+      const result = await mcp('profile-tools', 'tools/list', {}, signal, entry.owner, entry.profile);
       entry.tools = result.tools;
       entry.nextCheck = performance.now() + 30000;
     } catch (error) {

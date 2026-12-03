@@ -1,0 +1,464 @@
+--- a/packages/coding-agent/src/advisor/runtime.ts
++++ b/packages/coding-agent/src/advisor/runtime.ts
+@@ -33,6 +33,7 @@
+  */
+ export interface AdvisorAgent {
+ 	prompt(input: string | AgentMessage[]): Promise<void>;
++	preparePrompt?(signal: AbortSignal): Promise<void>;
+ 	abort(reason?: unknown): void;
+ 	reset(): void;
+ 	/**
+@@ -1483,6 +1484,10 @@
+ 					// tested), so the advisor sees identical context.
+ 					const splitMessages = this.#formatRawDeltaMessageChunks(preparedMessages, wip, batchIncludeThinking);
+ 					const promptInput: string | AgentMessage[] = splitMessages ?? batch();
++					if (this.agent.preparePrompt) {
++						await this.agent.preparePrompt(iterationAbort.signal);
++						iterationAbort.signal.throwIfAborted();
++					}
+ 					const prompt = this.agent.prompt(promptInput);
+ 					prompted = true;
+ 					this.#promptInFlight = prompt;
+--- a/packages/coding-agent/src/extensibility/extensions/runner.ts
++++ b/packages/coding-agent/src/extensibility/extensions/runner.ts
+@@ -62,6 +62,9 @@
+ 	readTranscriptPresentation,
+ } from "../../session/transcript/transcript-presentation";
+ import type {
++	AdvisorConversation,
++	AdvisorPrepareEvent,
++	AdvisorPrepareResult,
+ 	AfterProviderResponseEvent,
+ 	AssistantMessageRewriteEvent,
+ 	AssistantMessageRewriteResult,
+@@ -495,6 +498,7 @@
+ 	| ContextEvent
+ 	| CacheWarmingDecisionEvent
+ 	| BeforeProviderRequestEvent
++	| AdvisorPrepareEvent
+ 	| AfterProviderResponseEvent
+ 	| BeforeAgentStartEvent
+ 	| ResourcesDiscoverEvent
+@@ -2131,6 +2135,7 @@
+ 			onUpdate?: AgentToolUpdateCallback;
+ 		},
+ 		agent: ExtensionAgentIdentity = this.agent,
++		advisor?: AdvisorConversation,
+ 	): ExtensionContext {
+ 		const getModel = model ? () => model : this.#getModel;
+ 		const runEphemeralTurn = this.#runEphemeralTurnFn;
+@@ -2152,12 +2157,13 @@
+ 			modelRegistry: this.modelRegistry,
+ 			isProjectTrusted: () => true,
+ 			agent,
++			advisor,
+ 			get model() {
+ 				return getModel();
+ 			},
+ 			models: createExtensionModelQuery(this.modelRegistry, this.settings, getModel),
+ 			isIdle: () => this.#isIdleFn(),
+-			abort: () => this.#abortFn(),
++			abort: advisor && delegation?.context?.abort ? delegation.context.abort : () => this.#abortFn(),
+ 			hasPendingMessages: () => this.#hasPendingMessagesFn(),
+ 			shutdown: () => this.#shutdownHandler(),
+ 			resolvePlanReview: (reviewId, choice, input) => this.#resolvePlanReviewFn(reviewId, choice, input),
+@@ -2942,14 +2948,49 @@
+ 		return previous === undefined || previous === projection;
+ 	}
+ 
++	async emitAdvisorPrepare(
++		advisor: AdvisorConversation,
++		model: Model,
++		agent: ExtensionAgentIdentity,
++		signal: AbortSignal,
++	): Promise<{ tools: Omit<RegisteredTool, "sourceInfo">[]; contextBudgetTokens?: number } | undefined> {
++		if (!this.hasHandlers("advisor_prepare")) return undefined;
++		const event: AdvisorPrepareEvent = { type: "advisor_prepare", advisor, signal };
++		const ctx = this.createContext(model, undefined, agent, advisor);
++		const tools: Omit<RegisteredTool, "sourceInfo">[] = [];
++		let contextBudgetTokens: number | undefined;
++		for (const ext of this.extensions) {
++			for (const handler of ext.handlers.get("advisor_prepare") ?? []) {
++				if (signal.aborted) return undefined;
++				const result = (await this.#runHandlerWithTimeout(
++					handler,
++					event,
++					ctx,
++					ext,
++					extensionHandlerTimeoutMs,
++					undefined,
++					signal,
++				)) as AdvisorPrepareResult | undefined;
++				for (const definition of result?.tools ?? []) tools.push({ definition, extensionPath: ext.path });
++				const budget = result?.contextBudgetTokens;
++				if (budget !== undefined && Number.isSafeInteger(budget) && budget > 0) {
++					contextBudgetTokens = Math.min(contextBudgetTokens ?? budget, budget);
++				}
++			}
++		}
++		return { tools, contextBudgetTokens };
++	}
++
+ 	/** Runs request payload hooks with the model used for that provider request. */
+ 	async emitBeforeProviderRequest(
+ 		payload: unknown,
+ 		model?: Model,
+ 		signal?: AbortSignal,
++		advisor?: AdvisorConversation,
++		agent?: ExtensionAgentIdentity,
+ 	): Promise<BeforeProviderRequestEventResult> {
+ 		if (!this.hasHandlers("before_provider_request")) return payload;
+-		const ctx = this.createContext(model);
++		const ctx = this.createContext(model, undefined, agent, advisor);
+ 		let currentPayload = payload;
+ 
+ 		for (const ext of this.extensions) {
+@@ -2960,6 +3001,7 @@
+ 				const event: BeforeProviderRequestEvent = {
+ 					type: "before_provider_request",
+ 					payload: currentPayload,
++					advisor,
+ 				};
+ 				const handlerResult = await this.#runHandlerWithTimeout(
+ 					handler,
+--- a/packages/coding-agent/src/extensibility/extensions/types.ts
++++ b/packages/coding-agent/src/extensibility/extensions/types.ts
+@@ -851,7 +851,16 @@
+ 	stop(): Promise<void>;
+ }
+ 
++/** Local identity for one continuous Advisor transcript. */
++export interface AdvisorConversation {
++	readonly parentSessionId: string;
++	readonly slug: string;
++	readonly generation: string;
++}
++
+ export interface ExtensionContext {
++	/** Set for hooks and tools serving an Advisor's own conversation. */
++	advisor?: AdvisorConversation;
+ 	/** UI methods for user interaction */
+ 	ui: ExtensionUIContext;
+ 	/** Current run mode. Use `"tui"` to guard terminal-only UI such as custom components. */
+@@ -1254,8 +1263,22 @@
+ export interface BeforeProviderRequestEvent {
+ 	type: "before_provider_request";
+ 	payload: unknown;
++	advisor?: AdvisorConversation;
+ }
+ 
++/** Supply extension tools for the Advisor's upcoming review. */
++export interface AdvisorPrepareEvent {
++	type: "advisor_prepare";
++	advisor: AdvisorConversation;
++	signal: AbortSignal;
++}
++
++export interface AdvisorPrepareResult {
++	tools?: readonly ToolDefinition[];
++	/** Lower the Advisor's target for in-memory compaction. */
++	contextBudgetTokens?: number;
++}
++
+ /** Fired after a provider response is received, before its stream body is consumed. */
+ export interface AfterProviderResponseEvent extends ProviderResponseMetadata {
+ 	type: "after_provider_response";
+@@ -1725,6 +1748,7 @@
+ 	| ContextEvent
+ 	| CacheWarmingDecisionEvent
+ 	| BeforeProviderRequestEvent
++	| AdvisorPrepareEvent
+ 	| AfterProviderResponseEvent
+ 	| BeforeAgentStartEvent
+ 	| BeforeSubagentSpawnEvent
+@@ -2007,6 +2031,7 @@
+ 		event: "before_provider_request",
+ 		handler: ExtensionHandler<BeforeProviderRequestEvent, BeforeProviderRequestEventResult>,
+ 	): void;
++	on(event: "advisor_prepare", handler: ExtensionHandler<AdvisorPrepareEvent, AdvisorPrepareResult>): void;
+ 	on(event: "after_provider_response", handler: ExtensionHandler<AfterProviderResponseEvent>): void;
+ 	on(event: "before_agent_start", handler: ExtensionHandler<BeforeAgentStartEvent, BeforeAgentStartEventResult>): void;
+ 	on(
+--- a/packages/coding-agent/src/extensibility/extensions/wrapper.ts
++++ b/packages/coding-agent/src/extensibility/extensions/wrapper.ts
+@@ -8,7 +8,7 @@
+ 	type AgentToolUpdateCallback,
+ 	type ToolLoadMode,
+ } from "@oh-my-pi/pi-agent-core";
+-import type { ComputerSafetyCheck, ImageContent, Static, TextContent, TSchema } from "@oh-my-pi/pi-ai";
++import type { ComputerSafetyCheck, ImageContent, Model, Static, TextContent, TSchema } from "@oh-my-pi/pi-ai";
+ import { prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
+ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+ import { extensionTheme } from "../../ui/extensions/render-output";
+@@ -35,7 +35,7 @@
+ import { recordToolApprovalRequested, recordToolApprovalResolved } from "../../session/tool-approval-records";
+ import { applyToolProxy } from "../tool-proxy";
+ import type { ExtensionRunner } from "./runner";
+-import type { ExtensionAgentIdentity, RegisteredTool, ToolCallEventResult } from "./types";
++import type { AdvisorConversation, ExtensionAgentIdentity, RegisteredTool, ToolCallEventResult } from "./types";
+ 
+ /**
+  * Second `renderCall` argument that satisfies both the omp and the upstream-pi
+@@ -90,6 +90,7 @@
+ 	constructor(
+ 		private registeredTool: RegisteredTool,
+ 		private runner: ExtensionRunner,
++		private advisorContext?: { advisor: AdvisorConversation; agent: ExtensionAgentIdentity; model: () => Model },
+ 	) {
+ 		applyToolProxy(registeredTool.definition, this);
+ 		this.loadMode = defaultLoadModeForToolName(registeredTool.definition.name, registeredTool.definition.loadMode);
+@@ -147,13 +148,18 @@
+ 			params,
+ 			signal,
+ 			onUpdate,
+-			this.runner.createContext(undefined, {
+-				toolName: this.registeredTool.definition.name,
+-				extensionPath: this.registeredTool.extensionPath,
+-				context,
+-				signal,
+-				onUpdate,
+-			}),
++			this.runner.createContext(
++				this.advisorContext?.model(),
++				{
++					toolName: this.registeredTool.definition.name,
++					extensionPath: this.registeredTool.extensionPath,
++					context,
++					signal,
++					onUpdate,
++				},
++				this.advisorContext?.agent,
++				this.advisorContext?.advisor,
++			),
+ 		);
+ 	}
+ }
+--- a/packages/coding-agent/src/sdk.ts
++++ b/packages/coding-agent/src/sdk.ts
+@@ -142,6 +142,7 @@
+ 	type ToolDefinition,
+ 	wrapRegisteredTools,
+ } from "./extensibility/extensions";
++import { RegisteredToolAdapter } from "./extensibility/extensions/wrapper";
+ import type { UserWaitTracker } from "./extensibility/extensions/user-wait";
+ import { formatExtensionLoadNotifications } from "./extensibility/extensions/load-errors";
+ import {
+@@ -5481,6 +5482,23 @@
+ 		};
+ 		let advisorAvailableToolNames: string[] | undefined;
+ 		const advisorTools: AdvisorToolFactory = {
++			onPayload: (advisor, payload, model, signal) =>
++				extensionRunner.emitBeforeProviderRequest(payload, model, signal, advisor, advisorAgent),
++			prepare: async (advisor, model, signal) => {
++				const prepared = await extensionRunner.emitAdvisorPrepare(advisor, model(), advisorAgent, signal);
++				if (!prepared || signal.aborted) return undefined;
++				const tools = [];
++				for (const { definition, extensionPath } of prepared.tools) {
++					if (Object.hasOwn(BUILTIN_TOOLS, definition.name)) continue;
++					const adapter = new RegisteredToolAdapter(
++						{ definition, extensionPath, sourceInfo: extensionToolSourceInfo(definition, extensionPath) },
++						extensionRunner,
++						{ advisor, agent: advisorAgent, model },
++					);
++					tools.push(new ExtensionToolWrapper(wrapToolWithMetaNotice(adapter), extensionRunner, advisorAgent));
++				}
++				return { tools, contextBudgetTokens: prepared.contextBudgetTokens };
++			},
+ 			names: () => {
+ 				if (!advisorAvailableToolNames) {
+ 					const probeSession = createAdvisorToolSession();
+--- a/packages/coding-agent/src/session/session-advisors.ts
++++ b/packages/coding-agent/src/session/session-advisors.ts
+@@ -23,6 +23,7 @@
+ 	isOpenAiRemoteCompactionApi,
+ 	NativeCompactionError,
+ 	prepareCompaction,
++	resolveThresholdTokens,
+ 	type SessionMessageEntry,
+ 	shouldCompact,
+ 	shouldUseProviderNativeCompaction,
+@@ -95,6 +96,7 @@
+ import { serviceTierForAllFamilies, serviceTierSettingToTier } from "../config/service-tier";
+ import type { Settings } from "../config/settings";
+ import type { CursorMcpResourceAdapter } from "../cursor";
++import type { AdvisorConversation } from "../extensibility/extensions/types";
+ import { estimateContextToolSchemaTokens } from "./context-usage";
+ import type { PlanModeState } from "../plan-mode/state";
+ import advisorBoundaryGuidance from "../prompts/advisor/boundary-guidance.md" with { type: "text" };
+@@ -340,6 +342,8 @@
+ 	slug: string;
+ 	agent: Agent;
+ 	runtime: AdvisorRuntime;
++	prepareExtensionTools?: (signal: AbortSignal) => Promise<void>;
++	contextBudgetTokens?: number;
+ 	adviseTool: AdviseTool;
+ 	recorder: Recorder.AdvisorTranscriptRecorder;
+ 	recorderClosed: Promise<void>;
+@@ -486,6 +490,12 @@
+ 	names(): readonly string[];
+ 	/** Build the granted `names` against a new tool session. */
+ 	create(names: ReadonlySet<string>): AdvisorToolSlate;
++	prepare?(
++		advisor: AdvisorConversation,
++		model: () => Model,
++		signal: AbortSignal,
++	): Promise<{ tools: AgentTool[]; contextBudgetTokens?: number } | undefined>;
++	onPayload?(advisor: AdvisorConversation, payload: unknown, model: Model, signal?: AbortSignal): Promise<unknown>;
+ }
+ 
+ /** Inputs that configure the advisor roster owned by a session. */
+@@ -1434,12 +1444,38 @@
+ 			const tools = (slate?.tools ?? []).filter(t => names.has(t.name));
+ 			const advisorLoopTools: AgentTool<any>[] = [adviseTool, ...tools];
+ 			const advisorToolMap = new Map<string, AgentTool<any>>();
+-			for (const tool of advisorLoopTools) {
++			const addToolToMap = (tool: AgentTool) => {
+ 				advisorToolMap.set(tool.name, tool);
+ 				if (tool.customWireName !== undefined) advisorToolMap.set(tool.customWireName, tool);
+-			}
++			};
++			for (const tool of advisorLoopTools) addToolToMap(tool);
++			let extensionToolCount = 0;
++			const setExtensionTools = (extensionTools: readonly AgentTool[]) => {
++				const nextTools = extensionTools.length ? [...advisorLoopTools] : advisorLoopTools;
++				advisorToolMap.clear();
++				for (const tool of advisorLoopTools) addToolToMap(tool);
++				for (const tool of extensionTools) {
++					const wireName = tool.customWireName;
++					if (advisorToolMap.has(tool.name) || (wireName !== undefined && advisorToolMap.has(wireName))) continue;
++					nextTools.push(tool);
++					addToolToMap(tool);
++				}
++				const count = nextTools.length - advisorLoopTools.length;
++				if (extensionToolCount || count) advisorAgent.setTools(nextTools);
++				extensionToolCount = count;
++			};
+ 			let quarantinedAdvisorOutput: string | undefined;
+ 			let currentAdvisorInput = "";
++			let conversation: AdvisorConversation | undefined;
++			let preparedConversation: AdvisorConversation | undefined;
++			let preparedModel: Model | undefined;
++			const advisorConversation = (): AdvisorConversation => {
++				const parentSessionId = this.#host.sessionManager.getSessionId();
++				if (!conversation || conversation.parentSessionId !== parentSessionId) {
++					conversation = Object.freeze({ parentSessionId, slug, generation: Bun.randomUUIDv7() });
++				}
++				return conversation;
++			};
+ 
+ 			const primaryProviderSessionId = this.#host.sessionId();
+ 			const advisorSessionLabel = slug
+@@ -1539,6 +1575,11 @@
+ 					...streamOptions,
+ 					preferWebsockets: streamOptions?.preferWebsockets ?? this.#host.preferWebsockets(requestModel),
+ 				};
++				const onPayload = this.#advisorTools?.onPayload;
++				if (onPayload) {
++					const scope = advisorConversation();
++					options.onPayload = (payload, model, signal) => onPayload(scope, payload, model ?? requestModel, signal);
++				}
+ 				// The advisor bills its own lane, whose ledger counts delivered replies only: an attempt
+ 				// a retry discards stays out of it rather than landing in the primary session's journal.
+ 				options.onDiscardedAttempt ??= () => {};
+@@ -1654,6 +1695,12 @@
+ 			});
+ 
+ 			const advisorAgentFacade: AdvisorAgent = {
++				preparePrompt: async signal => {
++					if (advisorRef.prepareExtensionTools &&
++						(preparedConversation !== advisorConversation() || preparedModel !== advisorAgent.state.model)) {
++						await advisorRef.prepareExtensionTools(signal);
++					}
++				},
+ 				prompt: async input => {
+ 					let quarantined: string | undefined;
+ 					advisorLoopGuard.reset();
+@@ -1689,6 +1736,9 @@
+ 				abort: reason => advisorAgent.abort(reason),
+ 				reviewStart: () => advisorReviewStart,
+ 				reset: () => {
++					conversation = undefined;
++					advisorRef.contextBudgetTokens = undefined;
++					setExtensionTools([]);
+ 					advisorLoopGuard.reset();
+ 					advisorReviewStopped = false;
+ 					advisorAgent.reset();
+@@ -1824,6 +1874,19 @@
+ 				slug,
+ 				agent: advisorAgent,
+ 				runtime,
++				prepareExtensionTools: this.#advisorTools?.prepare && (async signal => {
++					const scope = advisorConversation();
++					const model = advisorAgent.state.model;
++					const prepared = await this.#advisorTools?.prepare?.(scope, () => advisorAgent.state.model, signal);
++					if (signal.aborted || conversation !== scope || model !== advisorAgent.state.model ||
++						this.#host.sessionManager.getSessionId() !== scope.parentSessionId) {
++						return;
++					}
++					preparedConversation = scope;
++					preparedModel = model;
++					advisorRef.contextBudgetTokens = prepared?.contextBudgetTokens;
++					if (prepared?.tools.length || extensionToolCount) setExtensionTools(prepared?.tools ?? []);
++				}),
+ 				adviseTool,
+ 				resetToolState: slate?.resetState,
+ 				releaseToolState: slate?.release,
+@@ -2543,6 +2606,8 @@
+ 		signal: AbortSignal,
+ 	): Promise<boolean> {
+ 		await this.#maybeRestoreAdvisorRetryFallbackPrimary(advisor, signal);
++		await advisor.prepareExtensionTools?.(signal);
++		signal.throwIfAborted();
+ 		const agent = advisor.agent;
+ 		// Prior reviews' `read`/`grep`/`glob` output is re-sent on every later
+ 		// request; the deltas the advisor reviews and the notes it wrote (carried
+@@ -2637,10 +2702,14 @@
+ 		}
+ 		const compactionMethod = methods.includes("remote") ? "remote" : "soft";
+ 		let advisorModel = agent.state.model;
+-		let compactionSettings = resolveMethodSettings(
+-			resolveModelCompactionSettings(this.#host.settings, advisorModel),
+-			compactionMethod,
+-		);
++		const settingsFor = (model: Model) => {
++			const settings = resolveMethodSettings(resolveModelCompactionSettings(this.#host.settings, model), compactionMethod);
++			const window = model.contextWindow ?? 0;
++			const budget = advisor.contextBudgetTokens;
++			if (budget === undefined || window <= 0) return settings;
++			return { ...settings, thresholdTokens: Math.min(budget, resolveThresholdTokens(window, settings)) };
++		};
++		let compactionSettings = settingsFor(advisorModel);
+ 		const contextWindow = advisorModel.contextWindow ?? 0;
+ 		if (contextWindow <= 0) return false;
+ 
+@@ -2676,10 +2745,7 @@
+ 		if (await this.#promoteAdvisorContextModel(advisor, advisorModel, signal)) {
+ 			// Promotion succeeded, check if new model has enough space under its own compaction point
+ 			const newModel = agent.state.model;
+-			compactionSettings = resolveMethodSettings(
+-				resolveModelCompactionSettings(this.#host.settings, newModel),
+-				compactionMethod,
+-			);
++			compactionSettings = settingsFor(newModel);
+ 			const newWindow = newModel.contextWindow ?? 0;
+ 			if (newWindow > 0) {
+ 				const stillNeedsCompaction = shouldCompact(contextTokensFor(newModel), newWindow, compactionSettings);
+@@ -2820,7 +2886,9 @@
+ 					candidatePreparation,
+ 					candidate,
+ 					this.#host.modelRegistry.resolver(candidate, advisorProviderSessionId),
+-					undefined,
++					advisor.contextBudgetTokens === undefined
++						? undefined
++						: "Keep the task's review constraints, unresolved findings, and concrete evidence needed by the next review. Preserve relevant archive refs verbatim.",
+ 					signal,
+ 					{
+ 						thinkingLevel: advisorCompactionThinkingLevel,
+@@ -2923,6 +2991,7 @@
+ 			preserveData: compactResult.preserveData,
+ 		} satisfies AdvisorCompactionSummaryMessage;
+ 
++		signal.throwIfAborted();
+ 		agent.replaceMessages([summaryMessage, ...recentMessages, ...kept]);
+ 		this.#releaseRefusalPin(advisor);
+ 		return false;

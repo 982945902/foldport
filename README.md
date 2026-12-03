@@ -243,6 +243,14 @@ Jev 决定的是**这次要不要把工具全文交给主模型**，不是模型
 
 OMP 主会话和同进程子代理各自从发起请求的会话取得 ID、Profile 和工具目录。继承 provider 但未加载会话扩展的子代理仍可转发模型请求，这些请求跳过按会话的归档、折叠和统计。
 
+### Advisor 独立会话
+
+使用带 [Advisor 扩展接口补丁](clients/omp/omp-19.4.1-advisor.patch) 的 OMP 19.4.1，并给 Advisor 选用 `foldport/…` 模型。每个 Advisor 以自己的会话发送请求、提交摘要和回取原文。主会话和其他 Advisor 的引用分别保存在各自归档里。
+
+从 Foldport 仓库根目录执行 `git -C /path/to/oh-my-pi apply "$PWD/clients/omp/omp-19.4.1-advisor.patch"`。OMP 依赖和构建仍按该版本的源码仓库设置。
+
+`FOLDPORT_CLIENT_CONFIG` 中的 `advisor_profile` 默认是 `migrated`。`advisor_context_budget_tokens` 默认是 `128000`，同时作为 Foldport 计算 Advisor 折叠触发点的窗口和 OMP 本地压缩阈值的上限。实际模型窗口单独保留。Advisor 自己做原生压缩后仍可在同一归档查找旧证据。切换分支、清空上下文或重启导致 Advisor 重新构建上下文时，会创建新一代归档。
+
 ## 对齐到哪里
 
 已在真实 Responses 请求上验证折叠和原位展开、结构化工具摘录、按会话分页回取、重启后检索。受控 Jev 回包用于验证保留与替换两条分支；真实模型对某个样本是否同意替换是另一件事。可用 `X-Foldport-Jev` 看该请求是 `bypass`、`inline`、`stored` 还是 `unconfirmed`。

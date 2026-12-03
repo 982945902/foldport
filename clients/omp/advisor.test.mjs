@@ -1,0 +1,125 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { registerFoldport } from './foldport.mjs';
+
+const names = ['foldport_retrieve', 'foldport_expand', 'foldport_submit_summary', 'foldport_search', 'foldport_submit_ticket'];
+const tools = names.map(name => ({ name, description: name, inputSchema: { type: 'object' }, 'x-foldport-approval': 'read' }));
+
+function extension() {
+  const events = new Map();
+  const registered = new Map();
+  let wire;
+  let active = [];
+  const pi = {
+    on(event, handler) { events.set(event, [...(events.get(event) ?? []), handler]); },
+    registerProvider(name, definition) { wire = { name, ...definition }; },
+    registerTool(definition) { registered.set(definition.name, definition); },
+    getAllTools: () => [...registered.values()],
+    getActiveTools: () => active,
+    setActiveTools: next => { active = next; },
+  };
+  return { pi, registered, events, get wire() { return wire; } };
+}
+
+test('Advisor requests and executable tools keep distinct owners across reviews, siblings and a reset', async () => {
+  const responses = new Map();
+  const calls = [];
+  const server = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    async fetch(request) {
+      const body = await request.json();
+      const owner = request.headers.get('x-foldport-session');
+      const profile = request.headers.get('x-foldport-profile');
+      if (body.method === 'tools/list') return Response.json({ jsonrpc: '2.0', id: body.id, result: { tools } });
+      if (body.method === 'tools/call') {
+        calls.push({ owner, profile, ...body.params });
+        return Response.json({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: `original from ${owner}` }] } });
+      }
+      const label = body.input[0].content[0].text;
+      responses.set(label, { owner, profile, body, headers: request.headers });
+      const part = { type: 'output_text', text: 'Reviewed.', annotations: [] };
+      const item = { type: 'message', id: 'msg_test', role: 'assistant', content: [part], status: 'completed' };
+      const events = [
+        { type: 'response.output_item.added', output_index: 0, item: { ...item, status: 'in_progress', content: [] } },
+        { type: 'response.content_part.added', item_id: item.id, output_index: 0, content_index: 0, part: { ...part, text: '' } },
+        { type: 'response.output_text.delta', item_id: item.id, output_index: 0, content_index: 0, delta: part.text },
+        { type: 'response.output_item.done', output_index: 0, item },
+        { type: 'response.completed', response: { id: 'resp_test', status: 'completed', output: [item],
+          usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 } } },
+      ];
+      return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''), {
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    },
+  });
+  try {
+    const client = extension();
+    registerFoldport(client.pi, {
+      baseUrl: `http://127.0.0.1:${server.port}/v1`, profile: 'primary', advisorProfile: 'advisor-only', advisorContextBudgetTokens: 24000,
+    });
+    const { wire, events } = client;
+    const model = { ...wire.models[0], provider: wire.name, api: wire.api, baseUrl: wire.baseUrl };
+    const sessionManager = { getSessionId: () => 'parent-session', getLeafEntry: () => ({ id: 'parent-tip' }) };
+    const ctx = { model, sessionManager };
+    for (const callback of events.get('session_start')) await callback({}, ctx);
+    const first = Object.freeze({ parentSessionId: 'parent-session', slug: 'reviewer', generation: '1' });
+    const sibling = Object.freeze({ ...first, slug: 'second' });
+    const rebuilt = Object.freeze({ ...first, generation: '2' });
+    async function prepare(advisor) {
+      const [callback] = events.get('advisor_prepare');
+      const prepared = await callback({ advisor, signal: new AbortController().signal }, ctx);
+      assert.equal(prepared.contextBudgetTokens, 24000);
+      return prepared.tools;
+    }
+    async function send(label, definitions, advisor, onPayload = true) {
+      const [callback] = events.get('before_provider_request');
+      const stream = await wire.streamSimple(model, {
+        messages: [{ role: 'user', content: label, timestamp: 0 }],
+        tools: definitions.map(tool => ({ name: tool.name, description: tool.description, parameters: tool.parameters })),
+      }, {
+        apiKey: wire.apiKey,
+        ...(onPayload ? { onPayload: payload => callback({ payload, advisor }, ctx) } : {}),
+      });
+      const result = await stream.result();
+      assert.equal(result.stopReason, 'stop', result.errorMessage);
+      return responses.get(label);
+    }
+    const [firstTools, siblingTools, rebuiltTools] = await Promise.all([first, sibling, rebuilt].map(prepare));
+    assert.deepEqual(firstTools.map(tool => tool.name), names.slice(0, 4));
+    const [main, left, right, next] = await Promise.all([
+      send('main', [...client.registered.values()]), send('left', firstTools, first),
+      send('right', siblingTools, sibling), send('next', rebuiltTools, rebuilt),
+    ]);
+    assert.equal(main.owner, 'parent-session');
+    assert.equal(main.profile, 'primary');
+    assert.equal(main.headers.get('x-foldport-history-budget-tokens'), null);
+    assert.equal(new Set([main.owner, left.owner, right.owner, next.owner]).size, 4);
+    for (const response of [left, right, next]) {
+      assert.match(response.owner, /^omp-advisor-[a-f0-9]{64}$/);
+      assert.equal(response.profile, 'advisor-only');
+      assert.equal(response.headers.get('x-foldport-history-budget-tokens'), '24000');
+      assert.equal(response.headers.get('x-foldport-context-tokens'), String(model.contextWindow));
+      assert.equal(response.headers.get('x-foldport-omp-tip'), null);
+      assert.equal(response.body.biliJevHostSession, response.owner);
+    }
+    assert.equal((await send('retry', await prepare(first), first)).owner, left.owner);
+    const withoutRecover = await send('without-recover', firstTools.filter(tool => tool.name !== 'foldport_retrieve'), first);
+    assert.equal(withoutRecover.owner, left.owner);
+    assert.equal(withoutRecover.body.biliJevHostSession, undefined);
+    assert.equal(withoutRecover.headers.get('x-foldport-history-budget-tokens'), null);
+    const stateless = await send('side-request', [], undefined, false);
+    assert.equal(stateless.owner, null);
+    assert.equal(stateless.headers.get('x-foldport-stateless'), '1');
+
+    const retrieve = firstTools.find(tool => tool.name === 'foldport_retrieve');
+    const args = { ref: 'fp_AAAAAAAAAAAAAAAAAAAAAA' };
+    const receipt = await retrieve.execute('call', args, undefined, undefined, { ...ctx, advisor: first });
+    assert.equal(receipt.content[0].text, `original from ${left.owner}`);
+    for (const other of [undefined, sibling, rebuilt]) {
+      await assert.rejects(async () => retrieve.execute('foreign', args, undefined, undefined, { ...ctx, advisor: other }), /inactive/);
+    }
+    assert.deepEqual(calls, [{ owner: left.owner, profile: 'advisor-only', name: 'foldport_retrieve', arguments: args }]);
+  } finally {
+    server.stop(true);
+  }
+});
