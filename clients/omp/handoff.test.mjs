@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { registerHandoff } from './handoff.mjs';
+import { runTaskCheckpoint } from './task-checkpoint.mjs';
 
 const fold = { ref: 'fp_AAAAAAAAAAAAAAAAAAAAAA', text: 'A completed decision.' };
 const timestamp = '2026-01-02T00:00:00.000Z';
@@ -22,26 +26,35 @@ function session() {
     getEntries: () => [...entries.values()],
     getSessionId: () => owner,
   };
-  const ctx = { model: 'foldport', sessionManager: manager };
-  function install(sourceFor) {
+  const ctx = { model: 'foldport', agent: { kind: 'main' }, sessionManager: manager };
+  function install(sourceFor, { checkpointTool, cwd, jobs } = {}) {
     const handlers = new Map();
-    registerHandoff({
+    const pi = {
       on: (event, fn) => handlers.set(event, fn),
       appendEntry(customType, data) {
         const id = `write-${entries.size}`;
         entries.set(id, { type: 'custom', id, parentId: leaf, customType, data });
         leaf = id;
       },
-    }, {
+    };
+    registerHandoff(pi, {
       isOurModel: model => model === 'foldport', sessionId: ({ sessionManager }) => sessionManager.getSessionId(),
-      sourceFor, expandTool: () => 'foldport_expand_2',
+      sourceFor, toolName: (_owner, name) => checkpointTool
+        ? (name === 'foldport_task_checkpoint' ? checkpointTool : undefined)
+        : (name === 'foldport_expand' ? 'foldport_expand_2' : undefined),
     });
     return {
       compact: () => handlers.get('session_compact')({ compactionEntry: entries.get(leaf) }, ctx),
       context: () => handlers.get('context')({ messages }, ctx),
+      run: async (action, snapshot) => JSON.parse((await runTaskCheckpoint(pi, { action, snapshot }, undefined,
+        { ...ctx, cwd, getAsyncJobSnapshot: () => jobs }, owner)).content[0].text),
     };
   }
-  return { install, manager, branch: id => { leaf = id; }, fork: id => { owner = id; } };
+  function addEntry(entry) {
+    entries.set(entry.id, { parentId: leaf, ...entry });
+    leaf = entry.id;
+  }
+  return { install, manager, addEntry, branch: id => { leaf = id; }, fork: id => { owner = id; } };
 }
 
 test('the first request waits for the detached compact event and resume reads its journal entry', async () => {
@@ -74,4 +87,63 @@ test('a sibling branch or forked conversation cannot use another source', async 
   omp.branch('compact');
   assert.equal(await handler.context(), undefined);
   assert.equal(omp.manager.getEntries().filter(entry => entry.type === 'custom').length, 1);
+});
+
+test('a stage checkpoint survives compaction and resume, then reconciles stale paths and unknown jobs', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'foldport-checkpoint-'));
+  try {
+    await writeFile(join(cwd, 'gone.sh'), 'old script');
+    await writeFile(join(cwd, 'replacement.sh'), 'replacement');
+    const omp = session();
+    omp.branch('tip');
+    const options = { checkpointTool: 'foldport_task_checkpoint', cwd,
+      jobs: { running: [], recent: [{ id: 'qa-load', status: 'completed' }] } };
+    const endpoint = () => assert.fail('the local checkpoint does not require a gateway handoff');
+    const stage = omp.install(endpoint, options);
+    const paused = {
+      goal: 'Complete the integration in the isolated sandbox', stage: 'load test', next: 'Wait for the load test receipt',
+      paused: ['Integration dependencies passed. Resume after the load test exits.'],
+      verified: { step: 'Dependencies ready', evidence: [fold.ref] }, constraints: 'Use the isolated sandbox only',
+      paths: ['gone.sh', 'replacement.sh'], jobs: ['qa-load', 'qa-unconfirmed'],
+    };
+    await stage.run('save', paused);
+    omp.addEntry({ type: 'compaction', id: 'new-compact', timestamp });
+
+    const resumed = omp.install(endpoint, { ...options, cwd: '/' });
+    const result = await resumed.context();
+    const handoff = result.messages[1].content[0].text;
+    assert.deepEqual(result.messages[0], summary);
+    assert.deepEqual(result.messages[2], messages[1]);
+    assert.match(handoff, /Dependencies ready/);
+    assert.match(handoff, /isolated sandbox only/);
+    assert.ok(handoff.includes(fold.ref));
+    await rm(join(cwd, 'gone.sh'));
+    const inspected = await resumed.run('inspect');
+    assert.deepEqual(inspected.paths, [
+      { path: join(cwd, 'gone.sh'), status: 'missing' }, { path: join(cwd, 'replacement.sh'), status: 'present' },
+    ]);
+    assert.deepEqual(inspected.jobs, [{ id: 'qa-load', status: 'completed' }, { id: 'qa-unconfirmed', status: 'unknown' }]);
+
+    await resumed.run('save', { ...paused, stage: 'integration', next: 'Verify the replacement script before use',
+      verified: { step: 'Load test exited successfully', evidence: ['proc://qa-load'] }, paths: [join(cwd, 'replacement.sh')] });
+    const latest = (await resumed.context()).messages[1].content[0].text;
+    assert.match(latest, /Load test exited successfully/);
+    assert.match(latest, /Verify the replacement script/);
+    assert.doesNotMatch(latest, /Wait for the load test receipt/);
+    await resumed.run('clear');
+    assert.equal(await resumed.context(), undefined);
+    assert.equal((await resumed.run('inspect')).status, 'no_checkpoint');
+
+    omp.branch('other');
+    assert.equal(await resumed.context(), undefined);
+    omp.branch('new-compact');
+    omp.addEntry({ type: 'reset_boundary', id: 'reset' });
+    assert.equal((await resumed.run('inspect')).status, 'no_checkpoint');
+    omp.branch('new-compact');
+    omp.fork('omp-fork');
+    assert.equal((await resumed.run('inspect')).status, 'no_checkpoint');
+    assert.equal(await resumed.context(), undefined);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
 });

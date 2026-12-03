@@ -339,6 +339,7 @@ Or point `FOLDPORT_CLIENT_CONFIG` at a JSON file to map upstream providers and m
 #### OMP Tool Discovery, Compaction Handoff & Subagents
 - Tool catalogs cache per session for 30s (falling back to cached tools on timeout/refusal and retrying after at least 5s). If another extension already registered `compress` or `search_context`, Foldport exposes `foldport_compress` and `foldport_search_context`.
 - After OMP compaction succeeds, the extension captures up to 4 deduplicated Foldport summaries (`<= 384` UTF-8 bytes each) from the latest successful main request on the active branch and records them with `CompactionEntry.id` so restored sessions retain recall context (`foldport_expand` recovers originals within retention).
+- In a primary OMP session, `foldport_task_checkpoint` saves the current goal, stage, evidence, next action, and pending checks in the active branch. After OMP compaction, the handoff carries the latest checkpoint into model context. `inspect` checks cited local paths and job status, and `clear` retires a completed checkpoint.
 - `search_context` searches folded summaries first, adds archived tool outputs when first-view gating is active, and applies `search_rerank` per profile.
 - Main sessions and in-process subagents each resolve ID, profile, and tools from their originating session; subagents inheriting the provider without the session extension still proxy requests but skip per-session archiving, folding, and metrics.
 - For standalone binary OMP builds with a custom entry importing `clients/omp/foldport.mjs`, bundle first:

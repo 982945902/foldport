@@ -8,17 +8,19 @@ const tools = names.map(name => ({ name, description: name, inputSchema: { type:
 function extension() {
   const events = new Map();
   const registered = new Map();
+  const entries = [];
   let wire;
   let active = [];
   const pi = {
     on(event, handler) { events.set(event, [...(events.get(event) ?? []), handler]); },
     registerProvider(name, definition) { wire = { name, ...definition }; },
     registerTool(definition) { registered.set(definition.name, definition); },
+    appendEntry(customType, data) { entries.push({ customType, data }); },
     getAllTools: () => [...registered.values()],
     getActiveTools: () => active,
     setActiveTools: next => { active = next; },
   };
-  return { pi, registered, events, get wire() { return wire; } };
+  return { pi, registered, events, entries, get wire() { return wire; } };
 }
 
 test('Advisor requests and executable tools keep distinct owners across reviews, siblings and a reset', async () => {
@@ -60,8 +62,13 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
     const { wire, events } = client;
     const model = { ...wire.models[0], provider: wire.name, api: wire.api, baseUrl: wire.baseUrl };
     const sessionManager = { getSessionId: () => 'parent-session', getLeafEntry: () => ({ id: 'parent-tip' }) };
-    const ctx = { model, sessionManager };
+    const ctx = { model, sessionManager, agent: { kind: 'main' } };
     for (const callback of events.get('session_start')) await callback({}, ctx);
+    const checkpoint = client.registered.get('foldport_task_checkpoint');
+    const snapshot = { goal: 'Continue QA', stage: 'verify', next: 'Check the report' };
+    await checkpoint.execute('save-checkpoint', { action: 'save', snapshot }, undefined, undefined, ctx);
+    assert.deepEqual(client.entries[0].data, { owner: 'parent-session', snapshot });
+    assert.deepEqual(calls, []);
     const first = Object.freeze({ parentSessionId: 'parent-session', slug: 'reviewer', generation: '1' });
     const sibling = Object.freeze({ ...first, slug: 'second' });
     const rebuilt = Object.freeze({ ...first, generation: '2' });
@@ -90,6 +97,8 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
       send('main', [...client.registered.values()]), send('left', firstTools, first),
       send('right', siblingTools, sibling), send('next', rebuiltTools, rebuilt),
     ]);
+    assert.ok(main.body.tools.some(tool => tool.name === checkpoint.name));
+    for (const review of [left, right, next]) assert.ok(!review.body.tools.some(tool => tool.name === checkpoint.name));
     assert.equal(main.owner, 'parent-session');
     assert.equal(main.profile, 'primary');
     assert.equal(main.headers.get('x-foldport-history-budget-tokens'), null);

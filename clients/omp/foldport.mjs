@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { streamSimple } from '@oh-my-pi/pi-ai';
 import { buildModel } from '@oh-my-pi/pi-catalog/build';
 import { registerHandoff, requestBranch } from './handoff.mjs';
+import { runTaskCheckpoint, taskCheckpointTool } from './task-checkpoint.mjs';
 
 const provider = 'foldport';
 const api = 'foldport-openai-responses'; // A custom stream must not replace the built-in Responses API.
@@ -198,9 +199,9 @@ export function registerFoldport(pi, {
       }
       return response.json();
     },
-    expandTool(owner) {
+    toolName(owner, remote) {
       if (selection?.owner !== owner) return;
-      for (const [name, tool] of selection.tools) if (tool.remote === 'foldport_expand') return name;
+      for (const [name, tool] of selection.tools) if (tool.remote === remote) return name;
     },
   });
 
@@ -385,6 +386,10 @@ export function registerFoldport(pi, {
       if (!isOurModel(ctx.model) || selection?.owner !== owner || selection.tools.get(name) !== entry) {
         throw new Error(`${name} is inactive for this conversation or profile`);
       }
+      if (tool === taskCheckpointTool) {
+        if (ctx.agent?.kind !== 'main') throw new Error('Task checkpoints require the main OMP session');
+        return runTaskCheckpoint(pi, args, signal, ctx, owner);
+      }
       return executeTool(entry.remote, callId, args, signal, owner);
     }));
     registered.set(name, entry);
@@ -458,6 +463,7 @@ export function registerFoldport(pi, {
       if (performance.now() >= entry.nextCheck) await (entry.pending ??= refreshCatalog(entry));
       declarations = entry.tools;
     }
+    if (owner && ctx.agent?.kind === 'main') declarations = [...declarations, taskCheckpointTool];
     if (current === revision) await applyTools(owner, declarations);
   }
   if (routedProviders.size || modelAliases.size) {

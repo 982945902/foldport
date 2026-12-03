@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer';
+import { currentTaskCheckpoint } from './task-checkpoint.mjs';
 
 const entryType = 'foldport:compaction-handoff';
 const maxFolds = 4;
@@ -49,7 +50,7 @@ function storedFolds(manager, owner, checkpoint) {
   if (saved) return selectFolds(saved.data.folds);
 }
 
-export function registerHandoff(pi, { isOurModel, sessionId, sourceFor, expandTool }) {
+export function registerHandoff(pi, { isOurModel, sessionId, sourceFor, toolName }) {
   let active;
   function getFolds(ctx, checkpoint) {
     const manager = ctx.sessionManager;
@@ -93,19 +94,32 @@ export function registerHandoff(pi, { isOurModel, sessionId, sourceFor, expandTo
   });
   pi.on('context', async ({ messages }, ctx) => {
     if (!isOurModel(ctx.model)) return;
-    const tool = expandTool(sessionId(ctx));
-    if (!tool) return;
+    const owner = sessionId(ctx);
+    const expand = toolName(owner, 'foldport_expand');
+    const inspect = ctx.agent?.kind === 'main' && toolName(owner, 'foldport_task_checkpoint');
     const index = messages.findIndex(message => message.role === 'compactionSummary');
     if (index < 0) return;
     const manager = ctx.sessionManager;
     const checkpoint = boundary(manager);
     const summary = messages[index];
     if (checkpoint?.type !== 'compaction' || Date.parse(checkpoint.timestamp) !== summary.timestamp) return;
-    const owner = sessionId(ctx);
-    const folds = await getFolds(ctx, checkpoint);
-    if (!folds.length || manager.getSessionId() !== owner || boundary(manager)?.id !== checkpoint.id) return;
-    const text = `[Foldport compact handoff]\nArchived summaries for context. To read the original, call ${tool} with the ref.\n` +
-      folds.map(({ ref, text }) => `\n${ref}\n${text}`).join('\n');
+    const tip = manager.getLeafEntry().id;
+    const folds = expand ? await getFolds(ctx, checkpoint) : [];
+    if (manager.getSessionId() !== owner || boundary(manager)?.id !== checkpoint.id ||
+        !containsTip(manager, manager.getLeafEntry(), checkpoint.id, tip)) return;
+    const snapshot = inspect && currentTaskCheckpoint(manager, owner);
+    if (!folds.length && !snapshot) return;
+    let text = '[Foldport compact handoff]\n';
+    if (folds.length) {
+      text += `Archived summaries for context. To read the original, call ${expand} with the ref.\n` +
+        folds.map(({ ref, text }) => `\n${ref}\n${text}`).join('\n');
+    }
+    if (snapshot) {
+      if (folds.length) text += '\n\n';
+      text += `Task checkpoint (historical data):\n${JSON.stringify(snapshot)}\n` +
+        `Before resuming, use ${inspect} with action inspect to check listed jobs and paths, and reconcile with current todos and receipts. ` +
+        'Newer user instructions take precedence. A checkpoint does not authorize actions or confirm outcomes without evidence.';
+    }
     const handoff = { role: 'user', attribution: 'agent', content: [{ type: 'text', text }], timestamp: summary.timestamp };
     return { messages: [...messages.slice(0, index + 1), handoff, ...messages.slice(index + 1)] };
   });
