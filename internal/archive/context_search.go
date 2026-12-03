@@ -112,6 +112,22 @@ func (s *Store) SearchContext(ctx context.Context, session, query string, limit 
 	}
 	defer conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
 	now := time.Now().UnixMicro()
+	evidence, err := searchEvidence(ctx, conn, session, query, now, includeJev, nil)
+	if err != nil {
+		return nil, err
+	}
+	seen := newEvidenceSeen(evidence)
+	for _, item := range evidence.hits[:min(limit, len(evidence.hits))] {
+		source := "original"
+		if item.jev {
+			source = "jev"
+		}
+		hits = append(hits, ContextHit{Ref: item.Ref, Source: source, Title: textunit.Prefix(item.title, contextWindow), Snippet: item.Snippet, Tool: "foldport_retrieve", ContextMatch: item.ContextMatch})
+		seen.add(item.Ref, item.Kind)
+	}
+	if len(hits) == limit {
+		return hits, nil
+	}
 	scan := func(statement string, visit func(string, string, string, string) error) error {
 		rows, err := conn.QueryContext(ctx, statement, session, now)
 		if err != nil {
@@ -152,22 +168,15 @@ func (s *Store) SearchContext(ctx context.Context, session, query string, limit 
 		for _, statement := range []string{importedJev, nativeJev} {
 			err = scan(statement, func(ref, body, title, kind string) error {
 				if kind == "tool_parts" {
-					var parts []struct{ Text string }
-					if err := json.Unmarshal([]byte(body), &parts); err != nil {
+					var err error
+					body, err = evidenceToolText(body)
+					if err != nil {
 						return err
 					}
-					var b strings.Builder
-					for i, p := range parts {
-						if i > 0 {
-							b.WriteByte('\n')
-						}
-						b.WriteString(p.Text)
-					}
-					body = b.String()
 				}
 				title = textunit.Prefix(title, contextWindow)
 				text := q.archiveText(body, title)
-				docs = append(docs, &contextDoc{text: text, hit: ContextHit{Ref: ref, Source: "jev", Title: title, Tool: "foldport_retrieve"}})
+				docs = append(docs, &contextDoc{text: text, hit: ContextHit{Ref: ref, Source: "jev", Title: title, Tool: "foldport_retrieve", Snippet: q.preview(body)}})
 				return nil
 			})
 			if err != nil {
@@ -184,15 +193,24 @@ func (s *Store) SearchContext(ctx context.Context, session, query string, limit 
 		return nil, err
 	}
 	shown := make(map[string]bool)
-	for _, d := range ranked[:min(limit, len(ranked))] {
+	for _, d := range ranked {
 		hit := d.hit
+		if !seen.add(hit.Ref, "") {
+			continue
+		}
 		if hit.Source == "summary" {
 			hit.Snippet = q.summarySnippet(hit.Snippet, counts)
 			shown[d.block] = true
+			if hit.OriginalRef == "" {
+				hit.Source = "summary_only"
+			}
 		} else {
-			hit.Snippet = strings.Join(strings.Fields(q.preview(d.text)), " ")
+			hit.Snippet = strings.Join(strings.Fields(hit.Snippet), " ")
 		}
 		hits = append(hits, hit)
+		if len(hits) == limit {
+			return hits, nil
+		}
 	}
 	var originals []contextDoc
 	for _, statement := range []string{contextOriginals, nativeOriginals} {
@@ -223,8 +241,13 @@ func (s *Store) SearchContext(ctx context.Context, session, query string, limit 
 		}
 	}
 	slices.SortStableFunc(originals, func(a, b contextDoc) int { return cmp.Compare(b.literal, a.literal) })
-	for _, d := range originals[:min(limit, len(originals))] {
-		hits = append(hits, d.hit)
+	for _, d := range originals {
+		if seen.add(d.hit.Ref, "") {
+			hits = append(hits, d.hit)
+		}
+		if len(hits) == limit {
+			break
+		}
 	}
 	return hits, nil
 }

@@ -88,6 +88,73 @@ func TestStructuredFoldOfferGrants(t *testing.T) {
 	}
 }
 
+func TestExpiredFoldOfferRequiresMatchingCurrentHistory(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "archive.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	const anchor = "m00002_original"
+	const original = `"an original result from this history"`
+	unit := FoldOffer{First: 2, Past: 3, StartRef: anchor, EndRef: anchor, Body: []byte(original), Separator: []byte(",")}
+	submit := FoldSubmission{Topic: "Result", Summary: "Verified", MessageBytes: 8}
+	for _, tc := range []struct {
+		name, actual, rejection string
+		age                     time.Duration
+		sourceExpired           bool
+	}{
+		{name: "same history", actual: anchor, age: 90 * time.Minute},
+		{name: "changed branch", actual: "m00002_changed", age: 90 * time.Minute, rejection: "branch_changed"},
+		{name: "source expired", actual: anchor, age: 90 * time.Minute, sourceExpired: true, rejection: "expired"},
+		{name: "outside recovery window", actual: anchor, age: 25 * time.Hour, rejection: "expired"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, offers, err := store.SyncFoldOfferIDs(ctx, tc.name, 0, []FoldOffer{unit}, true, 0, 0, nil, FoldOfferTrace{})
+			if err != nil || len(offers) != 1 {
+				t.Fatalf("issue: %v, %v", offers, err)
+			}
+			id := offers[0].ID
+			past := time.Now().Add(-tc.age).UnixMicro()
+			var sourceExpiry any
+			if tc.sourceExpired {
+				sourceExpiry = past
+			}
+			if _, err := store.db.Exec(`UPDATE history_fold_grants SET expires=?,source_expiry=? WHERE session=? AND id=?`, past, sourceExpiry, tc.name, id); err != nil {
+				t.Fatal(err)
+			}
+			if ref, err := store.CommitHistoryOffer(ctx, tc.name, 0, id, submit); ref != "" || !errors.Is(err, ErrStaleOffer) {
+				t.Fatalf("submission without proof = %q, %v", ref, err)
+			}
+			if err := store.CheckFoldOfferBranch(ctx, tc.name, func(position int) (string, error) {
+				if position != 2 {
+					t.Fatalf("proof used wire position %d rather than history position 2", position)
+				}
+				return tc.actual, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			ref, err := store.CommitHistoryOffer(ctx, tc.name, 0, id, submit)
+			if tc.rejection != "" {
+				var rejected *FoldOfferRejection
+				if tc.name == "outside recovery window" && errors.As(err, &rejected) && rejected.Reason == "unknown_offer" {
+					return // The background reaper may have removed the expired grant.
+				}
+				if ref != "" || !errors.As(err, &rejected) || rejected.Reason != tc.rejection {
+					t.Fatalf("submission after proof = %q, %#v", ref, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if entry, err := store.Get(ctx, tc.name, ref); err != nil || entry.Text != "["+original+"]" {
+				t.Fatalf("recovered original = %+v, %v", entry, err)
+			}
+		})
+	}
+}
+
 func TestStructuredFoldOfferSize(t *testing.T) {
 	ctx := context.Background()
 	store, err := Open(filepath.Join(t.TempDir(), "archive.sqlite"))

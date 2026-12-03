@@ -184,7 +184,7 @@ curl -X PATCH 'http://127.0.0.1:18643/_foldport/tickets/1' \
   -d '{"status":"in_progress","note":"Verified failed session and isolated invalid range."}'
 ```
 
-> Archive tickets distinguish missing references, mismatched reference types, and pagination errors: pass `next_offset` verbatim from receipts, use `foldport_retrieve` for regular archives and `foldport_expand` for folded blocks. Compression receipts instruct skipping superseded offers or waiting for fresh offers when history changes.
+> Archive tickets distinguish missing references, mismatched reference types, and pagination errors. Pass `next_offset` verbatim from receipts, use `foldport_retrieve` for regular archives and `foldport_expand` for folded blocks. A matching history projection can renew an expired structured offer for up to 24 hours after expiry while the source is retained. Retry the same ID and summary after the original range has been validated.
 
 ---
 
@@ -298,6 +298,8 @@ curl -G http://127.0.0.1:18643/archive/get \
 ```
 
 - Requires the original session ID and storage group (used for data routing, not public auth).
+- Search excerpts link to their archived evidence. Use `original_ref` when present and `ref` for direct hits. Results marked `source: summary_only` have an available summary and no retained original.
+- **Fold inventory**: Call `foldport_list_folds` in the restored session to list refs and topics without a search query. Pass `next_cursor` as `cursor` to load more. Expand native folds with `foldport_expand`. For imported folds, use `foldport_retrieve` with `original_ref` when available.
 - **Three recall semantics**: HTTP `/archive/get` returns raw text; DAG `retrieve` injects excerpts as reference material; DAG `expand` restores the entire block in place.
 
 ---

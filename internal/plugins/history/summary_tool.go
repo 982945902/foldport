@@ -61,15 +61,15 @@ func registerSummaryTool(h pluginrt.Host, a *scoped.Archive, p folds.Policy, nud
 						r.Error = "Invalid offer ID. Copy the exact case-sensitive ID from the current Foldport offer."
 					case errors.As(err, &rejected):
 						reason, batch = rejected.Reason, rejected.BatchID
-						r.Error = "Offer is no longer active. Wait for a fresh Foldport offer."
+						r.Error = "Offer is no longer active in this conversation. Check the original session and branch, then use an ID for the exact same range."
 						details = s.OfferID
 						switch reason {
 						case "covered":
 							r.Error = "Offer is no longer active because this history was already summarized. Skip this ID."
 						case "expired":
-							r.Error = "Offer is no longer active because it expired. Wait for a fresh Foldport offer."
+							r.Error = "Offer is no longer active because it expired. Keep the summary. If the original range is still in context, return to that branch and retry the same ID after the next model request validates the history. Otherwise, use an offer for the exact range or summarize the newly offered items."
 						case "branch_changed":
-							r.Error = "Offer is no longer active for the current history. Wait for a fresh Foldport offer."
+							r.Error = "Offer is no longer active for the current history. Use an offer from the current branch. Reuse the summary only if it describes the same items."
 						}
 					default:
 						msg := err.Error()
@@ -102,7 +102,7 @@ func registerSummaryTool(h pluginrt.Host, a *scoped.Archive, p folds.Policy, nud
 		Name:        toolresult.SummaryTool,
 		Target:      target,
 		Approval:    "write",
-		Description: fmt.Sprintf("Submit up to %d summaries for short IDs in the current Foldport offers. Include a concise topic (a few words) for each item unless the byte budget is too tight. Use %d–%d UTF-16 units and the byte budget shown for each ID. Each result returns a ref or an error and any ticket ID. Wait for a fresh offer when a submitted ID is no longer active.", archive.MaxFoldOfferBatch, p.MinSummaryChars, p.MaxSummaryChars),
+		Description: fmt.Sprintf("Submit up to %d summaries for short IDs in the current Foldport offers. Include a concise topic (a few words) for each item unless the byte budget is too tight. Use %d–%d UTF-16 units and the byte budget shown for each ID. Each result returns a ref or an error with recovery guidance and any ticket ID.", archive.MaxFoldOfferBatch, p.MinSummaryChars, p.MaxSummaryChars),
 		InputSchema: json.RawMessage(fmt.Sprintf(`{"type":"object","properties":{"summaries":{"type":"array","minItems":1,"maxItems":%d,"items":{"type":"object","properties":{"offer_id":{"type":"string"},"summary":{"type":"string"},"topic":{"type":"string"}},"required":["offer_id","summary"],"additionalProperties":false}}},"required":["summaries"],"additionalProperties":false}`, archive.MaxFoldOfferBatch)),
 	})
 }

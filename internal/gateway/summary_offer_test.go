@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"foldport/internal/gateway"
 	"foldport/internal/plugins"
@@ -193,6 +194,30 @@ func TestSummaryOfferProtocol(t *testing.T) {
 	}
 	if stale := submit(session, id1)[0]; stale.Ref != "" || !strings.Contains(stale.Error, "no longer active") {
 		t.Fatalf("withdrawn offer accepted: %+v", stale)
+	}
+
+	const delayed = "delayed-structured-offer"
+	delayedOffer := offerPattern.FindStringSubmatch(request("/v1/responses", delayed, input))
+	if len(delayedOffer) == 0 {
+		t.Fatal("missing candidate for delayed submission")
+	}
+	delayedID := delayedOffer[1]
+	archiveDB, err := sql.Open("sqlite3", filepath.Join(state, "groups", "default", "archive.sqlite")+"?_busy_timeout=5000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archiveDB.Close()
+	if _, err := archiveDB.Exec(`UPDATE history_fold_grants SET expires=? WHERE session=? AND id=?`, time.Now().Add(-90*time.Minute).UnixMicro(), delayed, delayedID); err != nil {
+		t.Fatal(err)
+	}
+	if stale := submit(delayed, delayedID)[0]; stale.Ref != "" || !strings.Contains(stale.Error, "retry the same ID") {
+		t.Fatalf("expired offer recovery guidance missing: %+v", stale)
+	}
+	if replay := request("/v1/responses", delayed, withoutTool); offerPattern.MatchString(replay) {
+		t.Fatal("recovering the range should not require a new advertised offer")
+	}
+	if recovered := submit(delayed, delayedID)[0]; !strings.HasPrefix(recovered.Ref, "fp_") || recovered.Error != "" {
+		t.Fatalf("same payload did not recover: %+v", recovered)
 	}
 
 	// A subminimum candidate precedes more valid ranges than one call can carry.

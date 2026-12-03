@@ -16,12 +16,13 @@ const contextWindow = 200
 // ContextHit identifies both the search evidence and an actual recovery tool.
 // Imported summaries may have a distinct original ref, such as b3:full.
 type ContextHit struct {
-	Ref         string `json:"ref"`
-	Source      string `json:"source"`
-	Title       string `json:"title"`
-	Snippet     string `json:"snippet"`
-	Tool        string `json:"tool"`
-	OriginalRef string `json:"original_ref,omitempty"`
+	Ref          string `json:"ref"`
+	Source       string `json:"source"`
+	Title        string `json:"title"`
+	Snippet      string `json:"snippet"`
+	Tool         string `json:"tool"`
+	OriginalRef  string `json:"original_ref,omitempty"`
+	ContextMatch bool   `json:"-"`
 }
 
 type contextDoc struct {

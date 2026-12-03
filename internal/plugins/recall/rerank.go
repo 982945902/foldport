@@ -66,14 +66,33 @@ func (rank *reranker) archive(ctx context.Context, store *archive.Store, session
 	return hits[:min(len(hits), limit)], err
 }
 
-func rerankHits[T any](ctx context.Context, rank *reranker, query string, hits []T, snippet func(T) string) ([]T, error) {
-	n := min(len(hits), rankPool)
-	if n < 2 || !rank.enabled(query) {
+func rerankHits[T archive.Hit | archive.ContextHit](ctx context.Context, rank *reranker, query string, hits []T, snippet func(T) string) ([]T, error) {
+	if !rank.enabled(query) {
+		return hits, nil
+	}
+	// These receipts matched using their linked call and interpretation. The
+	// model only sees the receipt text, so preserve the evidence already found.
+	candidates := hits[:min(len(hits), rankPool)]
+	for len(candidates) > 0 {
+		var matched bool
+		switch hit := any(candidates[0]).(type) {
+		case archive.Hit:
+			matched = hit.ContextMatch
+		case archive.ContextHit:
+			matched = hit.ContextMatch
+		}
+		if !matched {
+			break
+		}
+		candidates = candidates[1:]
+	}
+	n := len(candidates)
+	if n < 2 {
 		return hits, nil
 	}
 	passages := make([]string, n)
 	for i := range passages {
-		passages[i] = snippet(hits[i])
+		passages[i] = snippet(candidates[i])
 	}
 	start := time.Now()
 	call, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
@@ -93,11 +112,11 @@ func rerankHits[T any](ctx context.Context, rank *reranker, query string, hits [
 	}
 	pool := make([]scoredHit, n)
 	for i, score := range scores {
-		pool[i] = scoredHit{hits[i], score}
+		pool[i] = scoredHit{candidates[i], score}
 	}
 	slices.SortStableFunc(pool, func(a, b scoredHit) int { return cmp.Compare(b.score, a.score) })
 	for i, item := range pool {
-		hits[i] = item.hit
+		candidates[i] = item.hit
 	}
 	return hits, nil
 }

@@ -34,6 +34,12 @@ const (
 
 var foldGrantDiagnosticMicros = strconv.FormatInt(foldGrantDiagnosticTTL.Microseconds(), 10)
 
+// An expired grant can regain its short submission window only while its
+// source is retained and a new projection proves the same history range.
+var checkableFoldGrants = ` FROM history_fold_grants WHERE session=?1 AND reason='' AND (
+    expires>?2 OR (expires>?2 - ` + foldGrantDiagnosticMicros + ` AND body IS NOT NULL
+    AND (source_expiry IS NULL OR source_expiry>?2)))`
+
 // A request's ID also identifies the batch it issues. It is never derived from conversation data.
 type FoldOfferTrace struct {
 	RequestID, Profile, Group string
@@ -55,13 +61,13 @@ func (trace FoldOfferTrace) issued(ctx context.Context, session string, offers [
 // Archive calls it in ascending position order for a single projection.
 type FoldOfferProof func(past int) (string, error)
 
-// CheckFoldOfferBranch invalidates only grants whose original range no longer matches.
+// CheckFoldOfferBranch reconciles grants against the current history, renewing expired matching ranges.
 func (s *Store) CheckFoldOfferBranch(ctx context.Context, session string, proof FoldOfferProof) error {
 	if proof == nil {
 		return nil
 	}
 	var pending bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM history_fold_grants WHERE session=? AND expires>? AND reason='')`,
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1`+checkableFoldGrants+`)`,
 		session, time.Now().UnixMicro()).Scan(&pending)
 	if err != nil || !pending {
 		return err
@@ -83,17 +89,18 @@ func checkFoldOfferBranch(ctx context.Context, tx *sql.Tx, session string, proof
 	}
 	// The end ref encodes a history-relative position. The saved past is a wire
 	// position from issuance, so inserting or removing instructions can shift it.
-	rows, err := tx.QueryContext(ctx, `SELECT id,end_ref,CAST(substr(end_ref,2,instr(end_ref,'_')-2) AS INTEGER) AS position
-	    FROM history_fold_grants WHERE session=? AND expires>? AND reason='' ORDER BY position`, session, now)
+	rows, err := tx.QueryContext(ctx, `SELECT id,end_ref,CAST(substr(end_ref,2,instr(end_ref,'_')-2) AS INTEGER) AS position,expires`+
+		checkableFoldGrants+` ORDER BY position`, session, now)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	var invalid []string
+	var invalid, expired []string
 	for rows.Next() {
 		var id, end string
 		var past int
-		if err := rows.Scan(&id, &end, &past); err != nil {
+		var expires int64
+		if err := rows.Scan(&id, &end, &past, &expires); err != nil {
 			return err
 		}
 		actual, err := proof(past)
@@ -102,10 +109,21 @@ func checkFoldOfferBranch(ctx context.Context, tx *sql.Tx, session string, proof
 		}
 		if actual != end {
 			invalid = append(invalid, id)
+		} else if expires <= now {
+			expired = append(expired, id)
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, id := range expired {
+		expires := now + foldGrantTTL.Microseconds()
+		if _, err := tx.ExecContext(ctx, `UPDATE history_fold_grants SET expires=min(?,coalesce(source_expiry,?)) WHERE session=? AND id=?`, expires, expires, session, id); err != nil {
+			return err
+		}
 	}
 	for _, id := range invalid {
 		if _, err := tx.ExecContext(ctx, `UPDATE history_fold_grants SET body=NULL,reason='branch_changed' WHERE session=? AND id=?`, session, id); err != nil {
@@ -187,7 +205,7 @@ func publishFoldOfferIDs(ctx context.Context, tx *sql.Tx, session string, hints 
 var ErrInvalidOffer = errors.New("invalid history offer ID")
 
 // ErrStaleOffer indicates that the submitted span is no longer authorized.
-var ErrStaleOffer = errors.New("history offer is stale or unavailable; wait for a fresh history offer")
+var ErrStaleOffer = errors.New("history offer is stale or unavailable; use an offer from this conversation for the exact range")
 
 // FoldOfferRejection holds diagnostic metadata without including the source or summary.
 type FoldOfferRejection struct {
@@ -227,11 +245,11 @@ func (s *Store) CommitHistoryOffer(ctx context.Context, session string, ttl time
 	if err != nil {
 		return "", err
 	}
-	if expires <= now.UnixMicro() {
-		return "", &FoldOfferRejection{Reason: "expired", BatchID: batch}
-	}
 	if reason != "" {
 		return "", &FoldOfferRejection{Reason: reason, BatchID: batch}
+	}
+	if expires <= now.UnixMicro() {
+		return "", &FoldOfferRejection{Reason: "expired", BatchID: batch}
 	}
 	var ref, topic, summary string
 	err = tx.QueryRowContext(ctx, `SELECT s.ref,s.topic,s.summary FROM history_summaries s

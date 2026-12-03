@@ -52,7 +52,7 @@ func (p Policy) excludes(tool string) bool {
 		}
 	}
 	switch strings.TrimPrefix(strings.TrimPrefix(name, "mcp__bili__"), "mcp__foldport__") {
-	case "compress", "decompress", "search_context", "acp_status", "acp_cache", "acp_retire", "acp_restore", "acp_rewrite", "acp_rule", "acp_retrieve", "acp_read_original_image", "absorb", "foldport_search", "foldport_retrieve", "foldport_expand", "foldport_submit_ticket", "foldport_submit_request":
+	case "compress", "decompress", "search_context", "acp_status", "acp_cache", "acp_retire", "acp_restore", "acp_rewrite", "acp_rule", "acp_retrieve", "acp_read_original_image", "absorb", "foldport_search", "foldport_list_folds", "foldport_retrieve", "foldport_expand", "foldport_submit_ticket", "foldport_submit_request":
 		return true
 	}
 	return false

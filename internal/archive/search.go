@@ -97,7 +97,21 @@ func (s *Store) SearchOmitting(ctx context.Context, session, query string, limit
 	for _, term := range terms {
 		args = append(args, term, searchAnchor(term))
 	}
-	args = append(args, session, time.Now().UnixMicro())
+	now := time.Now().UnixMicro()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	if _, err = conn.ExecContext(ctx, "BEGIN DEFERRED"); err != nil {
+		return nil, err
+	}
+	defer conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+	evidence, err := searchEvidence(ctx, conn, session, query, now, true, omit)
+	if err != nil {
+		return nil, err
+	}
+	args = append(args, session, now)
 	var exclusion string
 	if len(omit) > 0 {
 		exclusion = " AND ref NOT IN (?" + strings.Repeat(",?", len(omit)-1) + ")"
@@ -105,7 +119,7 @@ func (s *Store) SearchOmitting(ctx context.Context, session, query string, limit
 			args = append(args, ref)
 		}
 	}
-	args = append(args, strings.Join(terms, " "), limit)
+	args = append(args, strings.Join(terms, " "), now)
 
 	// An indexed anchor is only a candidate: verify the entire literal against
 	// its original spelling and punctuation. Keep only row IDs, needles and
@@ -113,7 +127,8 @@ func (s *Store) SearchOmitting(ctx context.Context, session, query string, limit
 	q := `WITH terms AS (
     SELECT DISTINCT lower(column1) AS needle, column2 AS anchor FROM (VALUES (?,?)` + strings.Repeat(",(?,?)", len(terms)-1) + `)
 ), visible AS NOT MATERIALIZED (
-    SELECT id, body FROM archive_entries WHERE session=? AND (expires IS NULL OR expires>?) AND ` + searchableKind + exclusion + `
+    SELECT id, body FROM archive_entries WHERE session=? AND (expires IS NULL OR expires>?) AND ` + searchableKind + `
+    AND kind NOT IN ('bili-block-members','bili-block-record','bili-ccr-title','bili-media-links')` + exclusion + `
 ), positions(id, needle, pos) AS MATERIALIZED (
     SELECT v.id, t.needle, instr(lower(v.body), t.needle)
     FROM terms t CROSS JOIN archive_words w CROSS JOIN visible v
@@ -128,23 +143,40 @@ func (s *Store) SearchOmitting(ctx context.Context, session, query string, limit
            min(pos) AS first_pos, max(pos)-min(pos) AS spread FROM matches GROUP BY id
 ), candidates AS (
     SELECT e.ref, e.kind, e.body, s.*,
+           coalesce(o.ref,'') AS original_ref,
+           CASE WHEN e.kind<>'bili-summary' THEN '' WHEN o.ref IS NULL THEN 'summary_only' ELSE 'summary' END AS source,
            CASE WHEN coverage>1 THEN instr(lower(e.body), lower(?)) ELSE 0 END AS phrase_pos
     FROM scores s JOIN archive_entries e ON e.id=s.id
+    LEFT JOIN archive_entries o ON e.kind='bili-summary' AND o.session=e.session AND o.ref=e.ref||':full'
+    AND o.kind IN ('bili-original','bili-reconstructed') AND (o.expires IS NULL OR o.expires>?)
 )
-SELECT ref, kind, substr(body, max(1, coalesce(nullif(phrase_pos, 0), first_pos)-48), 192)
-FROM candidates ORDER BY coverage DESC, (phrase_pos>0) DESC, rarity DESC, spread, length(CAST(body AS BLOB)), id DESC LIMIT ?`
-	rows, err := s.db.QueryContext(ctx, q, args...)
+SELECT ref, kind, source, original_ref, substr(body, max(1, coalesce(nullif(phrase_pos, 0), first_pos)-48), 192)
+FROM candidates ORDER BY coverage DESC, (phrase_pos>0) DESC, rarity DESC, spread, length(CAST(body AS BLOB)), id DESC`
+	hits := make([]Hit, 0, limit)
+	seen := newEvidenceSeen(evidence)
+	for _, ref := range omit {
+		seen.add(ref, "")
+	}
+	for _, item := range evidence.hits[:min(limit, len(evidence.hits))] {
+		hits = append(hits, item.Hit)
+		seen.add(item.Ref, item.Kind)
+	}
+	if len(hits) == limit {
+		return hits, nil
+	}
+	rows, err := conn.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	hits := make([]Hit, 0)
-	for rows.Next() {
+	for len(hits) < limit && rows.Next() {
 		var hit Hit
-		if err := rows.Scan(&hit.Ref, &hit.Kind, &hit.Snippet); err != nil {
+		if err := rows.Scan(&hit.Ref, &hit.Kind, &hit.Source, &hit.OriginalRef, &hit.Snippet); err != nil {
 			return nil, err
 		}
-		hits = append(hits, hit)
+		if seen.add(hit.Ref, hit.Kind) {
+			hits = append(hits, hit)
+		}
 	}
 	return hits, rows.Err()
 }
