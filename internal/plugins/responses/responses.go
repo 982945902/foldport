@@ -132,7 +132,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		body = f.Body
-		offers = f.HistoryOffers
+		offers = f.HistoryOffers || f.StableHistoryTool
 	}
 	if ctx.Err() != nil {
 		return

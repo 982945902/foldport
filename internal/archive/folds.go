@@ -19,6 +19,11 @@ CREATE TABLE IF NOT EXISTS history_offers (
     expires INTEGER, PRIMARY KEY(session,first), UNIQUE(session,start_ref), UNIQUE(session,end_ref)
 );
 CREATE INDEX IF NOT EXISTS history_offer_expiry ON history_offers(expires) WHERE expires IS NOT NULL;
+CREATE TABLE IF NOT EXISTS history_offer_notices (
+    session TEXT NOT NULL, profile TEXT NOT NULL, body BLOB NOT NULL, expires INTEGER,
+    PRIMARY KEY(session,profile)
+);
+CREATE INDEX IF NOT EXISTS history_offer_notice_expiry ON history_offer_notices(expires) WHERE expires IS NOT NULL;
 CREATE TABLE IF NOT EXISTS history_summaries (
     session TEXT NOT NULL, ref TEXT NOT NULL, topic TEXT NOT NULL, summary TEXT NOT NULL,
     start_ref TEXT NOT NULL, end_ref TEXT NOT NULL,

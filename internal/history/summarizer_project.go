@@ -2,8 +2,10 @@ package history
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"log"
+	"log/slog"
 	"slices"
 	"time"
 
@@ -14,7 +16,9 @@ import (
 func (s *Summarizer) Project(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, p Policy) (projected []byte, started bool, err error) {
 	owner := summaryOwner{store, session}
 	tokenTrigger := p.TokenTrigger && p.window > 0
-	if !tokenTrigger && len(body) < p.TriggerBytes && s.ready(owner, false) == nil {
+	now := time.Now()
+	ready := s.ready(owner, now)
+	if !tokenTrigger && len(body) < p.TriggerBytes && ready[0] == nil {
 		stored, err := store.HasFoldHistory(ctx, session)
 		if err != nil || !stored {
 			return body, false, err
@@ -47,42 +51,80 @@ func (s *Summarizer) Project(ctx context.Context, store *archive.Store, session 
 	}
 	available := selectUnfolded(units, views)
 
-	if ready := s.ready(owner, true); ready != nil {
-		for _, part := range ready.parts {
-			first, past := pendingRange(available, part)
-			if past <= first {
-				continue
+	var tokens int
+	if s.cfg.BatchApply && ready[0] != nil {
+		tokens = tokensForView(body, items, views)
+	}
+	pendingSavings := 0
+	if ready[0] != nil {
+		batch, remaining := matchReadySummaries(available, body, items, ready)
+		available = remaining
+		reason := s.applyReason(ready[0], now, p, items, tokens)
+		if len(batch.folds) == 0 || reason != "" {
+			if len(batch.folds) != 0 {
+				if err := batch.publish(ctx, store, session, ttl); err != nil {
+					log.Printf("history summarizer %s: summary batch publication failed: %v", s.cfg.Model, err)
+					return replaceHistoryViews(ctx, body, items, views), false, ctx.Err()
+				}
+				views = append(views, batch.folds...)
+				slices.SortFunc(views, func(a, b archive.FoldView) int { return cmp.Compare(a.First, b.First) })
+				slog.InfoContext(ctx, "foldport history summary batch committed", "session", session, "request_id", p.offerTrace.RequestID,
+					"profile", p.offerTrace.Profile, "group", p.offerTrace.Group, "reason", reason, "folds", len(batch.folds), "estimated_saved_tokens", batch.savedTokens)
 			}
-			view, err := publishSummary(ctx, store, session, ttl, available[first:past], part)
-			if err != nil {
-				log.Printf("history summarizer %s: summary publication failed: %v", s.cfg.Model, err)
-				continue
-			}
-			position, _ := slices.BinarySearchFunc(views, view.First, func(v archive.FoldView, first int) int { return v.First - first })
-			views = slices.Insert(views, position, view)
-			available = slices.Delete(available, first, past)
+			s.consume(owner, ready, now)
+			ready = summaryReady{}
+		} else {
+			pendingSavings = batch.savedTokens
 		}
 	}
 	projected = replaceHistoryViews(ctx, body, items, views)
+	if ready[1] != nil {
+		return projected, false, nil
+	}
 	if tokenTrigger {
 		target := s.cfg.AutoTargetTokens
 		if target == 0 {
 			target = p.window / 2
 		}
 		target = max(8192, target)
-		overage := textTokens(projected) - target
+		overage := textTokens(projected) - pendingSavings - target
 		if target < p.window && overage >= minAutoSavings {
 			inputs, savings := summaryInputs(body, items, available, p.BlockBytes, s.cfg.MaxInputBytes, s.cfg.MaxOutputTokens, overage)
 			if savings >= minAutoSavings {
-				started = s.start(owner, inputs, p)
+				started = s.start(owner, inputs, p, ready)
 			}
 		}
 	} else if len(projected) >= p.TriggerBytes {
 		if span := nextSummaryRange(available, items, p.BlockBytes, s.cfg.MaxInputBytes); len(span) != 0 {
-			started = s.start(owner, []summaryInput{summarySource(body, items, span)}, p)
+			started = s.start(owner, []summaryInput{summarySource(body, items, span)}, p, ready)
 		}
 	}
 	return projected, started, nil
+}
+
+func (s *Summarizer) applyReason(oldest *summaryBatch, now time.Time, p Policy, items []item, tokens int) string {
+	age := now.Sub(oldest.readyAt)
+	switch {
+	case !s.cfg.BatchApply:
+		return "immediate"
+	case oldest.boundary != p.compactionBoundary:
+		return "compaction"
+	case p.window > 0 && tokens >= p.window*summaryPressure/100:
+		return "pressure"
+	case age >= summaryMaxDelay:
+		return "deadline"
+	case age < summaryBatchAge:
+		return ""
+	}
+	for i := len(items) - 1; i >= 0; i-- {
+		if items[i].kind != "instruction" {
+			if items[i].user {
+				return "turn_boundary"
+			}
+			break
+		}
+	}
+	return ""
 }
 
 func pendingRange(units []archive.FoldOffer, job summaryPart) (int, int) {
@@ -103,22 +145,50 @@ func pendingRange(units []archive.FoldOffer, job summaryPart) (int, int) {
 	return 0, 0
 }
 
-func publishSummary(ctx context.Context, store *archive.Store, session string, ttl time.Duration, units []archive.FoldOffer, job summaryPart) (archive.FoldView, error) {
-	v := archive.FoldView{First: units[0].First, Past: units[len(units)-1].Past, Summary: job.summary}
-	// Stage only the exact span this result will replace. SyncFoldOffers may
-	// reuse its input slice for the outstanding offers it returns.
-	if _, _, err := store.SyncFoldOffers(ctx, session, ttl, slices.Clone(units), true, 0); err != nil {
-		return v, err
+type summaryProjection struct {
+	staged      []archive.FoldOffer
+	submissions []archive.FoldSubmission
+	folds       []archive.FoldView
+	savedTokens int
+}
+
+func matchReadySummaries(available []archive.FoldOffer, body []byte, items []item, ready summaryReady) (summaryProjection, []archive.FoldOffer) {
+	var projection summaryProjection
+	for _, batch := range ready {
+		if batch == nil {
+			break
+		}
+		for _, part := range batch.parts {
+			first, past := pendingRange(available, part)
+			if past <= first {
+				continue
+			}
+			span := available[first:past]
+			view := archive.FoldView{First: span[0].First, Past: span[len(span)-1].Past, Summary: part.summary}
+			message := authoredMessage(exampleRef, "", part.summary)
+			projection.savedTokens += (tokenWeight(body[items[view.First].start:items[view.Past-1].end]) - tokenWeight(message)) / 4
+			projection.staged = append(projection.staged, span...)
+			projection.submissions = append(projection.submissions, archive.FoldSubmission{StartRef: part.start, EndRef: part.end, Summary: part.summary, MessageBytes: len(message)})
+			projection.folds = append(projection.folds, view)
+			available = slices.Delete(available, first, past)
+		}
 	}
-	refs, err := store.CommitHistoryFolds(ctx, session, ttl, []archive.FoldSubmission{{
-		StartRef: job.start, EndRef: job.end, Summary: job.summary,
-		MessageBytes: len(authoredMessage(exampleRef, "", job.summary)),
-	}})
+	return projection, available
+}
+
+func (p summaryProjection) publish(ctx context.Context, store *archive.Store, session string, ttl time.Duration) error {
+	// Stage every selected span, then commit the summaries in one transaction.
+	if _, _, err := store.SyncFoldOffers(ctx, session, ttl, p.staged, true, 0); err != nil {
+		return err
+	}
+	refs, err := store.CommitHistoryFolds(ctx, session, ttl, p.submissions)
 	if err != nil {
-		return v, err
+		return err
 	}
-	v.Ref = refs[0]
-	return v, nil
+	for i, ref := range refs {
+		p.folds[i].Ref = ref
+	}
+	return nil
 }
 
 func summarySource(body []byte, items []item, units []archive.FoldOffer) summaryInput {

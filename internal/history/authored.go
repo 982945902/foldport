@@ -359,7 +359,7 @@ func projectAuthored(ctx context.Context, store *archive.Store, session string, 
 	if err != nil {
 		return nil, err
 	}
-	return renderAuthored(ctx, body, items, views, offers, tool, p, structured, offered)
+	return renderAuthored(ctx, body, items, views, offers, tool, p, structured, offered, offerNoticeReplay{})
 }
 
 var summaryEnvelopeBytes = len(authoredMessage(exampleRef, "", ""))
@@ -376,8 +376,8 @@ func syncAuthoredOffers(ctx context.Context, store *archive.Store, session strin
 	return store.SyncFoldOffers(ctx, session, ttl, groups, advertise, gate)
 }
 
-func renderAuthored(ctx context.Context, body []byte, items []item, views []archive.FoldView, offers []archive.FoldOffer, tool string, p Policy, structured bool, offered *bool) ([]byte, error) {
-	if len(offers) == 0 && len(views) == 0 {
+func renderAuthored(ctx context.Context, body []byte, items []item, views []archive.FoldView, offers []archive.FoldOffer, tool string, p Policy, structured bool, offered *bool, replay offerNoticeReplay) ([]byte, error) {
+	if len(offers) == 0 && len(views) == 0 && len(replay.notices) == 0 {
 		return body, nil
 	}
 	var out bytes.Buffer
@@ -385,13 +385,25 @@ func renderAuthored(ctx context.Context, body []byte, items []item, views []arch
 	trace := promptstats.From(ctx)
 	j, last, removed := 0, 0, 0
 	edits := summaryReplayEdits(body, items, views)
+	notices := replay.notices
 	writeThrough := func(end int) {
-		for len(edits) > 0 && edits[0].end <= end {
-			edit := edits[0]
-			out.Write(body[last:edit.start])
-			out.Write(edit.arguments)
-			last = edit.end
-			edits = edits[1:]
+		for {
+			if len(notices) > 0 && notices[0].offset <= end && (len(edits) == 0 || notices[0].offset <= edits[0].start) {
+				at := notices[0].offset
+				out.Write(body[last:at])
+				out.WriteByte(',')
+				out.Write(notices[0].Message)
+				last = at
+				notices = notices[1:]
+			} else if len(edits) > 0 && edits[0].end <= end {
+				edit := edits[0]
+				out.Write(body[last:edit.start])
+				out.Write(edit.arguments)
+				last = edit.end
+				edits = edits[1:]
+			} else {
+				break
+			}
 		}
 		out.Write(body[last:end])
 		last = end
@@ -416,6 +428,9 @@ func renderAuthored(ctx context.Context, body []byte, items []item, views []arch
 		if hint.Len() == 0 {
 			if structured {
 				fmt.Fprintf(&hint, "Use %s to summarize consumed history. Submit {\"summaries\":[{\"offer_id\":\"<offered ID>\",\"topic\":\"short title\",\"summary\":\"…\"}]}. Submit up to %d IDs from this list, with %d–%d UTF-16 units per summary. Include a concise topic (a few words) for each item; omit topic only when the byte budget is too tight. Each byte budget covers JSON-escaped summary and topic together (including the topic newline). Preserve decisions, evidence, and outstanding work. Item numbers locate the source.\n", tool, archive.MaxFoldOfferBatch, p.MinSummaryChars, p.MaxSummaryChars)
+				if replay.anchor != nil {
+					hint.WriteString("Use this list only when it is the last input item. Retry an older ID only as instructed by the tool.\n")
+				}
 			} else {
 				fmt.Fprintf(&hint, "Use %s for consumed history. Copy the full start and end refs from the same offered line, including their hash suffixes. Submit one batched content string with a '<start-ref>–<end-ref> optional topic' header and a newline before each summary. Each line is a separate contiguous range; submit separate summaries for separate lines. Item numbers are only for locating the source. Preserve decisions, evidence, and outstanding work. Write at least %d UTF-16 units of summary across the batch and at most %d per summary.\n", tool, p.MinSummaryChars, p.MaxSummaryChars)
 			}
@@ -436,12 +451,25 @@ func renderAuthored(ctx context.Context, body []byte, items []item, views []arch
 		// historical message bytes and the adjacency of tool pairs stay intact.
 		at := items[len(items)-1].end
 		writeThrough(at)
-		out.WriteByte(',')
 		msg, _ := json.Marshal(struct {
 			Role    string `json:"role"`
 			Content string `json:"content"`
 		}{"developer", hint.String()})
-		out.Write(msg)
+		if structured && replay.anchor != nil {
+			var previous offerNotice
+			if n := len(replay.notices); n > 0 {
+				previous = replay.notices[n-1]
+			}
+			if previous.offset == at && bytes.Equal(previous.Message, msg) {
+				msg = nil
+			} else if err := replay.remember(ctx, len(items), msg); err != nil {
+				return nil, err
+			}
+		}
+		if msg != nil {
+			out.WriteByte(',')
+			out.Write(msg)
+		}
 		if structured && offered != nil {
 			*offered = true
 		}

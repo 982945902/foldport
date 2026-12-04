@@ -22,6 +22,7 @@ type SummarizerConfig struct {
 	MaxInputBytes    int  `json:"max_input_bytes,omitempty"`
 	MaxOutputTokens  int  `json:"max_output_tokens,omitempty"`
 	AutoTargetTokens int  `json:"auto_target_tokens,omitempty"`
+	BatchApply       bool `json:"batch_apply,omitempty"`
 }
 
 const (
@@ -31,6 +32,9 @@ const (
 	summaryCooldown    = time.Minute
 	autoFoldCooldown   = 10 * time.Minute
 	autoFoldBatchSize  = 4
+	summaryBatchAge    = time.Minute
+	summaryMaxDelay    = 3 * time.Minute
+	summaryPressure    = 85 // percent of the effective context window
 )
 
 type summaryOwner struct {
@@ -48,10 +52,26 @@ type summaryPart struct {
 	summary    string
 }
 
-type summaryJob struct {
+type summaryBatch struct {
 	parts    []summaryPart
-	until    time.Time // zero while in flight
+	readyAt  time.Time
+	boundary string
 	cooldown time.Duration
+}
+
+// One batch can wait while a second is generated. Both are published together.
+type summaryReady [2]*summaryBatch
+
+type summaryJob struct {
+	ready   summaryReady
+	running bool
+	retryAt time.Time
+}
+
+func (j *summaryJob) expire(now time.Time) {
+	for j.ready[0] != nil && now.Sub(j.ready[0].readyAt) >= summaryLifetime {
+		j.ready[0], j.ready[1] = j.ready[1], nil
+	}
 }
 
 // Summarizer holds bounded, per-generation background work. Only the request
@@ -100,33 +120,34 @@ func (s *Summarizer) Close() error {
 	return nil
 }
 
-func (s *Summarizer) ready(owner summaryOwner, consume bool) *summaryJob {
+func (s *Summarizer) ready(owner summaryOwner, now time.Time) summaryReady {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	job := s.jobs[owner]
-	if job == nil || job.until.IsZero() {
-		return nil
+	if job := s.jobs[owner]; job != nil {
+		job.expire(now)
+		return job.ready
 	}
-	if !time.Now().Before(job.until) {
-		delete(s.jobs, owner)
-		return nil
-	}
-	if len(job.parts) == 0 { // request failed; keep its per-session cooldown
-		return nil
-	}
-	if consume {
-		if job.cooldown > 0 {
-			s.jobs[owner] = &summaryJob{until: time.Now().Add(job.cooldown)}
-		} else {
-			delete(s.jobs, owner)
+	return summaryReady{}
+}
+
+func (s *Summarizer) consume(owner summaryOwner, ready summaryReady, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if job := s.jobs[owner]; job != nil {
+		for _, batch := range ready {
+			if batch != nil && job.ready[0] == batch {
+				job.ready[0], job.ready[1] = job.ready[1], nil
+				if retryAt := now.Add(batch.cooldown); retryAt.After(job.retryAt) {
+					job.retryAt = retryAt
+				}
+			}
 		}
 	}
-	return job
 }
 
 // No backlog of copied requests. When the worker limit is reached, the next
 // eligible request can try again without waiting for an unrelated session.
-func (s *Summarizer) start(owner summaryOwner, inputs []summaryInput, p Policy) bool {
+func (s *Summarizer) start(owner summaryOwner, inputs []summaryInput, p Policy, ready summaryReady) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ctx.Err() != nil || s.active >= summaryParallelism {
@@ -134,15 +155,22 @@ func (s *Summarizer) start(owner summaryOwner, inputs []summaryInput, p Policy) 
 	}
 	now := time.Now()
 	for key, job := range s.jobs {
-		if !job.until.IsZero() && !now.Before(job.until) {
+		job.expire(now)
+		if !job.running && job.ready[0] == nil && !now.Before(job.retryAt) {
 			delete(s.jobs, key)
 		}
 	}
-	if s.jobs[owner] != nil || len(s.jobs) >= summarySlots {
+	job := s.jobs[owner]
+	if job == nil {
+		if ready[0] != nil || len(s.jobs) >= summarySlots {
+			return false
+		}
+		job = &summaryJob{}
+		s.jobs[owner] = job
+	} else if job.running || now.Before(job.retryAt) || job.ready != ready || job.ready[1] != nil || (!s.cfg.BatchApply && job.ready[0] != nil) {
 		return false
 	}
-	job := &summaryJob{}
-	s.jobs[owner] = job
+	job.running = true
 	s.active++
 	s.wg.Add(1)
 	for i := range inputs {
@@ -190,12 +218,18 @@ func (s *Summarizer) generate(job *summaryJob, inputs []summaryInput, p Policy) 
 	} else if len(parts) == 0 {
 		cooldown = summaryCooldown
 	}
-	lifetime := summaryLifetime
-	if len(parts) == 0 {
-		lifetime = cooldown
-	}
 	s.mu.Lock()
-	job.parts, job.until, job.cooldown = parts, time.Now().Add(lifetime), cooldown
+	now := time.Now()
+	if len(parts) != 0 {
+		i := 0
+		if job.ready[0] != nil {
+			i = 1
+		}
+		job.ready[i] = &summaryBatch{parts: parts, readyAt: now, boundary: p.compactionBoundary, cooldown: cooldown}
+	} else {
+		job.retryAt = now.Add(cooldown)
+	}
+	job.running = false
 	s.active--
 	s.mu.Unlock()
 }

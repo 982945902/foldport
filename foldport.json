@@ -50,7 +50,7 @@
         {"use": "proxy"},
         {"use": "responses"},
         {"use": "archive", "config": {"retention": "0s"}},
-        {"use": "history", "config": {"author": "model", "token_trigger": true, "keep_recent": 3}},
+        {"use": "history", "config": {"author": "model", "token_trigger": true, "keep_recent": 3, "replay_offer_notices": true}},
         {"use": "search"},
         {"use": "search_rerank", "config": {"model_ref": "jev"}},
         {"use": "retrieve"},
@@ -80,7 +80,7 @@
         {"use": "archive", "config": {"retention": "0s"}},
         {"use": "history", "config": {
           "author": "model", "token_trigger": true, "keep_recent": 32, "block_bytes": 8192,
-          "summarizer": {"model_ref": "summary", "disable_thinking": true}
+          "summarizer": {"model_ref": "summary", "disable_thinking": true, "batch_apply": true}
         }},
         {"use": "search"},
         {"use": "search_rerank", "config": {"model_ref": "jev"}},

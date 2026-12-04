@@ -11,6 +11,7 @@ import (
 	"foldport/internal/archive"
 	"foldport/internal/frame"
 	folds "foldport/internal/history"
+	"foldport/internal/ompwire"
 	"foldport/internal/pluginrt"
 	"foldport/internal/scoped"
 	"foldport/internal/toolresult"
@@ -43,6 +44,9 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 	var nudges folds.Nudges
 	canRecover := h.Service("archive.expand") != nil || h.Service("archive.retrieve") != nil
 	if cfg.Summarizer != nil {
+		if p.ReplayOfferNotices {
+			return errors.New("replay_offer_notices is only available for submitted summaries")
+		}
 		if p.Author != "model" || !canRecover {
 			return errors.New("independent history summarization requires author=model and archive recovery")
 		}
@@ -68,6 +72,11 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 				window = f.HistoryBudget
 			}
 			policy := p.WithWindow(window, &nudges).WithOfferTrace(archive.FoldOfferTrace{RequestID: c.RequestID, Profile: c.Profile, Group: c.Group})
+			if p.ReplayOfferNotices || summarizer != nil {
+				branch, _ := ompwire.HandoffBranch(c.Header, c.Session)
+				policy = policy.WithCompactionBoundary(branch.Boundary)
+			}
+			f.StableHistoryTool = p.ReplayOfferNotices
 			var body []byte
 			var started bool
 			if summarizer == nil {

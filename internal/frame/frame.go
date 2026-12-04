@@ -15,15 +15,16 @@ type key struct{}
 
 // Body writers run in graph order. Original is the envelope after transport sidebands are stripped.
 type Frame struct {
-	Original      []byte
-	Body          []byte
-	ContextTokens int
-	HistoryBudget int // optional trigger window below the model context window
-	PreserveTools bool
-	HistoryOffers bool // the projection appended a structured history offer
-	Header        http.Header
-	Recover       func(context.Context, error) bool
-	cleanup       []func()
+	Original          []byte
+	Body              []byte
+	ContextTokens     int
+	HistoryBudget     int // optional trigger window below the model context window
+	PreserveTools     bool
+	HistoryOffers     bool // the projection appended a structured history offer
+	StableHistoryTool bool // keep the structured declaration across offer transitions
+	Header            http.Header
+	Recover           func(context.Context, error) bool
+	cleanup           []func()
 }
 
 func Attach(call *pluginrt.Call, body []byte, tokens int) *Frame {

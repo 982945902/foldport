@@ -1,0 +1,175 @@
+package gateway_test
+
+import (
+	"bytes"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"foldport/internal/gateway"
+	"foldport/internal/plugins"
+)
+
+func TestMigratedOffersKeepTheForwardedPrefix(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write(body)
+	}))
+	defer upstream.Close()
+	state := t.TempDir()
+	config := filepath.Join(state, "config.json")
+	data := fmt.Sprintf(`{"upstream":%q,"default_profile":"migrated","profiles":{"migrated":{
+	  "plugins":[{"use":"responses","config":{"context_tokens":32000}},{"use":"archive","config":{"retention":"0s"}},{"use":"retrieve"},{"use":"history","config":{"author":"model","token_trigger":true,"keep_recent":3,"replay_offer_notices":true}},{"use":"mcp"}],
+	  "workflows":{"manual":{"nodes":[{"id":"fold","op":"history.project"}],"output":"fold"}},
+	  "routes":{"POST /v1/responses":{"endpoint":"responses","workflow":"manual"},"POST /mcp":{"endpoint":"mcp"}}
+	}}}`, upstream.URL)
+	if err := os.WriteFile(config, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	open := func() *gateway.Server {
+		t.Helper()
+		srv, err := gateway.Open(config, state, plugins.Registry())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return srv
+	}
+	srv := open()
+	defer func() { srv.Close() }()
+	const owner = "migrated-offer-owner"
+	post := func(path, session, boundary string, data []byte) []byte {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, "http://localhost"+path, bytes.NewReader(data))
+		r.Header.Set("X-Foldport-Session", session)
+		r.Header.Set("X-Foldport-Omp-Tip", "tip")
+		if boundary != "" {
+			r.Header.Set("X-Foldport-Omp-Boundary", boundary)
+		}
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: HTTP %d: %s", path, w.Code, w.Body)
+		}
+		return w.Body.Bytes()
+	}
+	const tool = `{"type":"function","name":"foldport_submit_summary","description":"Foldport history offers"}`
+	const legacy = `{"type":"function","name":"compress","description":"Foldport legacy compression"}`
+	type wire struct{ Input []json.RawMessage }
+	project := func(session, boundary, choice string, input []string) wire {
+		t.Helper()
+		body := fmt.Appendf(nil, `{"model":"fixture","tools":[%s,%s],"tool_choice":%q,"input":[%s]}`, tool, legacy, choice, strings.Join(input, ","))
+		out := post("/v1/responses", session, boundary, body)
+		var decoded struct {
+			wire
+			Tools []json.RawMessage
+		}
+		if err := json.Unmarshal(out, &decoded); err != nil {
+			t.Fatalf("projected invalid Responses body: %v", err)
+		}
+		if len(decoded.Tools) != 1 || string(decoded.Tools[0]) != tool {
+			t.Fatalf("structured declaration changed: %s", decoded.Tools)
+		}
+		return decoded.wire
+	}
+	assertPrefix := func(want, got wire) {
+		t.Helper()
+		if len(got.Input) < len(want.Input) {
+			t.Fatal("projected input lost previously sent items")
+		}
+		for i, item := range want.Input {
+			if !bytes.Equal(item, got.Input[i]) {
+				t.Fatalf("previously sent input at index %d changed", i)
+			}
+		}
+	}
+	message := func(role, text string) string {
+		return fmt.Sprintf(`{"role":%q,"content":%q}`, role, text)
+	}
+	old := strings.Repeat("older evidence ", 1650)
+	warm := []string{message("user", "start"), message("assistant", old)}
+	withoutOffers := project(owner, "initial", "auto", warm)
+	if len(withoutOffers.Input) != len(warm) {
+		t.Fatal("short warm-up unexpectedly contained a candidate notice")
+	}
+	input := append(warm, message("user", strings.Repeat("recent instructions ", 4500)), message("assistant", "working"), message("user", "next step"))
+	first := project(owner, "initial", "auto", input)
+	assertPrefix(withoutOffers, first)
+	pattern := regexp.MustCompile(`o_[A-Za-z0-9_-]{11}`)
+	if len(first.Input) != len(input)+1 || len(pattern.Find(first.Input[len(input)])) == 0 {
+		t.Fatal("expected one candidate notice at the end of the first offer")
+	}
+	input = append(input, message("assistant", "previous reply"), message("user", "continue"))
+	quiet := project(owner, "initial", "none", input)
+	assertPrefix(first, quiet)
+	if len(quiet.Input) != len(input)+1 || string(quiet.Input[len(quiet.Input)-1]) != input[len(input)-1] {
+		t.Fatal("historical notice was duplicated or moved to the end")
+	}
+	srv.Close()
+	srv = open()
+	assertPrefix(quiet, project(owner, "initial", "none", input))
+	second := project(owner, "initial", "auto", input)
+	assertPrefix(quiet, second)
+	if len(second.Input) != len(quiet.Input)+1 || len(pattern.Find(second.Input[len(quiet.Input)])) == 0 {
+		t.Fatal("next candidate notice was not appended")
+	}
+	fork := append([]string(nil), input...)
+	fork[1] = message("assistant", "history changed on a sibling branch")
+	if got := project(owner, "initial", "none", fork); len(got.Input) != len(fork) {
+		t.Fatal("sibling branch received an unmatched candidate notice")
+	}
+	if got := project("other", "initial", "none", input); len(got.Input) != len(input) {
+		t.Fatal("different session received the candidate notice")
+	}
+	if got := project(owner, "compacted", "none", input); len(got.Input) != len(input) {
+		t.Fatal("new compaction boundary reused the previous notice")
+	}
+
+	// Obtain a grant for the active branch, expire it on disk, and verify that
+	// a historical notice is not authorization. A fresh proof may renew it.
+	current := project(owner, "initial", "auto", input)
+	assertPrefix(second, current)
+	if len(current.Input) != len(second.Input) {
+		t.Fatal("reissuing an identical notice at the same position changed the input")
+	}
+	id := string(pattern.Find(current.Input[len(current.Input)-1]))
+	if id == "" {
+		t.Fatal("expected an advertised candidate")
+	}
+	archiveDB, err := sql.Open("sqlite3", filepath.Join(state, "groups", "default", "archive.sqlite")+"?_busy_timeout=5000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archiveDB.Close()
+	if _, err := archiveDB.Exec(`UPDATE history_fold_grants SET expires=? WHERE session=? AND id=?`, time.Now().Add(-time.Hour).UnixMicro(), owner, id); err != nil {
+		t.Fatal(err)
+	}
+	const summary = "The earlier response contains the evidence and records the still-pending follow-up for the next turn."
+	submit := func() []byte {
+		return post("/mcp", owner, "", fmt.Appendf(nil, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"foldport_submit_summary","arguments":{"summaries":[{"offer_id":%q,"summary":%q}]}}}`, id, summary))
+	}
+	if got := submit(); !bytes.Contains(got, []byte("retry the same ID")) {
+		t.Fatalf("expired candidate was not rejected: %s", got)
+	}
+	assertPrefix(current, project(owner, "initial", "none", input))
+	if got := submit(); !bytes.Contains(got, []byte(`\"ref\":\"fp_`)) {
+		t.Fatalf("revalidated candidate did not commit: %s", got)
+	}
+	folded := project(owner, "initial", "none", input)
+	if len(folded.Input) != len(input) || !bytes.Contains(folded.Input[1], []byte(summary)) {
+		t.Fatal("real fold should replace the old history and begin a fresh prompt prefix")
+	}
+}

@@ -41,7 +41,7 @@ func projectTokenNudge(ctx context.Context, store *archive.Store, session string
 			if err != nil {
 				return nil, err
 			}
-			return renderAuthored(ctx, body, items, views, offers, tool, p, structured, offered)
+			return renderNudged(ctx, store, session, ttl, body, items, views, offers, tool, p, structured, offered)
 		}
 	}
 	if err := store.CheckFoldOfferBranch(ctx, session, proof); err != nil {
@@ -51,7 +51,19 @@ func projectTokenNudge(ctx context.Context, store *archive.Store, session string
 	if _, _, err := store.SyncFoldOffers(ctx, session, ttl, nil, false, 0); err != nil {
 		return nil, err
 	}
-	return renderAuthored(ctx, body, items, views, nil, "", p, false, offered)
+	return renderNudged(ctx, store, session, ttl, body, items, views, nil, "", p, false, offered)
+}
+
+func renderNudged(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, items []item, views []archive.FoldView, offers []archive.FoldOffer, tool string, p Policy, structured bool, offered *bool) ([]byte, error) {
+	var replay offerNoticeReplay
+	if p.ReplayOfferNotices && len(items) > 0 {
+		var err error
+		replay, err = loadOfferNotices(ctx, store, session, ttl, body, items, views, p, structured && len(offers) > 0)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return renderAuthored(ctx, body, items, views, offers, tool, p, structured, offered, replay)
 }
 
 func nudgeCandidates(body []byte, items []item, units []archive.FoldOffer, quiet bool) ([]archive.FoldOffer, int) {

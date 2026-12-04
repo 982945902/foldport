@@ -301,6 +301,7 @@ func (s *Store) reap(ctx context.Context) {
 			`DELETE FROM archive_entries WHERE id IN (SELECT id FROM archive_entries WHERE expires <= ? ORDER BY expires LIMIT ?)`,
 			`DELETE FROM jev_views WHERE rowid IN (SELECT rowid FROM jev_views WHERE expires <= ? ORDER BY expires LIMIT ?)`,
 			`DELETE FROM history_offers WHERE rowid IN (SELECT rowid FROM history_offers WHERE expires <= ? ORDER BY expires LIMIT ?)`,
+			`DELETE FROM history_offer_notices WHERE rowid IN (SELECT rowid FROM history_offer_notices WHERE expires <= ? ORDER BY expires LIMIT ?)`,
 			`UPDATE history_fold_grants SET body=NULL WHERE rowid IN (SELECT rowid FROM history_fold_grants WHERE body IS NOT NULL AND expires<=?1 AND source_expiry<=?1 ORDER BY expires LIMIT ?2)`,
 			`DELETE FROM history_fold_grants WHERE rowid IN (SELECT rowid FROM history_fold_grants WHERE expires <= ? - ` + foldGrantDiagnosticMicros + ` ORDER BY expires LIMIT ?)`,
 		} {
