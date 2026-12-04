@@ -30,6 +30,13 @@ CREATE TABLE IF NOT EXISTS history_summaries (
     PRIMARY KEY(session,start_ref,end_ref)
 );
 CREATE INDEX IF NOT EXISTS history_summary_original ON history_summaries(session,ref);
+CREATE TABLE IF NOT EXISTS history_pending_folds (
+    session TEXT NOT NULL, start_ref TEXT NOT NULL, end_ref TEXT NOT NULL, submitted_at INTEGER NOT NULL,
+    PRIMARY KEY(session,start_ref,end_ref)
+);
+CREATE TRIGGER IF NOT EXISTS history_summary_removed AFTER DELETE ON history_summaries BEGIN
+    DELETE FROM history_pending_folds WHERE session=OLD.session AND start_ref=OLD.start_ref AND end_ref=OLD.end_ref;
+END;
 CREATE TRIGGER IF NOT EXISTS history_original_removed BEFORE DELETE ON archive_entries WHEN OLD.kind='history_block' BEGIN
     DELETE FROM history_summaries WHERE session=OLD.session AND ref=OLD.ref;
 END;`
@@ -50,6 +57,8 @@ type FoldView struct {
 	First, Past         int
 	Ref, Topic, Summary string
 	OfferID             string
+	SubmittedAt         time.Time // nonzero until the saved summary is applied
+	startRef, endRef    string
 }
 
 // Look up placements on the current transcript. Both endpoints must match,
@@ -107,8 +116,9 @@ func matchSummaries(ctx context.Context, db foldReader, session string, now int6
 	if len(units) == 0 {
 		return nil, nil
 	}
-	rows, err := db.QueryContext(ctx, `SELECT s.start_ref,s.end_ref,s.ref,s.topic,s.summary
+	rows, err := db.QueryContext(ctx, `SELECT s.start_ref,s.end_ref,s.ref,s.topic,s.summary,p.submitted_at
 	    FROM history_summaries s JOIN archive_entries e ON e.session=s.session AND e.ref=s.ref
+	    LEFT JOIN history_pending_folds p ON p.session=s.session AND p.start_ref=s.start_ref AND p.end_ref=s.end_ref
 	    WHERE s.session=? AND e.kind='history_block' AND (e.expires IS NULL OR e.expires>?)`, session, now)
 	if err != nil {
 		return nil, err
@@ -119,7 +129,8 @@ func matchSummaries(ctx context.Context, db foldReader, session string, now int6
 	for rows.Next() {
 		var start, end string
 		var v FoldView
-		if err := rows.Scan(&start, &end, &v.Ref, &v.Topic, &v.Summary); err != nil {
+		var submitted sql.NullInt64
+		if err := rows.Scan(&start, &end, &v.Ref, &v.Topic, &v.Summary, &submitted); err != nil {
 			return nil, err
 		}
 		if starts == nil {
@@ -139,6 +150,10 @@ func matchSummaries(ctx context.Context, db foldReader, session string, now int6
 		}
 		if lo == hi {
 			v.OfferID = foldOfferID(session, start, end)
+			if submitted.Valid {
+				v.SubmittedAt = time.UnixMicro(submitted.Int64)
+				v.startRef, v.endRef = start, end
+			}
 			views = append(views, v)
 		}
 	}
@@ -346,7 +361,27 @@ func (s *Store) syncFoldOffers(ctx context.Context, session string, ttl time.Dur
 type FoldSubmission struct {
 	StartRef, EndRef string
 	Topic, Summary   string
-	MessageBytes     int // size of the complete rendered replacement, including its archive ref
+	MessageBytes     int  // size of the complete rendered replacement, including its archive ref
+	DeferApply       bool // keep the committed original and receipt available before replacing history
+}
+
+// ApplySubmittedFolds clears the pending markers for placements proven by this
+// request. Other branches' unmatched folds stay queued.
+func (s *Store) ApplySubmittedFolds(ctx context.Context, session string, views []FoldView) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, v := range views {
+		if !v.SubmittedAt.IsZero() {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM history_pending_folds WHERE session=? AND start_ref=? AND end_ref=? AND submitted_at=?`,
+				session, v.startRef, v.endRef, v.SubmittedAt.UnixMicro()); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
 }
 
 type foldSelection struct {

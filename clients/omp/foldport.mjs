@@ -238,6 +238,7 @@ export function registerFoldport(pi, {
         registered, selection, advisor: true };
       return filterTools(payload, registered, selection);
     }
+    if (binding.sideSession) return filterTools(payload, registered);
     const id = sessionId(ctx);
     const selected = selection?.owner === id ? selection : undefined;
     const turn = summaryTurn;
@@ -267,7 +268,11 @@ export function registerFoldport(pi, {
       const main = typeof options.transformContext === 'function' && !options.prewarm &&
         !(options.maxTokens === 1 && dispatched.has(context));
       if (main) dispatched.add(context);
-      const binding = { model, main };
+      // Magpie's continuation can also follow a shared cache key, so isolate both identities.
+      const sideSession = !main && options.parentSessionId && options.sessionId && options.sessionId !== options.parentSessionId
+        ? `omp-side-${createHash('sha256').update(options.sessionId).digest('hex').slice(0, 48)}`
+        : undefined;
+      const binding = { model, main, sideSession };
       return streamSimple(wireModel, context, {
         ...options,
         // An empty key tells the Responses SDK to skip its sessionId fallback.
@@ -286,6 +291,9 @@ export function registerFoldport(pi, {
           delete body.biliLedgerSeqs;
           if (body.biliOmpSyntheticPck === true && body.prompt_cache_key === body.biliJevHostSession) delete body.prompt_cache_key;
           delete body.biliOmpSyntheticPck;
+          if (!owner && sideSession && typeof body.prompt_cache_key === 'string' && body.prompt_cache_key) {
+            body.prompt_cache_key = sideSession;
+          }
           // Ownership also permits authored history when Jev must keep tools inline.
           // The gateway verifies the exact native retrieval declaration before emitting a pointer.
           binding.native = owner?.selection?.tools.get('foldport_retrieve')?.remote === 'foldport_retrieve';
@@ -311,6 +319,10 @@ export function registerFoldport(pi, {
           }
           const owner = binding.owner;
           const headers = headersFor(owner?.id, init.headers, owner?.profile);
+          if (!owner && sideSession) {
+            headers.set('X-Session-Id', sideSession);
+            headers.set('session_id', sideSession);
+          }
           const branch = owner?.branch;
           headers.delete('X-Foldport-Omp-Tip');
           headers.delete('X-Foldport-Omp-Boundary');

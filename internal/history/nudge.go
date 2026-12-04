@@ -2,6 +2,7 @@ package history
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
 	"foldport/internal/archive"
@@ -32,11 +33,16 @@ func projectTokenNudge(ctx context.Context, store *archive.Store, session string
 	if err != nil {
 		return nil, err
 	}
+	committed := views
+	views, err = applySubmittedFolds(ctx, store, session, body, items, committed, p, time.Now())
+	if err != nil {
+		return nil, err
+	}
 	proof := grantProof(ctx, session, body, items, eligibility)
 	tool, structured := compressionTool(body)
 	if tool != "" && !(p.QuietReceipts && quietResultBatch(items)) {
-		available, pending := nudgeCandidates(body, items, selectUnfolded(units, views), p.QuietReceipts)
-		if p.nudges.offer(summaryOwner{store, session}, p.window, tokensForView(body, items, views), pending) {
+		available, pending := nudgeCandidates(body, items, selectUnfolded(units, committed), p.QuietReceipts)
+		if p.nudges.offer(summaryOwner{store, session}, p.window, tokensForView(body, items, committed), pending) {
 			_, offers, err := syncAuthoredOffers(ctx, store, session, ttl, available, true, 0, structured, proof, p)
 			if err != nil {
 				return nil, err
@@ -52,6 +58,38 @@ func projectTokenNudge(ctx context.Context, store *archive.Store, session string
 		return nil, err
 	}
 	return renderNudged(ctx, store, session, ttl, body, items, views, nil, "", p, false, offered)
+}
+
+func applySubmittedFolds(ctx context.Context, store *archive.Store, session string, body []byte, items []item, views []archive.FoldView, p Policy, now time.Time) ([]archive.FoldView, error) {
+	var oldest time.Time
+	count := 0
+	for _, view := range views {
+		if !view.SubmittedAt.IsZero() {
+			count++
+			if oldest.IsZero() || view.SubmittedAt.Before(oldest) {
+				oldest = view.SubmittedAt
+			}
+		}
+	}
+	if count == 0 {
+		return views, nil
+	}
+	applied := make([]archive.FoldView, 0, len(views)-count)
+	for _, view := range views {
+		if view.SubmittedAt.IsZero() {
+			applied = append(applied, view)
+		}
+	}
+	reason := foldBatchReason(now.Sub(oldest), p.window, tokensForView(body, items, applied), items)
+	if reason == "" {
+		return applied, nil
+	}
+	if err := store.ApplySubmittedFolds(ctx, session, views); err != nil {
+		return nil, err
+	}
+	slog.InfoContext(ctx, "foldport submitted summary batch applied", "session", session, "request_id", p.offerTrace.RequestID,
+		"profile", p.offerTrace.Profile, "group", p.offerTrace.Group, "reason", reason, "folds", count)
+	return views, nil
 }
 
 func renderNudged(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, items []item, views []archive.FoldView, offers []archive.FoldOffer, tool string, p Policy, structured bool, offered *bool) ([]byte, error) {

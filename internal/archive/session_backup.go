@@ -41,6 +41,7 @@ var backupTables = [...]backupTable{
 	{name: "archive_entries", columns: "session, ref, kind, body, expires", ordered: true},
 	{name: "history_offers", columns: "session, first, past, start_ref, end_ref, separator, body, expires"},
 	{name: "history_summaries", columns: "session, ref, topic, summary, start_ref, end_ref"},
+	{name: "history_pending_folds", columns: "session, start_ref, end_ref, submitted_at", optional: true, extension: true},
 	{name: "history_fold_grants", columns: "session, id, first, past, start_ref, end_ref, body, batch, expires, source_expiry, reason"},
 	{name: "history_offer_notices", columns: "session, profile, body, expires", optional: true, extension: true},
 	{name: "jev_views", columns: "session, call_id, proof, ref, expires"},

@@ -32,7 +32,7 @@ func TestMigratedOffersKeepTheForwardedPrefix(t *testing.T) {
 	state := t.TempDir()
 	config := filepath.Join(state, "config.json")
 	data := fmt.Sprintf(`{"upstream":%q,"default_profile":"migrated","profiles":{"migrated":{
-	  "plugins":[{"use":"responses","config":{"context_tokens":32000}},{"use":"archive","config":{"retention":"0s"}},{"use":"retrieve"},{"use":"history","config":{"author":"model","token_trigger":true,"keep_recent":3,"replay_offer_notices":true}},{"use":"mcp"}],
+	  "plugins":[{"use":"responses","config":{"context_tokens":37000}},{"use":"archive","config":{"retention":"0s"}},{"use":"retrieve"},{"use":"history","config":{"author":"model","token_trigger":true,"keep_recent":3,"replay_offer_notices":true,"batch_apply_submitted":true}},{"use":"mcp"}],
 	  "workflows":{"manual":{"nodes":[{"id":"fold","op":"history.project"}],"output":"fold"}},
 	  "routes":{"POST /v1/responses":{"endpoint":"responses","workflow":"manual"},"POST /mcp":{"endpoint":"mcp"}}
 	}}}`, upstream.URL)
@@ -105,7 +105,8 @@ func TestMigratedOffersKeepTheForwardedPrefix(t *testing.T) {
 	if len(withoutOffers.Input) != len(warm) {
 		t.Fatal("short warm-up unexpectedly contained a candidate notice")
 	}
-	input := append(warm, message("user", strings.Repeat("recent instructions ", 4500)), message("assistant", "working"), message("user", "next step"))
+	input := append(warm, message("user", "begin another range"), message("assistant", strings.Repeat("second evidence ", 420)),
+		message("user", strings.Repeat("recent instructions ", 4500)), message("assistant", "working"), message("user", "next step"))
 	first := project(owner, "initial", "auto", input)
 	assertPrefix(withoutOffers, first)
 	pattern := regexp.MustCompile(`o_[A-Za-z0-9_-]{11}`)
@@ -145,31 +146,56 @@ func TestMigratedOffersKeepTheForwardedPrefix(t *testing.T) {
 	if len(current.Input) != len(second.Input) {
 		t.Fatal("reissuing an identical notice at the same position changed the input")
 	}
-	id := string(pattern.Find(current.Input[len(current.Input)-1]))
-	if id == "" {
-		t.Fatal("expected an advertised candidate")
+	ids := pattern.FindAllString(string(current.Input[len(current.Input)-1]), -1)
+	if len(ids) != 2 {
+		t.Fatalf("expected two advertised candidates, got %v", ids)
 	}
 	archiveDB, err := sql.Open("sqlite3", filepath.Join(state, "groups", "default", "archive.sqlite")+"?_busy_timeout=5000")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer archiveDB.Close()
-	if _, err := archiveDB.Exec(`UPDATE history_fold_grants SET expires=? WHERE session=? AND id=?`, time.Now().Add(-time.Hour).UnixMicro(), owner, id); err != nil {
+	if _, err := archiveDB.Exec(`UPDATE history_fold_grants SET expires=? WHERE session=? AND id=?`, time.Now().Add(-time.Hour).UnixMicro(), owner, ids[0]); err != nil {
 		t.Fatal(err)
 	}
 	const summary = "The earlier response contains the evidence and records the still-pending follow-up for the next turn."
-	submit := func() []byte {
+	submit := func(id string) []byte {
 		return post("/mcp", owner, "", fmt.Appendf(nil, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"foldport_submit_summary","arguments":{"summaries":[{"offer_id":%q,"summary":%q}]}}}`, id, summary))
 	}
-	if got := submit(); !bytes.Contains(got, []byte("retry the same ID")) {
+	if got := submit(ids[0]); !bytes.Contains(got, []byte("retry the same ID")) {
 		t.Fatalf("expired candidate was not rejected: %s", got)
 	}
 	assertPrefix(current, project(owner, "initial", "none", input))
-	if got := submit(); !bytes.Contains(got, []byte(`\"ref\":\"fp_`)) {
-		t.Fatalf("revalidated candidate did not commit: %s", got)
+	firstReceipt := submit(ids[0])
+	if !bytes.Contains(firstReceipt, []byte(`\"ref\":\"fp_`)) {
+		t.Fatalf("revalidated candidate did not commit: %s", firstReceipt)
 	}
-	folded := project(owner, "initial", "none", input)
-	if len(folded.Input) != len(input) || !bytes.Contains(folded.Input[1], []byte(summary)) {
-		t.Fatal("real fold should replace the old history and begin a fresh prompt prefix")
+	toolRound := append(input, `{"type":"function_call","call_id":"active","name":"lookup","arguments":"{}"}`,
+		`{"type":"function_call_output","call_id":"active","output":"active tool result"}`)
+	quiet = project(owner, "initial", "none", toolRound)
+	assertPrefix(current, quiet)
+	if got := submit(ids[1]); !bytes.Contains(got, []byte(`\"ref\":\"fp_`)) {
+		t.Fatalf("second submission did not commit: %s", got)
+	}
+	if got := submit(ids[0]); !bytes.Equal(got, firstReceipt) {
+		t.Fatalf("retry changed the original receipt: %s", got)
+	}
+	srv.Close()
+	srv = open()
+	assertPrefix(quiet, project(owner, "initial", "none", toolRound))
+	if _, err := archiveDB.Exec(`UPDATE history_pending_folds SET submitted_at=? WHERE session=?`, time.Now().Add(-time.Minute).UnixMicro(), owner); err != nil {
+		t.Fatal(err)
+	}
+	assertPrefix(quiet, project(owner, "initial", "none", toolRound))
+	newTurn := append(toolRound, message("user", "next user request"))
+	folded := project(owner, "initial", "none", newTurn)
+	if len(folded.Input) != len(newTurn) || !bytes.Contains(folded.Input[1], []byte(summary)) ||
+		!bytes.Contains(folded.Input[3], []byte(summary)) || string(folded.Input[len(toolRound)-1]) != toolRound[len(toolRound)-1] {
+		t.Fatal("new user turn should apply both queued folds and preserve the previous tool result")
+	}
+	replayed := project(owner, "initial", "none", newTurn)
+	assertPrefix(folded, replayed)
+	if len(folded.Input) != len(replayed.Input) {
+		t.Fatal("subsequent replay changed the applied batch")
 	}
 }

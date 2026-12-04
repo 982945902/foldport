@@ -328,6 +328,10 @@ func saveFold(ctx context.Context, tx *sql.Tx, session string, ttl time.Duration
 		return "", sql.NullInt64{}, err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO history_summaries(session,ref,topic,summary,start_ref,end_ref) VALUES (?,?,?,?,?,?)`, session, ref, f.Topic, f.Summary, f.StartRef, f.EndRef)
+	if err == nil && f.DeferApply {
+		_, err = tx.ExecContext(ctx, `INSERT INTO history_pending_folds(session,start_ref,end_ref,submitted_at) VALUES (?,?,?,?)`,
+			session, f.StartRef, f.EndRef, now.UnixMicro())
+	}
 	return ref, retained, err
 }
 

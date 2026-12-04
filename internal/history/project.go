@@ -19,20 +19,21 @@ import (
 const BlockKind = "history_block"
 
 type Policy struct {
-	Author             string `json:"author,omitempty"`
-	TriggerBytes       int    `json:"trigger_bytes"`
-	KeepRecent         int    `json:"keep_recent"`
-	BlockBytes         int    `json:"block_bytes"`
-	SummaryBytes       int    `json:"summary_bytes"`
-	MinSummaryChars    int    `json:"min_summary_chars"`
-	MaxSummaryChars    int    `json:"max_summary_chars"`
-	TokenTrigger       bool   `json:"token_trigger,omitempty"`
-	ReplayOfferNotices bool   `json:"replay_offer_notices,omitempty"`
-	QuietReceipts      bool   `json:"-"` // enabled by the optional quiet_history plugin
-	window             int
-	nudges             *Nudges
-	offerTrace         archive.FoldOfferTrace
-	compactionBoundary string
+	Author              string `json:"author,omitempty"`
+	TriggerBytes        int    `json:"trigger_bytes"`
+	KeepRecent          int    `json:"keep_recent"`
+	BlockBytes          int    `json:"block_bytes"`
+	SummaryBytes        int    `json:"summary_bytes"`
+	MinSummaryChars     int    `json:"min_summary_chars"`
+	MaxSummaryChars     int    `json:"max_summary_chars"`
+	TokenTrigger        bool   `json:"token_trigger,omitempty"`
+	ReplayOfferNotices  bool   `json:"replay_offer_notices,omitempty"`
+	BatchApplySubmitted bool   `json:"batch_apply_submitted,omitempty"`
+	QuietReceipts       bool   `json:"-"` // enabled by the optional quiet_history plugin
+	window              int
+	nudges              *Nudges
+	offerTrace          archive.FoldOfferTrace
+	compactionBoundary  string
 }
 
 func DefaultPolicy() Policy {
@@ -58,6 +59,9 @@ func (p Policy) Validate() error {
 	}
 	if p.ReplayOfferNotices && !p.TokenTrigger {
 		return errors.New("replay_offer_notices requires token_trigger")
+	}
+	if p.BatchApplySubmitted && !p.TokenTrigger {
+		return errors.New("batch_apply_submitted requires token_trigger")
 	}
 	if p.TriggerBytes <= 0 || p.KeepRecent <= 0 || p.BlockBytes <= 0 || p.SummaryBytes <= 0 {
 		return errors.New("history trigger_bytes, keep_recent, block_bytes and summary_bytes must be positive")

@@ -25,5 +25,6 @@ func SubmitSummary(ctx context.Context, store *archive.Store, session string, tt
 	}
 	return store.CommitHistoryOffer(ctx, session, ttl, offerID, archive.FoldSubmission{
 		Topic: topic, Summary: summary, MessageBytes: len(authoredMessage(exampleRef, topic, summary)),
+		DeferApply: policy.BatchApplySubmitted,
 	})
 }

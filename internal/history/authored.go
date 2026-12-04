@@ -538,6 +538,7 @@ func Compress(ctx context.Context, store *archive.Store, session string, ttl tim
 		}
 		total += n
 		f.MessageBytes = len(authoredMessage("fp_AAAAAAAAAAAAAAAAAAAAAA", f.Topic, f.Summary))
+		f.DeferApply = policy.BatchApplySubmitted
 		lines.Reset()
 		return nil
 	}

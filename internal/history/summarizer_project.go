@@ -49,7 +49,12 @@ func (s *Summarizer) Project(ctx context.Context, store *archive.Store, session 
 	if err != nil {
 		return body, false, err
 	}
-	available := selectUnfolded(units, views)
+	committed := views
+	views, err = applySubmittedFolds(ctx, store, session, body, items, committed, p, now)
+	if err != nil {
+		return body, false, err
+	}
+	available := selectUnfolded(units, committed)
 
 	var tokens int
 	if s.cfg.BatchApply && ready[0] != nil {
@@ -103,13 +108,18 @@ func (s *Summarizer) Project(ctx context.Context, store *archive.Store, session 
 }
 
 func (s *Summarizer) applyReason(oldest *summaryBatch, now time.Time, p Policy, items []item, tokens int) string {
-	age := now.Sub(oldest.readyAt)
-	switch {
-	case !s.cfg.BatchApply:
+	if !s.cfg.BatchApply {
 		return "immediate"
-	case oldest.boundary != p.compactionBoundary:
+	}
+	if oldest.boundary != p.compactionBoundary {
 		return "compaction"
-	case p.window > 0 && tokens >= p.window*summaryPressure/100:
+	}
+	return foldBatchReason(now.Sub(oldest.readyAt), p.window, tokens, items)
+}
+
+func foldBatchReason(age time.Duration, window, tokens int, items []item) string {
+	switch {
+	case window > 0 && tokens >= window*summaryPressure/100:
 		return "pressure"
 	case age >= summaryMaxDelay:
 		return "deadline"

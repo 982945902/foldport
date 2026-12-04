@@ -44,6 +44,9 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 	var nudges folds.Nudges
 	canRecover := h.Service("archive.expand") != nil || h.Service("archive.retrieve") != nil
 	if cfg.Summarizer != nil {
+		if p.BatchApplySubmitted {
+			return errors.New("batch_apply_submitted is only available for submitted summaries")
+		}
 		if p.ReplayOfferNotices {
 			return errors.New("replay_offer_notices is only available for submitted summaries")
 		}

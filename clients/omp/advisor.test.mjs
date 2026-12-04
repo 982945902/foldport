@@ -119,6 +119,11 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
       assert.equal('prompt_cache_key' in response.body, false);
     }
     assert.equal((await send('retry', await prepare(first), first)).owner, left.owner);
+    const keyedReview = await send('keyed-review', firstTools, first, true, {
+      parentSessionId: 'parent-session', sessionId: 'sdk-review', promptCacheKey: 'review-key',
+    });
+    assert.equal(keyedReview.owner, left.owner);
+    assert.equal(keyedReview.body.prompt_cache_key, 'review-key');
     const withoutRecover = await send('without-recover', firstTools.filter(tool => tool.name !== 'foldport_retrieve'), first);
     assert.equal(withoutRecover.owner, left.owner);
     assert.equal(withoutRecover.body.biliJevHostSession, undefined);
@@ -134,6 +139,30 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
       onPayload: payload => ({ ...payload, prompt_cache_key: 'hook-key' }),
     });
     assert.equal(fromHook.body.prompt_cache_key, 'hook-key');
+
+    const [providerHook] = events.get('before_provider_request');
+    const sideOptions = {
+      parentSessionId: 'sdk-session', sessionId: 'sdk-session:side:conversation:topic', promptCacheKey: 'caller-key',
+      headers: { 'session_id': 'sdk-session', 'X-Session-Id': 'sdk-session' },
+      onPayload: payload => providerHook({ payload }, ctx),
+    };
+    const [side, sideReplay, otherSide] = await Promise.all([
+      send('ephemeral', firstTools, undefined, false, sideOptions),
+      send('ephemeral-replay', firstTools, undefined, false, sideOptions),
+      send('ephemeral-other', firstTools, undefined, false, { ...sideOptions, sessionId: 'sdk-session:side:other' }),
+    ]);
+    const sideIdentity = side.headers.get('session_id');
+    assert.match(sideIdentity, /^omp-side-[a-f0-9]{48}$/);
+    assert.equal(sideReplay.headers.get('session_id'), sideIdentity);
+    assert.notEqual(otherSide.headers.get('session_id'), sideIdentity);
+    for (const auxiliary of [side, sideReplay, otherSide]) {
+      assert.equal(auxiliary.headers.get('x-session-id'), auxiliary.headers.get('session_id'));
+      assert.equal(auxiliary.headers.get('x-foldport-stateless'), '1');
+      assert.equal(auxiliary.owner, null);
+      assert.equal(auxiliary.body.biliJevHostSession, undefined);
+      assert.equal(auxiliary.body.prompt_cache_key, auxiliary.headers.get('session_id'));
+      assert.ok(!auxiliary.body.tools?.some(tool => tool.name === 'foldport_retrieve'));
+    }
 
     const retrieve = firstTools.find(tool => tool.name === 'foldport_retrieve');
     const args = { ref: 'fp_AAAAAAAAAAAAAAAAAAAAAA' };

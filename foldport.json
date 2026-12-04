@@ -50,7 +50,7 @@
         {"use": "proxy"},
         {"use": "responses"},
         {"use": "archive", "config": {"retention": "0s"}},
-        {"use": "history", "config": {"author": "model", "token_trigger": true, "keep_recent": 3, "replay_offer_notices": true}},
+        {"use": "history", "config": {"author": "model", "token_trigger": true, "keep_recent": 3, "replay_offer_notices": true, "batch_apply_submitted": true}},
         {"use": "search"},
         {"use": "search_rerank", "config": {"model_ref": "jev"}},
         {"use": "retrieve"},
