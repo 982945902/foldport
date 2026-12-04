@@ -20,6 +20,7 @@ type item struct {
 	excerpt     string
 	name, args  string // only needed while waiting for the matching result
 	paired      bool
+	summaryCall bool
 	callIndex   int  // for paired results, the position of their issuing call
 	resultItem  bool // includes opaque and failed outputs in the latest tool batch
 	disposition toolresult.Disposition
@@ -178,17 +179,24 @@ func inspect(raw json.RawMessage, budget int, quiet bool) item {
 		id, _ := stringField(fields["call_id"])
 		if name != "" && id != "" && len(fields["arguments"]) != 0 && fields["arguments"][0] == '"' {
 			it.kind, it.callID, it.excerpt = "call", id, bounded(name, budget)
+			if !quiet && !toolresult.IsSummarySubmission(name) {
+				return it
+			}
+			if nsField := fields["namespace"]; nsField != nil && string(nsField) != "null" {
+				ns, ok := stringField(nsField)
+				if !ok {
+					if quiet {
+						return item{callID: id}
+					}
+					return it
+				}
+				name = toolresult.QualifiedName(ns, name)
+			}
+			it.summaryCall = toolresult.IsSummarySubmission(name)
 			if !quiet {
 				return it
 			}
 			it.name = name
-			if nsField := fields["namespace"]; nsField != nil && string(nsField) != "null" {
-				ns, ok := stringField(nsField)
-				if !ok {
-					return item{callID: id}
-				}
-				it.name = toolresult.QualifiedName(ns, name)
-			}
 			if toolresult.IsShell(it.name) {
 				it.args, _ = stringField(fields["arguments"])
 			}

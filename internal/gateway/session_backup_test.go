@@ -116,11 +116,35 @@ func TestSessionSQLiteBackup(t *testing.T) {
 	if err := metrics.RecordHandoffSource(ctx, "work", session, "abc12345", time.Now(), promptstats.HandoffSource{Tip: "def12345", Folds: []promptstats.HandoffFold{{Ref: refs[0], Text: "trace handoff"}}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := metrics.Record(ctx, "work", session, promptstats.Snapshot{At: time.Now(), Model: "trace-model", SavedTokens: 10}); err != nil {
+	if err := metrics.Record(ctx, "work", session, promptstats.Snapshot{At: time.Now(), Model: "trace-model", SavedTokens: 10}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := metrics.Close(); err != nil {
 		t.Fatal(err)
+	}
+	metricsDB, err := sql.Open("sqlite3", filepath.Join(state, promptstats.Filename)+"?_busy_timeout=5000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer metricsDB.Close()
+	fingerprint := sha256.Sum256([]byte("forwarded replacement"))
+	if _, err := metricsDB.Exec(`INSERT INTO prompt_savings VALUES ('work',?,4,6),('other',?,70,80);
+		INSERT INTO prompt_replacement_seen VALUES ('work',?,'root','history',?,24,8),('other',?,'root','history',?,28,8)`,
+		session, session, session, fingerprint[:], session, fingerprint[:]); err != nil {
+		t.Fatal(err)
+	}
+	assertAttribution := func(db *sql.DB, want int) {
+		t.Helper()
+		var totals, seen int
+		if err := db.QueryRow(`SELECT count(*) FROM prompt_savings WHERE storage_group='work' AND session=? AND first_saved_tokens=4 AND replay_saved_tokens=6`, session).Scan(&totals); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.QueryRow(`SELECT count(*) FROM prompt_replacement_seen WHERE storage_group='work' AND session=? AND lineage='root' AND kind='history' AND fingerprint=? AND original_weight=24 AND replacement_weight=8`, session, fingerprint[:]).Scan(&seen); err != nil {
+			t.Fatal(err)
+		}
+		if totals != want || seen != want {
+			t.Fatalf("attribution rows: totals=%d replacements=%d, want %d", totals, seen, want)
+		}
 	}
 
 	s := openGateway(state)
@@ -141,7 +165,11 @@ func TestSessionSQLiteBackup(t *testing.T) {
 		t.Fatal("request never reached upstream")
 	}
 	status(request(s, http.MethodDelete, endpoint, session, nil, nil), 409)
-	status(request(s, http.MethodGet, endpoint, neighbor, nil, nil), 200)
+	oldBackup := request(s, http.MethodGet, endpoint, neighbor, nil, nil)
+	status(oldBackup, 200)
+	if bytes.Contains(oldBackup.Body.Bytes(), []byte("prompt_replacement_seen")) {
+		t.Fatal("unattributed session must still export the original backup schema")
+	}
 	unblock <- struct{}{}
 	status(<-stream, 200)
 
@@ -162,6 +190,37 @@ func TestSessionSQLiteBackup(t *testing.T) {
 	if bytes.Contains(bundle, []byte("neighbor private original")) || !bytes.Contains(bundle, []byte("Trace output")) || !bytes.Contains(bundle, []byte("trace handoff")) {
 		t.Fatal("backup has incorrect archive or handoff scope")
 	}
+	portable, err := sql.Open("sqlite3", backupFile+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer portable.Close()
+	assertAttribution(portable, 1)
+	for _, table := range []string{"prompt_savings", "prompt_replacement_seen"} {
+		var n int
+		if err := portable.QueryRow("SELECT count(*) FROM " + table).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("backup attribution scope for %s: %d, %v", table, n, err)
+		}
+	}
+	legacyFile := filepath.Join(t.TempDir(), "legacy.sqlite")
+	if err := os.WriteFile(legacyFile, bundle, 0600); err != nil {
+		t.Fatal(err)
+	}
+	legacyDB, err := sql.Open("sqlite3", legacyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacyDB.Exec(`DROP TABLE prompt_savings; DROP TABLE prompt_replacement_seen`); err != nil {
+		legacyDB.Close()
+		t.Fatal(err)
+	}
+	if err := legacyDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	legacyBundle, err := os.ReadFile(legacyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	put := func(s *gateway.Server, id, strategy string, body []byte) *httptest.ResponseRecorder {
 		return request(s, http.MethodPut, endpoint, id, body, map[string]string{
@@ -173,11 +232,17 @@ func TestSessionSQLiteBackup(t *testing.T) {
 	status(put(s, session, "invalid", bundle), 400)
 	status(put(s, session, "", bundle), 409)
 	status(put(s, session, "shared", bundle), 204)
+	status(put(s, session, "shared", legacyBundle), 409)
 	if _, err := db.Exec(`UPDATE archive_entries SET body='different live content' WHERE session=? AND ref=?`, session, refs[0]); err != nil {
 		t.Fatal(err)
 	}
 	status(put(s, session, "shared", bundle), 409)
 	status(request(s, http.MethodDelete, endpoint, session, nil, nil), 204)
+	assertAttribution(metricsDB, 0)
+	var otherGroup int
+	if err := metricsDB.QueryRow(`SELECT count(*) FROM prompt_replacement_seen WHERE storage_group='other' AND session=?`, session).Scan(&otherGroup); err != nil || otherGroup != 1 {
+		t.Fatalf("backup cleanup affected another storage group: %d, %v", otherGroup, err)
+	}
 	status(request(s, http.MethodDelete, endpoint, session, nil, nil), 204)
 	if w := retrieve(s, session, refs[0]); strings.Contains(w.Body.String(), "trace portable original") || !strings.Contains(w.Body.String(), `"isError":true`) {
 		t.Fatalf("deleted reference still visible: %s", w.Body.String())
@@ -186,6 +251,7 @@ func TestSessionSQLiteBackup(t *testing.T) {
 		t.Fatalf("another session was affected: %s", w.Body.String())
 	}
 	status(put(s, session, "", bundle), 204)
+	assertAttribution(metricsDB, 1)
 	status(put(s, session, "", bundle), 204)
 	w = retrieve(s, session, refs[0])
 	if !strings.Contains(w.Body.String(), "trace portable original") || w.Header().Get("X-Foldport-Storage-Strategy") != "exclusive" {
@@ -226,6 +292,7 @@ func TestSessionSQLiteBackup(t *testing.T) {
 
 	fresh := openGateway(t.TempDir())
 	status(put(fresh, session, "shared", bundle), 204)
+	status(put(fresh, neighbor, "shared", oldBackup.Body.Bytes()), 204)
 	if w := retrieve(fresh, session, refs[0]); !strings.Contains(w.Body.String(), "trace portable original") || w.Header().Get("X-Foldport-Storage-Strategy") != "" {
 		t.Fatalf("fresh shared restore failed: %s", w.Body.String())
 	}

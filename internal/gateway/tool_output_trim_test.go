@@ -1,6 +1,7 @@
 package gateway_test
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -43,6 +44,10 @@ func TestToolOutputTrim(t *testing.T) {
 		}
 		if len(request.Messages) == 2 && strings.Contains(request.Messages[1].Content, "mcp__browseros_neo_run") {
 			t.Error("a BrowserOS receipt reached the log classifier")
+		}
+		if len(request.Messages) == 2 && (strings.Contains(request.Messages[1].Content, "exact source bytes") ||
+			!strings.Contains(request.Messages[1].Content, "commit-level diff")) {
+			t.Error("the classifier must receive commit diffs and skip Git file reads")
 		}
 		decision := `{"results":[{"id":1,"kind":"build","keep":[[1,1]]},{"id":2,"kind":"build","keep":[[1,9999]]}]}`
 		fmt.Fprintf(w, `{"choices":[{"message":{"content":%q},"finish_reason":"stop"}]}`, decision)
@@ -99,6 +104,10 @@ func TestToolOutputTrim(t *testing.T) {
 	shellBrowserReceipt := browserReceipt + "\n\n[took 2.29s]"
 	evalBrowserReceipt := "browser receipt\n" + browserReceipt
 	failedBrowserReceipt := strings.Replace(browserReceipt, `"ok": true`, `"ok": false`, 1)
+	const sourceArgs = `{"command":"git --no-pager show --no-color 'HEAD:src/file with spaces.go' -- | nl -ba"}`
+	const commitArgs = `{"command":"git show HEAD -- src/file.go"}`
+	source := strings.Repeat("\tconst value = \"exact source bytes\"\r\n", 20)
+	commitDiff := strings.Repeat("commit-level diff: +const previous = false\n", 20)
 	body, err := json.Marshal(map[string]any{
 		"biliJevHostSession": "owner", "tools": []any{map[string]string{"type": "function", "name": "foldport_retrieve"}},
 		"input": []any{
@@ -110,6 +119,8 @@ func TestToolOutputTrim(t *testing.T) {
 			map[string]string{"type": "function_call", "call_id": "shell-browser", "name": "bash", "arguments": shellBrowserArgs},
 			map[string]string{"type": "function_call", "call_id": "eval-browser", "name": "eval", "arguments": evalBrowserArgs},
 			map[string]string{"type": "function_call", "call_id": "failed-browser", "name": browserTool, "arguments": browserArgs},
+			map[string]string{"type": "function_call", "call_id": "git-file", "name": "bash", "arguments": sourceArgs},
+			map[string]string{"type": "function_call", "call_id": "git-commit", "name": "bash", "arguments": commitArgs},
 			map[string]string{"type": "function_call_output", "call_id": "one", "output": log},
 			map[string]string{"type": "function_call_output", "call_id": "two", "output": schema},
 			map[string]string{"type": "function_call_output", "call_id": "limit", "output": atLimit},
@@ -117,6 +128,8 @@ func TestToolOutputTrim(t *testing.T) {
 			map[string]string{"type": "function_call_output", "call_id": "shell-browser", "output": shellBrowserReceipt},
 			map[string]string{"type": "function_call_output", "call_id": "eval-browser", "output": evalBrowserReceipt},
 			map[string]string{"type": "function_call_output", "call_id": "failed-browser", "output": failedBrowserReceipt},
+			map[string]string{"type": "function_call_output", "call_id": "git-file", "output": source},
+			map[string]string{"type": "function_call_output", "call_id": "git-commit", "output": commitDiff},
 		},
 	})
 	if err != nil {
@@ -147,6 +160,9 @@ func TestToolOutputTrim(t *testing.T) {
 		!strings.Contains(view, "error: missing target γ\r\n") || !strings.Contains(view, "warning: target configuration differs\r\n") ||
 		!strings.Contains(view, "source lines 3–12") || !strings.HasSuffix(view, "exit code 2") || outputs["two"] != schema || outputs["limit"] != atLimit {
 		t.Fatalf("unexpected trim or fallback: %s", view)
+	}
+	if outputs["git-file"] != source {
+		t.Fatal("Git file read did not reach the upstream verbatim")
 	}
 	originals := map[string]string{ref: log}
 	for _, example := range []struct{ id, full, kept string }{
@@ -183,6 +199,39 @@ func TestToolOutputTrim(t *testing.T) {
 		if err := json.Unmarshal([]byte(retrieved), &receipt); err != nil || receipt.Result.IsError || len(receipt.Result.Content) != 1 ||
 			json.Unmarshal([]byte(receipt.Result.Content[0].Text), &original) != nil || original.Text != expected {
 			t.Fatalf("original unavailable or changed: %s", retrieved)
+		}
+	}
+
+	// Expire only the archived original, leaving the committed view in place.
+	db, err := sql.Open("sqlite3", filepath.Join(state, "groups", "default", "archive.sqlite")+"?_busy_timeout=5000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	updated, err := db.Exec(`UPDATE archive_entries SET expires=1 WHERE session=? AND ref=?`, "owner", ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := updated.RowsAffected(); err != nil || n != 1 {
+		t.Fatalf("expired %d originals, want 1: %v", n, err)
+	}
+	for run := range 2 {
+		forwarded, headers := request(second, "/v1/responses", "owner", string(body))
+		if err := json.Unmarshal([]byte(forwarded), &wire); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(forwarded, ref) || headers.Get("X-Foldport-Jev-Refs") != "3" || modelCalls.Load() != 1 {
+			t.Fatalf("replay %d kept an expired ref, changed other refs, or called the classifier again", run+1)
+		}
+		found := false
+		for _, item := range wire.Input {
+			if item.CallID == "one" && item.Output == log {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("replay %d did not restore the original tool output", run+1)
 		}
 	}
 }

@@ -19,17 +19,21 @@ const Filename = "prompt-metrics.sqlite"
 
 const Resource = "promptstats"
 
-// Snapshot is the estimated prompt composition captured when forwarding a request.
+// Snapshot records estimated prompt composition and any provider-reported usage.
 type Snapshot struct {
-	At            time.Time      `json:"at"`
-	Model         string         `json:"model"`
-	Window        int            `json:"window"`
-	InputTokens   int            `json:"inputTokens"`
-	SentTokens    int            `json:"sentTokens"`
-	SavedTokens   int            `json:"savedTokens"`
-	FoldTokens    int            `json:"foldTokens"`
-	PointerTokens int            `json:"pointerTokens"`
-	Parts         map[string]int `json:"parts"`
+	At                       time.Time           `json:"at"`
+	Model                    string              `json:"model"`
+	Window                   int                 `json:"window"`
+	InputTokens              int                 `json:"inputTokens"`
+	SentTokens               int                 `json:"sentTokens"`
+	SavedTokens              int                 `json:"savedTokens"`
+	FoldTokens               int                 `json:"foldTokens"`
+	PointerTokens            int                 `json:"pointerTokens"`
+	Parts                    map[string]int      `json:"parts"`
+	ProviderInputTokens      *int64              `json:"providerInputTokens,omitempty"`
+	ProviderCachedTokens     *int64              `json:"providerCachedTokens,omitempty"`
+	SavingsAttribution       *SavingsAttribution `json:"savingsAttribution,omitempty"`
+	SavingsAttributionTotals *SavingsAttribution `json:"savingsAttributionTotals,omitempty"`
 }
 
 type Store struct {
@@ -45,7 +49,7 @@ const schema = `CREATE TABLE IF NOT EXISTS prompt_metrics (
 	total_saved_tokens INTEGER NOT NULL,
 	snapshot BLOB NOT NULL,
 	PRIMARY KEY (storage_group, session)
-) WITHOUT ROWID;` + ompHandoffSchema
+) WITHOUT ROWID;` + ompHandoffSchema + savingsSchema
 
 func Open(path string) (*Store, error) {
 	if strings.TrimSpace(path) == "" {
@@ -74,7 +78,7 @@ func Open(path string) (*Store, error) {
 	uri := url.URL{
 		Scheme:   "file",
 		Path:     filepath.ToSlash(path),
-		RawQuery: "mode=rw&_busy_timeout=5000&_journal_mode=WAL&_synchronous=NORMAL",
+		RawQuery: "mode=rw&_busy_timeout=5000&_journal_mode=WAL&_synchronous=NORMAL&_txlock=immediate",
 	}
 	db, err := sql.Open("sqlite3", uri.String())
 	if err != nil {
@@ -89,12 +93,22 @@ func Open(path string) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
-func (s *Store) Record(ctx context.Context, group, session string, snapshot Snapshot) error {
+func (s *Store) Record(ctx context.Context, group, session string, snapshot Snapshot, trace *Trace) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := recordSavings(ctx, tx, group, session, &snapshot, trace); err != nil {
+		return err
+	}
 	body, err := json.Marshal(snapshot)
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO prompt_metrics
+	// A request that began earlier can finish last and change cumulative totals.
+	// Preserve the newest sample while refreshing its cumulative field in that case.
+	_, err = tx.ExecContext(ctx, `INSERT INTO prompt_metrics
 		(storage_group, session, first_at, latest_at, requests, total_saved_tokens, snapshot)
 		VALUES (?1, ?2, ?3, ?3, 1, ?4, ?5)
 		ON CONFLICT (storage_group, session) DO UPDATE SET
@@ -102,7 +116,13 @@ func (s *Store) Record(ctx context.Context, group, session string, snapshot Snap
 			latest_at = max(latest_at, excluded.latest_at),
 			requests = requests + 1,
 			total_saved_tokens = total_saved_tokens + excluded.total_saved_tokens,
-			snapshot = CASE WHEN excluded.latest_at > latest_at THEN excluded.snapshot ELSE snapshot END`,
-		group, session, snapshot.At.UnixNano(), int64(snapshot.SavedTokens), body)
-	return err
+			snapshot = CASE WHEN excluded.latest_at > latest_at THEN excluded.snapshot
+				WHEN ?6 THEN CAST(json_set(CAST(snapshot AS TEXT), '$.savingsAttributionTotals',
+					json_extract(CAST(excluded.snapshot AS TEXT), '$.savingsAttributionTotals')) AS BLOB)
+				ELSE snapshot END`,
+		group, session, snapshot.At.UnixNano(), int64(snapshot.SavedTokens), body, snapshot.SavingsAttribution != nil)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }

@@ -61,7 +61,7 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
     });
     const { wire, events } = client;
     const model = { ...wire.models[0], provider: wire.name, api: wire.api, baseUrl: wire.baseUrl };
-    const sessionManager = { getSessionId: () => 'parent-session', getLeafEntry: () => ({ id: 'parent-tip' }) };
+    const sessionManager = { getSessionId: () => 'parent-session', getLeafEntry: () => ({ id: 'parent-tip' }), getChildren: () => [] };
     const ctx = { model, sessionManager, agent: { kind: 'main' } };
     for (const callback of events.get('session_start')) await callback({}, ctx);
     const checkpoint = client.registered.get('foldport_task_checkpoint');
@@ -85,6 +85,7 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
         tools: definitions.map(tool => ({ name: tool.name, description: tool.description, parameters: tool.parameters })),
       }, {
         apiKey: wire.apiKey,
+        ...(onPayload ? { transformContext: messages => messages } : {}),
         ...(onPayload ? { onPayload: payload => callback({ payload, advisor }, ctx) } : {}),
       });
       const result = await stream.result();
@@ -102,6 +103,7 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
     assert.equal(main.owner, 'parent-session');
     assert.equal(main.profile, 'primary');
     assert.equal(main.headers.get('x-foldport-history-budget-tokens'), null);
+    assert.equal(main.headers.get('x-foldport-omp-lineage'), 'parent-tip');
     assert.equal(new Set([main.owner, left.owner, right.owner, next.owner]).size, 4);
     for (const response of [left, right, next]) {
       assert.match(response.owner, /^omp-advisor-[a-f0-9]{64}$/);
@@ -109,6 +111,7 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
       assert.equal(response.headers.get('x-foldport-history-budget-tokens'), '24000');
       assert.equal(response.headers.get('x-foldport-context-tokens'), String(model.contextWindow));
       assert.equal(response.headers.get('x-foldport-omp-tip'), null);
+      assert.equal(response.headers.get('x-foldport-omp-lineage'), null);
       assert.equal(response.body.biliJevHostSession, response.owner);
     }
     assert.equal((await send('retry', await prepare(first), first)).owner, left.owner);
@@ -119,6 +122,7 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
     const stateless = await send('side-request', [], undefined, false);
     assert.equal(stateless.owner, null);
     assert.equal(stateless.headers.get('x-foldport-stateless'), '1');
+    assert.equal(stateless.headers.get('x-foldport-omp-lineage'), null);
 
     const retrieve = firstTools.find(tool => tool.name === 'foldport_retrieve');
     const args = { ref: 'fp_AAAAAAAAAAAAAAAAAAAAAA' };

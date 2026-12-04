@@ -384,6 +384,18 @@ func renderAuthored(ctx context.Context, body []byte, items []item, views []arch
 	var hint strings.Builder
 	trace := promptstats.From(ctx)
 	j, last, removed := 0, 0, 0
+	edits := summaryReplayEdits(body, items, views)
+	writeThrough := func(end int) {
+		for len(edits) > 0 && edits[0].end <= end {
+			edit := edits[0]
+			out.Write(body[last:edit.start])
+			out.Write(edit.arguments)
+			last = edit.end
+			edits = edits[1:]
+		}
+		out.Write(body[last:end])
+		last = end
+	}
 	for i := 0; i < len(offers) || j < len(views); {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -391,7 +403,7 @@ func renderAuthored(ctx context.Context, body []byte, items []item, views []arch
 		if j < len(views) && (i == len(offers) || views[j].First < offers[i].First) {
 			v := views[j]
 			lo, hi := items[v.First].start, items[v.Past-1].end
-			out.Write(body[last:lo])
+			writeThrough(lo)
 			msg := authoredMessage(v.Ref, v.Topic, v.Summary)
 			out.Write(msg)
 			measureHistory(trace, body, items[v.First:v.Past], msg)
@@ -423,19 +435,18 @@ func renderAuthored(ctx context.Context, body []byte, items []item, views []arch
 		// Append a developer instruction after the last complete input value:
 		// historical message bytes and the adjacency of tool pairs stay intact.
 		at := items[len(items)-1].end
-		out.Write(body[last:at])
+		writeThrough(at)
 		out.WriteByte(',')
 		msg, _ := json.Marshal(struct {
 			Role    string `json:"role"`
 			Content string `json:"content"`
 		}{"developer", hint.String()})
 		out.Write(msg)
-		last = at
 		if structured && offered != nil {
 			*offered = true
 		}
 	}
-	out.Write(body[last:])
+	writeThrough(len(body))
 	return out.Bytes(), nil
 }
 

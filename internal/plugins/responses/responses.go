@@ -75,15 +75,22 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	call := pluginrt.FromContext(ctx)
 	window := h.contextTokens
+	var branch ompwire.Branch
+	var captureFolds bool
+	var lineage string
+	owned := !stateless && call != nil && host.Owns(r.Header, call.Session)
 	var trace *promptstats.Trace
 	original := body
 	if h.metrics != nil && !stateless && call != nil && call.Session != "" {
-		ctx, trace = promptstats.WithTrace(ctx)
+		branch, captureFolds = ompwire.HandoffBranch(r.Header, call.Session)
+		if owned {
+			lineage = branch.Lineage
+		}
+		ctx, trace = promptstats.WithTrace(ctx, lineage)
 	}
 	offers := false
 	if !stateless && h.route.Workflow != "" {
 		host.Attach(call)
-		owned := host.Owns(r.Header, call.Session)
 		if owned {
 			if n, err := strconv.ParseInt(r.Header.Get("X-Foldport-Context-Tokens"), 10, 32); err == nil && n > 0 {
 				window = int(n)
@@ -101,7 +108,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if err != nil && ctx.Err() == nil && f.Recover != nil && f.Recover(ctx, err) {
 				f.HistoryOffers = false
 				if trace != nil {
-					*trace = promptstats.Trace{}
+					trace.Reset()
 				}
 				err = nil
 			}
@@ -144,8 +151,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.route.Relay.ServeHTTP(w, r)
 		return
 	}
-	branch, captureFolds := ompwire.HandoffBranch(r.Header, call.Session)
 	snapshot, folds := snapshotPrompt(original, body, window, trace, captureFolds)
+	trace.Finish()
 	var onSuccess func()
 	if captureFolds {
 		onSuccess = func() {
@@ -164,9 +171,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !completion.Successful() {
 			return
 		}
+		snapshot.ProviderInputTokens, snapshot.ProviderCachedTokens = completion.ProviderUsage()
+		if !completion.Attributable() {
+			trace = nil
+		}
 		storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		defer cancel()
-		if err := h.metrics.Record(storeCtx, call.Group, call.Session, snapshot); err != nil {
+		if err := h.metrics.Record(storeCtx, call.Group, call.Session, snapshot, trace); err != nil {
 			log.Printf("record context metrics for request %s: %v", call.RequestID, err)
 		}
 	}()

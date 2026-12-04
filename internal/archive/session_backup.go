@@ -32,6 +32,7 @@ type backupTable struct {
 	metrics       bool
 	optional      bool
 	ordered       bool
+	extension     bool // omitted from portable backups with no rows for this session
 }
 
 // Keep the portable format independent of physical IDs, FTS tables and triggers.
@@ -46,6 +47,8 @@ var backupTables = [...]backupTable{
 	{name: "bili_import_refs", columns: "session, ref, clean", optional: true},
 	{name: "prompt_metrics", columns: "storage_group, session, first_at, latest_at, requests, total_saved_tokens, snapshot", metrics: true},
 	{name: "omp_handoff_sources", columns: "storage_group, session, boundary, forwarded_at, source", metrics: true},
+	{name: "prompt_savings", columns: "storage_group, session, first_saved_tokens, replay_saved_tokens", metrics: true, optional: true, extension: true},
+	{name: "prompt_replacement_seen", columns: "storage_group, session, lineage, kind, fingerprint, original_weight, replacement_weight", metrics: true, optional: true, extension: true},
 }
 
 func (t backupTable) ddl() string { return "CREATE TABLE " + t.name + " (" + t.columns + ")" }
@@ -131,8 +134,10 @@ func ExportSession(ctx context.Context, state, destination string, b SessionBack
 		return err
 	}
 	for _, t := range backupTables {
-		if _, err := tx.ExecContext(ctx, t.ddl()); err != nil {
-			return err
+		if !t.extension {
+			if _, err := tx.ExecContext(ctx, t.ddl()); err != nil {
+				return err
+			}
 		}
 		source := "archive"
 		if t.metrics {
@@ -149,6 +154,18 @@ func ExportSession(ctx context.Context, state, destination string, b SessionBack
 			}
 		}
 		where, args := t.scope(b)
+		if t.extension {
+			var hasRows bool
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM "+source+"."+t.name+" WHERE "+where+")", args...).Scan(&hasRows); err != nil {
+				return err
+			}
+			if !hasRows {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, t.ddl()); err != nil {
+				return err
+			}
+		}
 		query := "INSERT INTO main." + t.name + " SELECT " + t.columns + " FROM " + source + "." + t.name + " WHERE " + where
 		if t.ordered {
 			query += " ORDER BY rowid"
@@ -192,8 +209,13 @@ func InspectSessionBackup(ctx context.Context, path string) (SessionBackup, erro
 		return fail(errors.New("unrecognized backup format"))
 	}
 	want := map[string]string{"backup_manifest": backupManifest}
+	optional := make(map[string]string)
 	for _, t := range backupTables {
-		want[t.name] = t.ddl()
+		if t.extension {
+			optional[t.name] = t.ddl()
+		} else {
+			want[t.name] = t.ddl()
+		}
 	}
 	rows, err := db.QueryContext(ctx, "SELECT name, sql FROM sqlite_schema")
 	if err != nil {
@@ -205,7 +227,11 @@ func InspectSessionBackup(ctx context.Context, path string) (SessionBackup, erro
 		if err := rows.Scan(&name, &definition); err != nil {
 			return fail(err)
 		}
-		if want[name] != definition {
+		expected, known := want[name]
+		if !known {
+			expected, known = optional[name]
+		}
+		if !known || definition != expected {
 			return fail(errors.New("unexpected backup schema"))
 		}
 		delete(want, name)
@@ -343,8 +369,9 @@ func ImportSession(ctx context.Context, state, source string, b SessionBackup) e
 	if err != nil {
 		return err
 	}
-	var needsMetrics bool
-	err = input.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM prompt_metrics) OR EXISTS(SELECT 1 FROM omp_handoff_sources)`).Scan(&needsMetrics)
+	var needsMetrics, hasExtensions bool
+	err = input.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM prompt_metrics) OR EXISTS(SELECT 1 FROM omp_handoff_sources),
+		EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('prompt_savings','prompt_replacement_seen'))`).Scan(&needsMetrics, &hasExtensions)
 	input.Close()
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidBackup, err)
@@ -369,9 +396,9 @@ func ImportSession(ctx context.Context, state, source string, b SessionBackup) e
 			return err
 		}
 	}
-	if needsMetrics {
+	if needsMetrics || hasExtensions {
 		path := filepath.Join(state, promptstats.Filename)
-		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) || (err == nil && hasExtensions) {
 			metrics, err := promptstats.Open(path)
 			if err != nil {
 				return err
@@ -390,6 +417,20 @@ func ImportSession(ctx context.Context, state, source string, b SessionBackup) e
 		for _, t := range backupTables {
 			where, args := t.scope(b)
 			input := "backup." + t.name
+			if t.extension {
+				exists, err := archiveTableExists(ctx, tx, "backup", t.name)
+				if err != nil {
+					return err
+				}
+				if !exists {
+					if hasMetrics {
+						if err := requireEmptyBackupTable(ctx, tx, t.name, where, args); err != nil {
+							return err
+						}
+					}
+					continue
+				}
+			}
 			var foreign bool
 			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM "+input+" WHERE ("+where+") IS NOT TRUE)", args...).Scan(&foreign); err != nil {
 				return fmt.Errorf("%w: %v", ErrInvalidBackup, err)
@@ -410,6 +451,22 @@ func ImportSession(ctx context.Context, state, source string, b SessionBackup) e
 		}
 		return nil
 	})
+}
+
+func requireEmptyBackupTable(ctx context.Context, tx *sql.Tx, name, where string, args []any) error {
+	exists, err := archiveTableExists(ctx, tx, "metrics", name)
+	if err != nil || !exists {
+		return err
+	}
+	var occupied bool
+	query := "SELECT EXISTS(SELECT 1 FROM metrics." + name + " WHERE " + where + ")"
+	if err := tx.QueryRowContext(ctx, query, args...).Scan(&occupied); err != nil {
+		return err
+	}
+	if occupied {
+		return ErrBackupConflict
+	}
+	return nil
 }
 
 func importBackupTable(ctx context.Context, tx *sql.Tx, t backupTable, schema, where string, args []any) error {

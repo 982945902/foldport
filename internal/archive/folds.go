@@ -44,6 +44,7 @@ type FoldOffer struct {
 type FoldView struct {
 	First, Past         int
 	Ref, Topic, Summary string
+	OfferID             string
 }
 
 // Look up placements on the current transcript. Both endpoints must match,
@@ -53,7 +54,7 @@ func currentFolds(ctx context.Context, tx *sql.Tx, session string, now int64) ([
 	rows, err := tx.QueryContext(ctx, `WITH units AS MATERIALIZED (
 	    SELECT first,past,start_ref,end_ref,sum(past-first) OVER (ORDER BY first) AS covered
 	    FROM history_offers WHERE session=?1 AND (expires IS NULL OR expires>?2)
-	) SELECT a.first,b.past,s.ref,s.topic,s.summary FROM history_summaries s
+	) SELECT a.first,b.past,s.ref,s.topic,s.summary,s.start_ref,s.end_ref FROM history_summaries s
 	JOIN units a ON a.start_ref=s.start_ref JOIN units b ON b.end_ref=s.end_ref
 	JOIN archive_entries e ON e.session=s.session AND e.ref=s.ref AND e.kind='history_block'
 	WHERE s.session=?1 AND (e.expires IS NULL OR e.expires>?2) AND a.first<=b.first
@@ -65,11 +66,13 @@ func currentFolds(ctx context.Context, tx *sql.Tx, session string, now int64) ([
 	var views []FoldView
 	for rows.Next() {
 		var v FoldView
-		if err := rows.Scan(&v.First, &v.Past, &v.Ref, &v.Topic, &v.Summary); err != nil {
+		var start, end string
+		if err := rows.Scan(&v.First, &v.Past, &v.Ref, &v.Topic, &v.Summary, &start, &end); err != nil {
 			return nil, err
 		}
 		// A fork may make an older, longer placement eligible again.
 		if len(views) == 0 || views[len(views)-1].Past <= v.First {
+			v.OfferID = foldOfferID(session, start, end)
 			views = append(views, v)
 		}
 	}
@@ -130,6 +133,7 @@ func matchSummaries(ctx context.Context, db foldReader, session string, now int6
 			lo++
 		}
 		if lo == hi {
+			v.OfferID = foldOfferID(session, start, end)
 			views = append(views, v)
 		}
 	}

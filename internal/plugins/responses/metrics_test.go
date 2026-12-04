@@ -20,11 +20,11 @@ func TestPromptSnapshotOnlyCountsSurvivingReplacements(t *testing.T) {
 	before := fmt.Appendf(nil, `{"model":"example","instructions":"Use tools.","tools":[{"name":"read"}],"input":[%s,%s,%s]}`, originalMessage, fmt.Sprintf(result, original), media)
 	after := fmt.Appendf(nil, `{"model":"example","instructions":"Use tools.","tools":[{"name":"read"}],"input":[%s,%s,%s,%s]}`, summary, fmt.Sprintf(result, pointer), media,
 		`{"role":"assistant","content":"[Foldport history fold: fp_CAAAAAAAAAAAAAAAAAAAAA]\nUnverified content."}`)
-	_, trace := promptstats.WithTrace(context.Background())
+	_, trace := promptstats.WithTrace(context.Background(), "test-branch")
 	trace.RecordHistory(promptstats.Weight(originalMessage), []byte(summary))
 	trace.RecordHistory(promptstats.Weight(originalMessage), []byte(expanded))
-	trace.RecordPointer("visible", original, []byte(pointer))
-	trace.RecordPointer("removed", original, []byte(pointer))
+	trace.RecordPointer("visible", "visible-proof", original, []byte(pointer))
+	trace.RecordPointer("removed", "removed-proof", original, []byte(pointer))
 	s, folds := snapshotPrompt(before, after, 4096, trace, true)
 	if len(folds) != 1 || folds[0].Ref != "fp_AAAAAAAAAAAAAAAAAAAAAA" || folds[0].Text != "The prior decision." {
 		t.Fatalf("handoff includes summaries absent from the final owned projection: %+v", folds)
@@ -41,7 +41,7 @@ func TestPromptSnapshotOnlyCountsSurvivingReplacements(t *testing.T) {
 func TestPromptSnapshotCountsCompactHandoffAsSummary(t *testing.T) {
 	const handoff = `{"type":"message","role":"user","content":[{"type":"input_text","text":"[Foldport compact handoff]\nArchived summaries for context. To read the original, call foldport_expand with the ref.\n\nfp_AAAAAAAAAAAAAAAAAAAAAA\nPrior summary carried across OMP compaction."}]}`
 	body := fmt.Appendf(nil, `{"model":"example","input":[%s,{"role":"user","content":"next step"}]}`, handoff)
-	_, trace := promptstats.WithTrace(context.Background())
+	_, trace := promptstats.WithTrace(context.Background(), "")
 	s, folds := snapshotPrompt(body, body, 4096, trace, true)
 	if s.Parts["summaries"] == 0 {
 		t.Fatalf("expected compact handoff tokens in summaries bucket: %+v", s.Parts)

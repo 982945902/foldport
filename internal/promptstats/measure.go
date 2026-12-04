@@ -14,17 +14,37 @@ type traceKey struct{}
 // Trace keeps only weights and fingerprints. Matching the final payload avoids
 // counting a replacement discarded by a later projection or fallback.
 type Trace struct {
-	history  map[[sha256.Size]byte][]int
+	lineage  string
+	history  map[[sha256.Size]byte][]replacementWeight
 	pointers map[string]pointer
+	emitted  []replacement
 }
 
 type pointer struct {
 	digest [sha256.Size]byte
-	delta  int
+	proof  string
+	weight replacementWeight
 }
 
-func WithTrace(ctx context.Context) (context.Context, *Trace) {
-	t := &Trace{}
+type replacementWeight struct{ original, replacement int }
+
+func (w replacementWeight) delta() int { return w.original - w.replacement }
+
+type replacementKind uint8
+
+const (
+	historyReplacement replacementKind = iota
+	pointerReplacement
+)
+
+type replacement struct {
+	kind   replacementKind
+	digest [sha256.Size]byte
+	weight replacementWeight
+}
+
+func WithTrace(ctx context.Context, lineage string) (context.Context, *Trace) {
+	t := &Trace{lineage: lineage}
 	return context.WithValue(ctx, traceKey{}, t), t
 }
 
@@ -33,19 +53,28 @@ func From(ctx context.Context) *Trace {
 	return t
 }
 
+func (t *Trace) Reset() { *t = Trace{lineage: t.lineage} }
+
+// Finish releases projection candidates once the final input has been measured.
+func (t *Trace) Finish() { t.history, t.pointers = nil, nil }
+
 func (t *Trace) RecordHistory(before int, replacement []byte) {
 	if t.history == nil {
-		t.history = make(map[[sha256.Size]byte][]int)
+		t.history = make(map[[sha256.Size]byte][]replacementWeight)
 	}
 	key := sha256.Sum256(replacement)
-	t.history[key] = append(t.history[key], before-Weight(replacement))
+	t.history[key] = append(t.history[key], replacementWeight{before, Weight(replacement)})
 }
 
-func (t *Trace) RecordPointer(callID string, before, replacement []byte) {
+func (t *Trace) RecordPointer(callID, proof string, before, replacement []byte) {
 	if t.pointers == nil {
 		t.pointers = make(map[string]pointer)
 	}
-	t.pointers[callID] = pointer{sha256.Sum256(replacement), Weight(before) - Weight(replacement)}
+	p := pointer{digest: sha256.Sum256(replacement), weight: replacementWeight{Weight(before), Weight(replacement)}}
+	if t.lineage != "" {
+		p.proof = proof
+	}
+	t.pointers[callID] = p
 }
 
 func (t *Trace) MatchHistory(raw []byte) (delta int, matched bool) {
@@ -58,7 +87,11 @@ func (t *Trace) MatchHistory(raw []byte) (delta int, matched bool) {
 		return 0, false
 	}
 	t.history[key] = matches[1:]
-	return matches[0], true
+	if t.lineage != "" {
+		// The actual emitted summary includes its archive fold reference.
+		t.emitted = append(t.emitted, replacement{historyReplacement, key, matches[0]})
+	}
+	return matches[0].delta(), true
 }
 
 func (t *Trace) MatchPointer(callID string, raw []byte) int {
@@ -67,7 +100,15 @@ func (t *Trace) MatchPointer(callID string, raw []byte) int {
 	}
 	if p, ok := t.pointers[callID]; ok && p.digest == sha256.Sum256(raw) {
 		delete(t.pointers, callID)
-		return p.delta
+		if t.lineage != "" {
+			// The Jev view proof already binds the tool, call and original result.
+			var evidence [2 * sha256.Size]byte
+			proof := sha256.Sum256([]byte(p.proof))
+			copy(evidence[:sha256.Size], proof[:])
+			copy(evidence[sha256.Size:], p.digest[:])
+			t.emitted = append(t.emitted, replacement{pointerReplacement, sha256.Sum256(evidence[:]), p.weight})
+		}
+		return p.weight.delta()
 	}
 	return 0
 }

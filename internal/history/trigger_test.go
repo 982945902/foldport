@@ -119,9 +119,14 @@ func TestTokenNudgeStructuredGrantSurvivesQuietProjection(t *testing.T) {
 	const declaration = `{"type":"function","name":"foldport_submit_summary","description":"Foldport history"}`
 	old := strings.Repeat("old ", 6000)
 	recent := strings.Repeat("new ", 32000)
-	project := func(tools string) []byte {
+	project := func(tools string, tail ...string) []byte {
 		t.Helper()
-		body := fmt.Appendf(nil, `{"tools":[%s],"input":[{"role":"user","content":"start"},{"role":"assistant","content":%q},{"role":"user","content":%q},{"role":"assistant","content":"keep"},{"role":"user","content":"recent"}]}`, tools, old, recent)
+		body := fmt.Appendf(nil, `{"tools":[%s],"input":[{"role":"user","content":"start"},{"role":"assistant","content":%q},{"role":"user","content":%q},{"role":"assistant","content":"keep"},{"role":"user","content":"recent"}`, tools, old, recent)
+		for _, item := range tail {
+			body = append(body, ',')
+			body = append(body, item...)
+		}
+		body = append(body, ']', '}')
 		out, err := Project(ctx, store, session, 0, body, p)
 		if err != nil {
 			t.Fatal(err)
@@ -139,6 +144,13 @@ func TestTokenNudgeStructuredGrantSurvivesQuietProjection(t *testing.T) {
 	}
 	if out := project(""); !bytes.Contains(out, []byte(summary)) || bytes.Contains(out, []byte(old)) {
 		t.Fatal("expected the committed summary to replay after quiet projection")
+	}
+	args := fmt.Sprintf(`{"summaries":[{"offer_id":%q,"summary":%q}]}`, offer, summary)
+	call := fmt.Sprintf(`{"type":"function_call","call_id":"call_followup","name":"foldport_submit_summary","arguments":%q}`, args)
+	result := fmt.Sprintf(`{"results":[{"offer_id":%q,"ref":%q}]}`, offer, ref)
+	receipt := fmt.Sprintf(`{"type":"function_call_output","call_id":"call_followup","output":%q}`, result)
+	if out := project(declaration, call, receipt); bytes.Count(out, []byte(summary)) != 1 || !bytes.Contains(out, []byte(receipt)) || bytes.Contains(out, []byte(old)) {
+		t.Fatal("token-triggered replay should send one summary and the original receipt")
 	}
 }
 

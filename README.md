@@ -163,6 +163,7 @@ GOMAXPROCS=1 go run -p 1 ./cmd/foldport-dashboard -state .state -omp-agent "$HOM
 Open `http://127.0.0.1:18645` (loopback-only, separate process, opens archives read-only; pass `-health` if the proxy listens on a non-default port):
 
 - **Session Explorer & Metrics**: Filter by storage group and live OMP status; inspect Foldport folds, Bili-migrated blocks, Jev raw outputs/ref counts, and per-request model/token estimates & cumulative savings persisted in `prompt-metrics.sqlite`.
+- **Provider Usage & Savings Attribution**: The session context API exposes `providerInputTokens` and `providerCachedTokens` when reported by Responses. `savingsAttribution` splits the latest successful OMP request's estimated savings into `firstSavedTokens` and `replaySavedTokens` for the current branch. `savingsAttributionTotals` sums classified requests in the session. Attribution starts when the client sends branch identity. Older requests still contribute to the overall estimate, and provider counts describe the whole request.
 - **Live Profile Overrides**: Set a global default profile or per-session overrides persisted in `-state`. Precedence: **session override → global override → client header → existing session binding** (choose client-decided globally to restore default routing; clear active overrides in the Dashboard before deleting a profile from `foldport.json`).
 - **OMP Process Detection**: Uses `lsof` to detect OMP session ownership locks and legacy session files. Initial open loads in the background, subsequent refreshes serve cached snapshots instantly, and transient scan failures retain the last good status for 1 minute before showing unobserved.
 
@@ -209,6 +210,7 @@ curl --fail -X PUT "$backup" -H "X-Foldport-Session: $session" \
 
 - **Exclusive vs. Shared Restore**: `PUT` defaults to `exclusive` (writing `.state/exclusive/<session-sha256>.sqlite` with its own WAL while keeping the original group for config/metrics; existing shared rows must be cleared first). Pass `X-Foldport-Storage-Strategy: shared` to import into the shared group database instead.
 - **Safety & Scope**: Returns **HTTP 409** if requests are in flight, session ID/group mismatches, or conflicting rows exist; the target group must exist and new bindings require the original profile. Sub-sessions back up independently; OMP logs, attachments, and tickets remain in their own stores; original retention expirations are preserved.
+- **Savings Attribution**: Backups preserve cumulative savings and the replacement records used to recognize replay after restore. Current gateways read older backups. Backups containing attribution require a gateway that supports those records.
 
 ---
 
@@ -387,3 +389,4 @@ go run ./cmd/foldport-import-bili \
 - **Pinned Reference Catalogs**:
   - [Bili Context capability catalog](docs/bili-context.md)
   - [Headroom capability catalog](docs/headroom.md)
+  - [Upstream adoption TODO](docs/upstream-todo.md)

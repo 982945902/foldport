@@ -312,6 +312,7 @@ export function registerFoldport(pi, {
           const branch = owner?.branch;
           headers.delete('X-Foldport-Omp-Tip');
           headers.delete('X-Foldport-Omp-Boundary');
+          headers.delete('X-Foldport-Omp-Lineage');
           headers.delete('X-Foldport-History-Budget-Tokens');
           if (branch) {
             headers.set('X-Foldport-Omp-Tip', branch.tip);
@@ -321,6 +322,7 @@ export function registerFoldport(pi, {
             headers.set('X-Bili-Plugin', 'omp');
             headers.set('X-Bili-Plugin-Conversation', owner.id);
             headers.set('X-Bili-Host-Recovery-Owner', 'omp');
+            if (branch?.lineage) headers.set('X-Foldport-Omp-Lineage', branch.lineage);
             if (Number.isSafeInteger(model.contextWindow) && model.contextWindow > 0) {
               headers.set('X-Foldport-Context-Tokens', String(model.contextWindow));
             }

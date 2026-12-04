@@ -33,7 +33,10 @@ func Native(headers http.Header) bool {
 }
 
 func StripHeaders(headers http.Header) {
-	for _, name := range [...]string{"X-Bili-Host-Recovery-Owner", "X-Bili-Plugin", "X-Bili-Plugin-Conversation", "X-Bili-Pf-Delta"} {
+	for _, name := range [...]string{
+		"X-Bili-Host-Recovery-Owner", "X-Bili-Plugin", "X-Bili-Plugin-Conversation", "X-Bili-Pf-Delta",
+		"X-Foldport-Omp-Lineage",
+	} {
 		headers.Del(name)
 	}
 }
@@ -106,6 +109,7 @@ func (h Host) OptedIn(headers http.Header) bool {
 type Branch struct {
 	Tip      string
 	Boundary string
+	Lineage  string
 }
 
 func ValidEntryID(id string) bool {
@@ -145,6 +149,9 @@ func HandoffBranch(headers http.Header, session string) (Branch, bool) {
 			return Branch{}, false
 		}
 		branch.Boundary = ids[0]
+	}
+	if ids := headers.Values("X-Foldport-Omp-Lineage"); len(ids) == 1 && ValidEntryID(ids[0]) {
+		branch.Lineage = ids[0]
 	}
 	return branch, true
 }

@@ -17,7 +17,23 @@ function boundary(manager, entry = manager.getLeafEntry()) {
 
 export function requestBranch(manager) {
   const tip = manager.getLeafEntry();
-  return tip && { tip: tip.id, boundary: boundary(manager, tip)?.id };
+  if (!tip) return;
+  const branch = { tip: tip.id };
+  let canResolveLineage = typeof manager.getChildren === 'function';
+  for (let entry = tip; entry; entry = parent(manager, entry)) {
+    if (!branch.boundary && (entry.type === 'compaction' || entry.type === 'reset_boundary')) {
+      branch.boundary = entry.id;
+    }
+    if (canResolveLineage) {
+      // SessionManager keeps children in journal append order. The first child
+      // continues its parent's lineage. Each later child starts a separate one.
+      const first = entry.parentId ? manager.getChildren(entry.parentId)[0] : undefined;
+      if (!entry.parentId || (first && first.id !== entry.id)) branch.lineage = entry.id;
+      if (!first || branch.lineage) canResolveLineage = false;
+    }
+    if (!canResolveLineage && branch.boundary) break;
+  }
+  return branch;
 }
 
 function containsTip(manager, entry, stop, tip) {

@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { registerHandoff } from './handoff.mjs';
+import { registerHandoff, requestBranch } from './handoff.mjs';
 import { runTaskCheckpoint } from './task-checkpoint.mjs';
 
 const fold = { ref: 'fp_AAAAAAAAAAAAAAAAAAAAAA', text: 'A completed decision.' };
@@ -23,6 +23,7 @@ function session() {
   const manager = {
     getLeafEntry: () => entries.get(leaf),
     getEntry: id => entries.get(id),
+    getChildren: id => [...entries.values()].filter(entry => entry.parentId === id),
     getEntries: () => [...entries.values()],
     getSessionId: () => owner,
   };
@@ -56,6 +57,26 @@ function session() {
   }
   return { install, manager, addEntry, branch: id => { leaf = id; }, fork: id => { owner = id; } };
 }
+
+test('request lineage survives appends, compaction and branch switches', () => {
+  const omp = session();
+  assert.deepEqual(requestBranch(omp.manager), { tip: 'compact', boundary: 'compact', lineage: 'tip' });
+  omp.addEntry({ type: 'message', id: 'main-tail' });
+  assert.deepEqual(requestBranch(omp.manager), { tip: 'main-tail', boundary: 'compact', lineage: 'tip' });
+  omp.branch('tip');
+  omp.addEntry({ type: 'message', id: 'fork' });
+  omp.addEntry({ type: 'reset_boundary', id: 'reset' });
+  assert.deepEqual(requestBranch(omp.manager), { tip: 'reset', boundary: 'reset', lineage: 'fork' });
+  omp.branch('fork');
+  omp.addEntry({ type: 'message', id: 'nested-fork' });
+  assert.deepEqual(requestBranch(omp.manager), { tip: 'nested-fork', lineage: 'nested-fork' });
+  omp.branch('main-tail');
+  assert.deepEqual(requestBranch(omp.manager), { tip: 'main-tail', boundary: 'compact', lineage: 'tip' });
+  omp.branch('other');
+  assert.deepEqual(requestBranch(omp.manager), { tip: 'other', boundary: 'other', lineage: 'sibling' });
+  const { getChildren: _getChildren, ...legacyManager } = omp.manager;
+  assert.deepEqual(requestBranch(legacyManager), { tip: 'other', boundary: 'other' });
+});
 
 test('the first request waits for the detached compact event and resume reads its journal entry', async () => {
   const omp = session();

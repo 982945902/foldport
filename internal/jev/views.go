@@ -269,6 +269,8 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 				keepExcerpt(i, "", excerpt)
 			}
 			want[i] = old
+		} else if isGitFileRead(name, x.args) {
+			continue
 		} else if isBrowserRun(name, x.args) {
 			text, ok := plainText(o)
 			if !ok {
@@ -402,7 +404,7 @@ func (v Views) Render(ctx context.Context, body []byte) ([]byte, error) {
 		out.Write(body[last:x.output.at])
 		out.Write(repl.value)
 		if trace != nil {
-			trace.RecordPointer(x.id, x.output.data, repl.value)
+			trace.RecordPointer(x.id, repl.proof, x.output.data, repl.value)
 		}
 		last = x.output.at + len(x.output.data)
 	}

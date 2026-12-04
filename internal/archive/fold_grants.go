@@ -133,6 +133,17 @@ func checkFoldOfferBranch(ctx context.Context, tx *sql.Tx, session string, proof
 	return nil
 }
 
+func foldOfferID(session, start, end string) string {
+	h := sha256.New()
+	var scratch [sha256.Size]byte
+	for _, part := range [...]string{session, start, end} {
+		binary.BigEndian.PutUint64(scratch[:8], uint64(len(part)))
+		h.Write(scratch[:8])
+		h.Write([]byte(part))
+	}
+	return "o_" + base64.RawURLEncoding.EncodeToString(h.Sum(scratch[:0])[:8])
+}
+
 func publishFoldOfferIDs(ctx context.Context, tx *sql.Tx, session string, hints []FoldOffer, minSourceBytes int, now time.Time, ttl time.Duration, trace FoldOfferTrace) ([]FoldOffer, error) {
 	if len(hints) == 0 {
 		return nil, nil
@@ -145,8 +156,6 @@ func publishFoldOfferIDs(ctx context.Context, tx *sql.Tx, session string, hints 
 		expires = min(expires, source)
 	}
 	offers := hints[:0]
-	h := sha256.New()
-	var scratch [sha256.Size]byte
 	for i := 0; i < len(hints) && len(offers) < MaxFoldOfferBatch; {
 		first := i
 		o := FoldOffer{First: hints[i].First, Past: hints[i].Past, StartRef: hints[i].StartRef, EndRef: hints[i].EndRef}
@@ -165,13 +174,7 @@ func publishFoldOfferIDs(ctx context.Context, tx *sql.Tx, session string, hints 
 			continue
 		}
 		o.SourceBytes = size
-		h.Reset()
-		for _, part := range [...]string{session, o.StartRef, o.EndRef} {
-			binary.BigEndian.PutUint64(scratch[:8], uint64(len(part)))
-			h.Write(scratch[:8])
-			h.Write([]byte(part))
-		}
-		o.ID = "o_" + base64.RawURLEncoding.EncodeToString(h.Sum(scratch[:0])[:8])
+		o.ID = foldOfferID(session, o.StartRef, o.EndRef)
 		var source strings.Builder
 		source.Grow(size + 2)
 		source.WriteByte('[')
