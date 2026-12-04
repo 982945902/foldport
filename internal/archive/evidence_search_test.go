@@ -113,11 +113,13 @@ func TestQuotedArchivePathFindsOriginalsAndSummaryOnly(t *testing.T) {
 	const session = "quoted-path"
 	const path = "/api/datasources/proxy/274/_msearch"
 	const missingOriginal = "/api/datasources/proxy/275/_msearch"
+	const handoffPath = "/api/datasources/proxy/276/_msearch"
 	for _, row := range []struct{ owner, ref, kind, body string }{
 		{session, "fp_folded", "history_block", `[{"type":"function_call","name":"bash","arguments":"{\"command\":\"query ` + path + `\"}"}]`},
 		{session, "fp_call", "tool_call", `{"command":"query ` + path + `"}`},
 		{session, "b12", "bili-summary", "Use " + missingOriginal},
 		{session, "b12:full", "bili-original", "Old request to " + missingOriginal},
+		{session, "fp_handoff", "user", ompSummaryPrefix + "\n<handoff>Last query used " + handoffPath + "</handoff>"},
 		{session, "fp_unrelated", "tool_call", `{"command":"query /api/datasources/proxy/46/_msearch"}`},
 		{"another-session", "fp_other", "tool_call", "query /api/datasources/proxy/111/_msearch"},
 	} {
@@ -143,6 +145,10 @@ func TestQuotedArchivePathFindsOriginalsAndSummaryOnly(t *testing.T) {
 	hits, err = store.Search(ctx, session, quoted(missingOriginal), 10)
 	if err != nil || len(hits) != 1 || hits[0].Ref != "b12" || hits[0].Source != "summary_only" || hits[0].OriginalRef != "" {
 		t.Fatalf("expired original was not identified: %+v, %v", hits, err)
+	}
+	hits, err = store.Search(ctx, session, quoted(handoffPath), 10)
+	if err != nil || len(hits) != 1 || hits[0].Ref != "fp_handoff" || hits[0].Source != "summary_only" || hits[0].OriginalRef != "" {
+		t.Fatalf("OMP compaction handoff was not identified as summary-only: %+v, %v", hits, err)
 	}
 	hits, err = store.Search(ctx, session, quoted("/api/datasources/proxy/111/_msearch"), 10)
 	if err != nil || len(hits) != 0 {

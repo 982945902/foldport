@@ -13,6 +13,9 @@ import (
 // the content row changes. Retention-only updates never touch the index.
 const searchableKind = `kind NOT IN ('history_block', 'fold')`
 
+// OMP archives its compaction handoff as user text without a linked original ref.
+const ompSummaryPrefix = `Context replaced. The <handoff> below is a handoff document a prior instance of you wrote from the full conversation.`
+
 func initializeSearch(tx *sql.Tx) error {
 	var installed bool
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='archive_words')`).Scan(&installed); err != nil || installed {
@@ -160,7 +163,8 @@ func (s *Store) SearchOmitting(ctx context.Context, session, query string, limit
 ), candidates AS (
     SELECT e.ref, e.kind, e.body, s.*,
            coalesce(o.ref,'') AS original_ref,
-           CASE WHEN e.kind<>'bili-summary' THEN '' WHEN o.ref IS NULL THEN 'summary_only' ELSE 'summary' END AS source,
+           CASE WHEN e.kind='user' AND instr(e.body, '` + ompSummaryPrefix + `')=1 THEN 'summary_only'
+                WHEN e.kind<>'bili-summary' THEN '' WHEN o.ref IS NULL THEN 'summary_only' ELSE 'summary' END AS source,
            CASE WHEN coverage>1 THEN instr(lower(e.body), lower(?)) ELSE 0 END AS phrase_pos
     FROM scores s JOIN archive_entries e ON e.id=s.id
     LEFT JOIN archive_entries o ON e.kind='bili-summary' AND o.session=e.session AND o.ref=e.ref||':full'
