@@ -102,3 +102,50 @@ func TestSearchReturnsSourceReceiptsAndSummaryAvailability(t *testing.T) {
 		t.Fatalf("foldport_search summary lost its original ref: %+v, %v", summaries, err)
 	}
 }
+
+func TestQuotedArchivePathFindsOriginalsAndSummaryOnly(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "archive.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	const session = "quoted-path"
+	const path = "/api/datasources/proxy/274/_msearch"
+	const missingOriginal = "/api/datasources/proxy/275/_msearch"
+	for _, row := range []struct{ owner, ref, kind, body string }{
+		{session, "fp_folded", "history_block", `[{"type":"function_call","name":"bash","arguments":"{\"command\":\"query ` + path + `\"}"}]`},
+		{session, "fp_call", "tool_call", `{"command":"query ` + path + `"}`},
+		{session, "b12", "bili-summary", "Use " + missingOriginal},
+		{session, "b12:full", "bili-original", "Old request to " + missingOriginal},
+		{session, "fp_unrelated", "tool_call", `{"command":"query /api/datasources/proxy/46/_msearch"}`},
+		{"another-session", "fp_other", "tool_call", "query /api/datasources/proxy/111/_msearch"},
+	} {
+		var expires any
+		if row.ref == "b12:full" {
+			expires = time.Now().Add(-time.Hour).UnixMicro()
+		}
+		if _, err := store.db.ExecContext(ctx, `INSERT INTO archive_entries(session,ref,kind,body,expires) VALUES (?,?,?,?,?)`, row.owner, row.ref, row.kind, row.body, expires); err != nil {
+			t.Fatal(err)
+		}
+	}
+	quoted := func(text string) string { return `"` + text + `"` }
+	hits, err := store.Search(ctx, session, quoted(path), 10)
+	if err != nil || len(hits) != 2 {
+		t.Fatalf("quoted path returned %+v, %v", hits, err)
+	}
+	for _, hit := range hits {
+		page, err := store.ReadPage(ctx, session, hit.Ref, 0, 4096)
+		if err != nil || !strings.Contains(page.Text, path) || !strings.Contains(hit.Snippet, path) {
+			t.Fatalf("search hit cannot retrieve original path: %+v, %v", hit, err)
+		}
+	}
+	hits, err = store.Search(ctx, session, quoted(missingOriginal), 10)
+	if err != nil || len(hits) != 1 || hits[0].Ref != "b12" || hits[0].Source != "summary_only" || hits[0].OriginalRef != "" {
+		t.Fatalf("expired original was not identified: %+v, %v", hits, err)
+	}
+	hits, err = store.Search(ctx, session, quoted("/api/datasources/proxy/111/_msearch"), 10)
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("unmatched or cross-session path returned %+v, %v", hits, err)
+	}
+}

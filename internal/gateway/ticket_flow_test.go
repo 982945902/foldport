@@ -36,7 +36,7 @@ func TestTicketFlow(t *testing.T) {
 	state := t.TempDir()
 	config := filepath.Join(state, "config.json")
 	data := fmt.Sprintf(`{"upstream":%q,"default_profile":"test","profiles":{"test":{
-	  "plugins":[{"use":"proxy"},{"use":"archive","config":{"retention":"0s"}},{"use":"retrieve"},{"use":"expand"},{"use":"history","config":{"author":"model"}},{"use":"mcp"}],
+	  "plugins":[{"use":"proxy"},{"use":"archive","config":{"retention":"0s"}},{"use":"retrieve"},{"use":"expand"},{"use":"search"},{"use":"history","config":{"author":"model"}},{"use":"mcp"}],
 	  "routes":{"POST /v1/responses":{"endpoint":"proxy"},"POST /mcp":{"endpoint":"mcp"}}
 	}}}`, upstream.URL)
 	if err := os.WriteFile(config, []byte(data), 0600); err != nil {
@@ -81,6 +81,10 @@ func TestTicketFlow(t *testing.T) {
 	if w := mcp("tools/list", `{}`); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"name":"foldport_submit_ticket"`) ||
 		!strings.Contains(w.Body.String(), `"name":"foldport_submit_request"`) {
 		t.Fatalf("ticket tools missing: %d %s", w.Code, w.Body)
+	}
+	if w := mcp("tools/call", `{"name":"foldport_search","arguments":{"query":"\"/api/missing\""}}`); !strings.Contains(w.Body.String(), `"text":"[]"`) ||
+		!strings.Contains(w.Body.String(), "No matching original or summary found in this conversation.") || strings.Contains(w.Body.String(), `"isError":true`) {
+		t.Fatalf("empty search must preserve the array and explain the miss: %s", w.Body)
 	}
 	if w := mcp("tools/call", `{"name":"foldport_submit_ticket","arguments":{"operation":"read cache","summary":"cache unavailable"}}`); !strings.Contains(w.Body.String(), `\"ticket_id\":`) || strings.Contains(w.Body.String(), `"isError":true`) {
 		t.Fatalf("manual ticket failed: %d %s", w.Code, w.Body)

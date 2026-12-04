@@ -155,7 +155,11 @@ func (s server) dispatch(r *http.Request, req rpcRequest) (any, *rpcError) {
 		if err != nil {
 			text = ticketToolError(r.Context(), call, t, err.Error())
 		}
-		return map[string]any{"content": []map[string]string{{"type": "text", "text": text}}, "isError": err != nil}, nil
+		content := []map[string]string{{"type": "text", "text": text}}
+		if err == nil && t.Target == "archive.search.tool" && text == "[]" {
+			content = append(content, map[string]string{"type": "text", "text": "No matching original or summary found in this conversation."})
+		}
+		return map[string]any{"content": content, "isError": err != nil}, nil
 	default:
 		return nil, &rpcError{-32601, "method not found"}
 	}

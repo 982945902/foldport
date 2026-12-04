@@ -28,7 +28,7 @@ func mountSearch(h pluginrt.Host, raw json.RawMessage) error {
 	if err := registerOperation(h, raw, a, "recall.search", "Search this session's archive. query defaults to the latest user text; limit defaults to 5 (1–20). Returns ranked hits with refs and short snippets. A retrieve node can consume hits using needs. Rerankers receive {operation, hits:[{ref,kind,snippet},...]} and can emit an ordered refs array for recall.retrieve. Empty searches omit hits.", rank.search); err != nil {
 		return err
 	}
-	tool := pluginrt.Tool{Name: "foldport_search", Description: "Search conversation archives for original evidence and matching excerpts. To read a hit, use original_ref when present, otherwise use ref. source=summary_only means the original is unavailable.", InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["query"],"additionalProperties":false}`), Target: "archive.search.tool"}
+	tool := pluginrt.Tool{Name: "foldport_search", Description: "Search conversation archives for original evidence and matching excerpts. Enclose a phrase or path in double quotes for an exact match. To read a hit, use original_ref when present, otherwise use ref. source=summary_only means the original is unavailable. No matches returns an empty list with a separate notice.", InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["query"],"additionalProperties":false}`), Target: "archive.search.tool"}
 	if err := registerTool(h, a, tool, rank.searchTool); err != nil {
 		return err
 	}

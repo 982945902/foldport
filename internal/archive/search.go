@@ -85,6 +85,12 @@ func (s *Store) Search(ctx context.Context, session, query string, limit int) ([
 // messages without spending a result slot on the question it just archived.
 func (s *Store) SearchOmitting(ctx context.Context, session, query string, limit int, omit []string) ([]Hit, error) {
 	terms := strings.Fields(query)
+	// A single quoted phrase requests a literal match, including punctuation and spaces.
+	trimmed := strings.TrimSpace(query)
+	exact := len(trimmed) > 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' && !strings.Contains(trimmed[1:len(trimmed)-1], `"`)
+	if exact {
+		terms = []string{trimmed[1 : len(trimmed)-1]}
+	}
 	if len(terms) == 0 || len(terms) > 32 {
 		return nil, errors.New("archive search requires 1 to 32 terms")
 	}
@@ -107,9 +113,12 @@ func (s *Store) SearchOmitting(ctx context.Context, session, query string, limit
 		return nil, err
 	}
 	defer conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
-	evidence, err := searchEvidence(ctx, conn, session, query, now, true, omit)
-	if err != nil {
-		return nil, err
+	var evidence evidenceIndex
+	if !exact {
+		evidence, err = searchEvidence(ctx, conn, session, query, now, true, omit)
+		if err != nil {
+			return nil, err
+		}
 	}
 	args = append(args, session, now)
 	var exclusion string
@@ -120,6 +129,13 @@ func (s *Store) SearchOmitting(ctx context.Context, session, query string, limit
 		}
 	}
 	args = append(args, strings.Join(terms, " "), now)
+	kinds, unindexed, priority := searchableKind, "", ""
+	if exact {
+		// Folded originals are intentionally outside the FTS index.
+		kinds = `kind<>'fold'`
+		unindexed = ` OR v.kind='history_block'`
+		priority = `CASE WHEN kind IN ('tool', 'tool_call', 'tool_output', 'tool_parts', 'history_block') THEN 0 WHEN source='' THEN 1 ELSE 2 END, `
+	}
 
 	// An indexed anchor is only a candidate: verify the entire literal against
 	// its original spelling and punctuation. Keep only row IDs, needles and
@@ -127,7 +143,7 @@ func (s *Store) SearchOmitting(ctx context.Context, session, query string, limit
 	q := `WITH terms AS (
     SELECT DISTINCT lower(column1) AS needle, column2 AS anchor FROM (VALUES (?,?)` + strings.Repeat(",(?,?)", len(terms)-1) + `)
 ), visible AS NOT MATERIALIZED (
-    SELECT id, body FROM archive_entries WHERE session=? AND (expires IS NULL OR expires>?) AND ` + searchableKind + `
+    SELECT id, body, kind FROM archive_entries WHERE session=? AND (expires IS NULL OR expires>?) AND ` + kinds + `
     AND kind NOT IN ('bili-block-members','bili-block-record','bili-ccr-title','bili-media-links')` + exclusion + `
 ), positions(id, needle, pos) AS MATERIALIZED (
     SELECT v.id, t.needle, instr(lower(v.body), t.needle)
@@ -135,7 +151,7 @@ func (s *Store) SearchOmitting(ctx context.Context, session, query string, limit
     WHERE t.anchor IS NOT NULL AND w.body MATCH t.anchor AND v.id=w.docid
     UNION ALL
     SELECT v.id, t.needle, instr(lower(v.body), t.needle)
-    FROM terms t CROSS JOIN visible v WHERE t.anchor IS NULL
+    FROM terms t CROSS JOIN visible v WHERE t.anchor IS NULL` + unindexed + `
 ), matches AS (
     SELECT id, pos, count(*) OVER (PARTITION BY needle) AS frequency FROM positions WHERE pos>0
 ), scores AS (
@@ -151,7 +167,7 @@ func (s *Store) SearchOmitting(ctx context.Context, session, query string, limit
     AND o.kind IN ('bili-original','bili-reconstructed') AND (o.expires IS NULL OR o.expires>?)
 )
 SELECT ref, kind, source, original_ref, substr(body, max(1, coalesce(nullif(phrase_pos, 0), first_pos)-48), 192)
-FROM candidates ORDER BY coverage DESC, (phrase_pos>0) DESC, rarity DESC, spread, length(CAST(body AS BLOB)), id DESC`
+FROM candidates ORDER BY ` + priority + `coverage DESC, (phrase_pos>0) DESC, rarity DESC, spread, length(CAST(body AS BLOB)), id DESC`
 	hits := make([]Hit, 0, limit)
 	seen := newEvidenceSeen(evidence)
 	for _, ref := range omit {
