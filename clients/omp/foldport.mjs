@@ -270,6 +270,8 @@ export function registerFoldport(pi, {
       const binding = { model, main };
       return streamSimple(wireModel, context, {
         ...options,
+        // An empty key tells the Responses SDK to skip its sessionId fallback.
+        promptCacheKey: options.promptCacheKey ?? '',
         preferWebsockets: false, statefulResponses: false,
         // The outer custom API already holds the caller's dispatch permit.
         maxInFlightRequests: {}, beforeDispatch: undefined,

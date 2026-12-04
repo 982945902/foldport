@@ -331,6 +331,8 @@ Or point `FOLDPORT_CLIENT_CONFIG` at a JSON file to map upstream providers and m
 }
 ```
 
+The OMP extension omits `prompt_cache_key` by default. Explicit keys supplied by clients are passed through to the upstream provider.
+
 <details>
 <summary><strong>Deep Dive: Jev Gating Rules, OMP Compaction Handoff, Independent Advisor Sessions, Standalone Bundling & Bili Import</strong></summary>
 

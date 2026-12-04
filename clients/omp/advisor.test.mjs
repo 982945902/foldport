@@ -78,13 +78,15 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
       assert.equal(prepared.contextBudgetTokens, 24000);
       return prepared.tools;
     }
-    async function send(label, definitions, advisor, onPayload = true) {
+    async function send(label, definitions, advisor, onPayload = true, streamOptions = {}) {
       const [callback] = events.get('before_provider_request');
       const stream = await wire.streamSimple(model, {
         messages: [{ role: 'user', content: label, timestamp: 0 }],
         tools: definitions.map(tool => ({ name: tool.name, description: tool.description, parameters: tool.parameters })),
       }, {
         apiKey: wire.apiKey,
+        sessionId: 'sdk-session',
+        ...streamOptions,
         ...(onPayload ? { transformContext: messages => messages } : {}),
         ...(onPayload ? { onPayload: payload => callback({ payload, advisor }, ctx) } : {}),
       });
@@ -104,6 +106,7 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
     assert.equal(main.profile, 'primary');
     assert.equal(main.headers.get('x-foldport-history-budget-tokens'), null);
     assert.equal(main.headers.get('x-foldport-omp-lineage'), 'parent-tip');
+    assert.equal('prompt_cache_key' in main.body, false);
     assert.equal(new Set([main.owner, left.owner, right.owner, next.owner]).size, 4);
     for (const response of [left, right, next]) {
       assert.match(response.owner, /^omp-advisor-[a-f0-9]{64}$/);
@@ -113,6 +116,7 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
       assert.equal(response.headers.get('x-foldport-omp-tip'), null);
       assert.equal(response.headers.get('x-foldport-omp-lineage'), null);
       assert.equal(response.body.biliJevHostSession, response.owner);
+      assert.equal('prompt_cache_key' in response.body, false);
     }
     assert.equal((await send('retry', await prepare(first), first)).owner, left.owner);
     const withoutRecover = await send('without-recover', firstTools.filter(tool => tool.name !== 'foldport_retrieve'), first);
@@ -123,6 +127,13 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
     assert.equal(stateless.owner, null);
     assert.equal(stateless.headers.get('x-foldport-stateless'), '1');
     assert.equal(stateless.headers.get('x-foldport-omp-lineage'), null);
+    assert.equal('prompt_cache_key' in stateless.body, false);
+    const explicit = await send('explicit-cache', [], undefined, false, { promptCacheKey: 'caller-key' });
+    assert.equal(explicit.body.prompt_cache_key, 'caller-key');
+    const fromHook = await send('hook-cache', [], undefined, false, {
+      onPayload: payload => ({ ...payload, prompt_cache_key: 'hook-key' }),
+    });
+    assert.equal(fromHook.body.prompt_cache_key, 'hook-key');
 
     const retrieve = firstTools.find(tool => tool.name === 'foldport_retrieve');
     const args = { ref: 'fp_AAAAAAAAAAAAAAAAAAAAAA' };
