@@ -104,21 +104,34 @@ func TestBackgroundSummariesApplyTogether(t *testing.T) {
 		}
 	})
 
+	t.Run("small or non-user batch keeps the cached prefix", func(t *testing.T) {
+		const session = "below-benefit"
+		prepare(session)
+		age(session, 4*time.Minute)
+		for _, body := range []string{toolTurn, newTurn} {
+			if out, _ := project(session, body, policy.WithOMPAgentTurn()); string(out) != body {
+				t.Fatal("a background continuation should preserve the existing prefix regardless of age")
+			}
+		}
+		s.wg.Wait()
+		largeTail := strings.Replace(newTurn, "new question", strings.Repeat("current material ", 120000), 1)
+		if out, _ := project(session, largeTail, policy.WithWindow(1000000, nil)); string(out) != largeTail {
+			t.Fatal("a low-benefit batch should stay staged even on a new user turn")
+		}
+		s.wg.Wait()
+	})
+
 	for _, tc := range []struct {
-		name    string
-		p       Policy
-		elapsed time.Duration
+		name string
+		p    Policy
+		body string
 	}{
-		{name: "pressure", p: policy.WithWindow(54000, nil)},
-		{name: "compaction boundary", p: policy.WithCompactionBoundary("new-boundary")},
-		{name: "deadline", p: policy, elapsed: summaryMaxDelay + time.Second},
+		{name: "pressure", p: policy.WithWindow(54000, nil).WithOMPAgentTurn(), body: toolTurn},
+		{name: "compaction boundary", p: policy.WithCompactionBoundary("new-boundary"), body: toolTurn},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			prepare(tc.name)
-			if tc.elapsed != 0 {
-				age(tc.name, tc.elapsed)
-			}
-			folded, _ := project(tc.name, toolTurn, tc.p)
+			folded, _ := project(tc.name, tc.body, tc.p)
 			assertFolds(folded, autoFoldBatchSize)
 			s.wg.Wait()
 		})
@@ -135,7 +148,7 @@ func TestBackgroundSummariesApplyTogether(t *testing.T) {
 	})
 }
 
-func TestSubmittedFoldBatchWaitsForSavingsOrPressure(t *testing.T) {
+func TestFoldBatchRequiresSavingsOrPressure(t *testing.T) {
 	userTurn := []item{{user: true}, {kind: "instruction"}}
 	toolTurn := []item{{user: true}, {kind: "result"}}
 	for _, tc := range []struct {
@@ -144,19 +157,36 @@ func TestSubmittedFoldBatchWaitsForSavingsOrPressure(t *testing.T) {
 		tokens  int
 		savings int
 		items   []item
+		agent   bool
 		want    string
 	}{
-		{"aged small batch on user turn", 4 * time.Minute, 120000, 5000, userTurn, ""},
-		{"just below minimum savings", 4 * time.Minute, 30000, minAutoSavings - 1, userTurn, ""},
-		{"aged large batch during tool turn", 4 * time.Minute, 120000, 12000, toolTurn, ""},
-		{"recent large batch", summaryBatchAge - time.Second, 120000, 12000, userTurn, ""},
-		{"mature large batch", summaryBatchAge, 120000, 12000, userTurn, "turn_boundary"},
-		{"immediate pressure", 0, 425000, 5000, toolTurn, "pressure"},
+		{"aged small batch on user turn", 4 * time.Minute, 120000, 5000, userTurn, false, ""},
+		{"just below minimum savings", 4 * time.Minute, 30000, minAutoSavings - 1, userTurn, false, ""},
+		{"aged large batch during tool turn", 4 * time.Minute, 120000, 12000, toolTurn, false, ""},
+		{"aged large batch during background continuation", 4 * time.Minute, 120000, 12000, userTurn, true, ""},
+		{"recent large batch", summaryBatchAge - time.Second, 120000, 12000, userTurn, false, ""},
+		{"mature large batch", summaryBatchAge, 120000, 12000, userTurn, false, "turn_boundary"},
+		{"immediate pressure", 0, 425000, 5000, toolTurn, true, "pressure"},
+		{"small batch from production trace", 4 * time.Minute, 292000, 1968, userTurn, false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := submittedFoldBatchReason(tc.age, 500000, tc.tokens, tc.savings, tc.items); got != tc.want {
+			p := Policy{window: 500000, ompAgentTurn: tc.agent}
+			if got := p.foldBatchReason(tc.age, tc.tokens, tc.savings, tc.items); got != tc.want {
 				t.Fatalf("publication reason = %q, want %q", got, tc.want)
 			}
 		})
+	}
+	for _, tc := range []struct {
+		items []item
+		p     Policy
+		want  string
+	}{
+		{userTurn, Policy{}, "window_unknown"},
+		{toolTurn, Policy{}, ""},
+		{userTurn, Policy{}.WithOMPAgentTurn(), ""},
+	} {
+		if got := tc.p.foldBatchReason(summaryBatchAge, 292000, 1968, tc.items); got != tc.want {
+			t.Fatalf("publication without a context window = %q, want %q", got, tc.want)
+		}
 	}
 }

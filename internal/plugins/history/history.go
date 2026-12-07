@@ -75,9 +75,15 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 				window = f.HistoryBudget
 			}
 			policy := p.WithWindow(window, &nudges).WithOfferTrace(archive.FoldOfferTrace{RequestID: c.RequestID, Profile: c.Profile, Group: c.Group})
-			if p.ReplayOfferNotices || summarizer != nil {
-				branch, _ := ompwire.HandoffBranch(c.Header, c.Session)
-				policy = policy.WithCompactionBoundary(branch.Boundary)
+			if p.Author == "model" {
+				branch, valid := ompwire.HandoffBranch(c.Header, c.Session)
+				if p.ReplayOfferNotices || summarizer != nil {
+					policy = policy.WithCompactionBoundary(branch.Boundary)
+				}
+				turn := c.Header.Values("X-Foldport-Omp-Agent-Turn")
+				if valid && len(turn) == 1 && turn[0] == "1" && ompwire.From(c).Owns(c.Header, c.Session) {
+					policy = policy.WithOMPAgentTurn()
+				}
 			}
 			f.StableHistoryTool = p.ReplayOfferNotices
 			var body []byte

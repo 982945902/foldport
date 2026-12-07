@@ -359,6 +359,10 @@ func projectAuthored(ctx context.Context, store *archive.Store, session string, 
 	if err != nil {
 		return nil, err
 	}
+	views, err = applySubmittedFolds(ctx, store, session, body, items, views, p, time.Now())
+	if err != nil {
+		return nil, err
+	}
 	return renderAuthored(ctx, body, items, views, offers, tool, p, structured, offered, offerNoticeReplay{})
 }
 

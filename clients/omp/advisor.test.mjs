@@ -78,10 +78,10 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
       assert.equal(prepared.contextBudgetTokens, 24000);
       return prepared.tools;
     }
-    async function send(label, definitions, advisor, onPayload = true, streamOptions = {}) {
+    async function send(label, definitions, advisor, onPayload = true, streamOptions = {}, tail = []) {
       const [callback] = events.get('before_provider_request');
       const stream = await wire.streamSimple(model, {
-        messages: [{ role: 'user', content: label, timestamp: 0 }],
+        messages: [{ role: 'user', content: label, timestamp: 0 }, ...tail],
         tools: definitions.map(tool => ({ name: tool.name, description: tool.description, parameters: tool.parameters })),
       }, {
         apiKey: wire.apiKey,
@@ -107,6 +107,20 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
     assert.equal(main.headers.get('x-foldport-history-budget-tokens'), null);
     assert.equal(main.headers.get('x-foldport-omp-lineage'), 'parent-tip');
     assert.equal('prompt_cache_key' in main.body, false);
+    const plan = '<kata_todo>\nCheck the response role.\n</kata_todo>';
+    const notice = '<system-notice>\nBackground job finished.\n</system-notice>';
+    const kata = { role: 'developer', attribution: 'agent', content: [{ type: 'text', text: plan }], timestamp: 1 };
+    const notify = { role: 'developer', attribution: 'agent', content: notice, timestamp: 2 };
+    const asUser = (content) => ({ role: 'user', attribution: 'user', content, timestamp: 3 });
+    const mainTools = [...client.registered.values()];
+    const role = await send('kata-wire', mainTools, undefined, true, {}, [asUser(plan), kata]);
+    assert.deepEqual(role.body.input.slice(1).map(item => [item.role, item.content[0].text]), [['user', plan], ['developer', plan]]);
+    assert.equal(role.headers.get('x-foldport-omp-agent-turn'), null);
+    const background = await send('background', mainTools, undefined, true, {}, [notify, kata]);
+    assert.equal(background.headers.get('x-foldport-omp-agent-turn'), '1');
+    const human = await send('human', mainTools, undefined, true, {}, [notify, asUser(notice), kata]);
+    assert.equal(human.headers.get('x-foldport-omp-agent-turn'), null);
+    assert.equal(kata.content[0].text, plan);
     assert.equal(new Set([main.owner, left.owner, right.owner, next.owner]).size, 4);
     for (const response of [left, right, next]) {
       assert.match(response.owner, /^omp-advisor-[a-f0-9]{64}$/);

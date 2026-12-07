@@ -64,7 +64,7 @@ func (s *Summarizer) Project(ctx context.Context, store *archive.Store, session 
 	if ready[0] != nil {
 		batch, remaining := matchReadySummaries(available, body, items, ready)
 		available = remaining
-		reason := s.applyReason(ready[0], now, p, items, tokens)
+		reason := s.applyReason(ready[0], now, p, items, tokens, batch.savedTokens)
 		if len(batch.folds) == 0 || reason != "" {
 			if len(batch.folds) != 0 {
 				if err := batch.publish(ctx, store, session, ttl); err != nil {
@@ -107,26 +107,29 @@ func (s *Summarizer) Project(ctx context.Context, store *archive.Store, session 
 	return projected, started, nil
 }
 
-func (s *Summarizer) applyReason(oldest *summaryBatch, now time.Time, p Policy, items []item, tokens int) string {
+func (s *Summarizer) applyReason(oldest *summaryBatch, now time.Time, p Policy, items []item, tokens, savings int) string {
 	if !s.cfg.BatchApply {
 		return "immediate"
 	}
 	if oldest.boundary != p.compactionBoundary {
 		return "compaction"
 	}
-	return foldBatchReason(now.Sub(oldest.readyAt), p.window, tokens, items)
+	return p.foldBatchReason(now.Sub(oldest.readyAt), tokens, savings, items)
 }
 
-func foldBatchReason(age time.Duration, window, tokens int, items []item) string {
-	switch {
-	case window > 0 && tokens >= window*summaryPressure/100:
+func (p Policy) foldBatchReason(age time.Duration, tokens, savings int, items []item) string {
+	if p.window > 0 && tokens >= p.window*summaryPressure/100 {
 		return "pressure"
-	case age >= summaryMaxDelay:
-		return "deadline"
-	case age < summaryBatchAge:
+	}
+	if p.ompAgentTurn || age < summaryBatchAge || !newUserTurn(items) {
 		return ""
 	}
-	if newUserTurn(items) {
+	// Byte-triggered profiles have no pressure signal. Let staged work proceed
+	// at a real user boundary after the minimum age.
+	if p.window <= 0 {
+		return "window_unknown"
+	}
+	if savings >= max(minAutoSavings, tokens/summarySavingsDivisor) {
 		return "turn_boundary"
 	}
 	return ""

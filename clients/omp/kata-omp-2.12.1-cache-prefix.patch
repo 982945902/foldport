@@ -1,5 +1,45 @@
+diff --git a/core/kata-core.ts b/core/kata-core.ts
+index b215ccb..a456f27 100644
+--- a/core/kata-core.ts
++++ b/core/kata-core.ts
+@@ -1735,9 +1735,16 @@ function buildCore(host: CoreHost, options: CoreOptions, newSession: () => void)
+ 	const lead = (): Lead => ({ parent: plan.parent, workspace: plan.workspace, label: plan.label });
+ 	// The lead stays attached to the main context: a sub identity can reach a main-session handler (omp's advisor).
+ 	const see = (ctx: HostContext) => { if (main(ctx) || !currentCtx || !main(currentCtx)) currentCtx = ctx; };
++	let branchBinding: Promise<unknown> | undefined;
+ 	const rebind = async (ctx: HostContext): Promise<Lead> => {
+ 		see(ctx);
+-		if (main(ctx)) await bounded(serial(job => bind(job, ctx)));
++		if (main(ctx)) {
++			const switching = serial(job => bind(job, ctx));
++			branchBinding = switching;
++			const settled = () => { if (branchBinding === switching) branchBinding = undefined; };
++			void switching.then(settled, settled);
++			await bounded(switching);
++		}
+ 		return lead();
+ 	};
+ 	const warmFor = (ctx: HostContext) => warm(ctx, delegates.assignment(ctx)?.workspace || ctx.cwd, !(main(ctx) && liveInbox !== undefined));
+@@ -1912,7 +1919,7 @@ function buildCore(host: CoreHost, options: CoreOptions, newSession: () => void)
+ 			},
+ 			shutdown,
+ 			// What the next prompt carries. `context: false` leaves the contract and inbox to another extension.
+-			async beforePrompt(ctx: HostContext, prompt: { after?: Promise<unknown>; context?: boolean } = {}): Promise<{ sections: PromptSections; lead: Lead }> {
++			async beforePrompt(ctx: HostContext, prompt: { after?: Promise<unknown>; context?: boolean } = {}): Promise<{ sections: PromptSections; lead: Lead; todoReady: boolean }> {
+ 				see(ctx);
+ 				const context = prompt.context !== false;
+ 				// A delegate cannot learn its assignment later, so its prompt waits for it (`after`) up to DELEGATE_BIND_MS. The
+@@ -1933,7 +1940,7 @@ function buildCore(host: CoreHost, options: CoreOptions, newSession: () => void)
+ 				if (record && assigned) sections.assignment = delegateContext(options.executable, nameOf(record), assigned.ref, assigned.teammate, assigned.binding);
+ 				else if (isUntracked(record)) sections.assignment = untrackedDelegateContext(nameOf(record));
+ 				if (plan.parent || plan.tasks.some(t => t.ticket)) sections.todo = `The ${wording.tool} tool is backed by Kata. Current plan:\n${render(plan, wording)}`;
+-				return { sections, lead: lead() };
++				return { sections, lead: lead(), todoReady: bound && currentId === sid(ctx) && branchBinding === undefined };
+ 			},
+ 		},
+ 		tools: {
 diff --git a/plugins/oh-my-pi/kata.ts b/plugins/oh-my-pi/kata.ts
-index e57c8f6..2c65310 100644
+index e57c8f6..b77fc5c 100644
 --- a/plugins/oh-my-pi/kata.ts
 +++ b/plugins/oh-my-pi/kata.ts
 @@ -34,6 +34,7 @@ import { describeTodoCall, describeTodoResult, todoWidget } from "./tsp";
@@ -10,13 +50,18 @@ index e57c8f6..2c65310 100644
  const EXECUTABLE = process.env.KATA_OMP_EXECUTABLE || "kata";
  const EXECUTABLE_VARS = ["KATA_OMP_EXECUTABLE"];
  export const kataCommands = (command: string) => parseKataCommands(nodePlatform.path, command, EXECUTABLE, EXECUTABLE_VARS);
-@@ -409,15 +410,36 @@ export default function ompKata(pi: any) {
+@@ -407,17 +408,37 @@ export default function ompKata(pi: any) {
+ 		// omp discards the result of a revive and nothing needs the work.
+ 		if (event.reason === "revive") return;
  		await enter(ctx);
- 		const { sections } = await core.session.beforePrompt(ctx, { after: !main(ctx) ? nextUseOf(ctx) : undefined });
- 		const ours = new RegExp(`^<(${Object.values(PROMPT_TAGS).join("|")})>`);
+-		const { sections } = await core.session.beforePrompt(ctx, { after: !main(ctx) ? nextUseOf(ctx) : undefined });
+-		const ours = new RegExp(`^<(${Object.values(PROMPT_TAGS).join("|")})>`);
 -		const base = (Array.isArray(event.systemPrompt) ? event.systemPrompt : [event.systemPrompt || ""]).filter((s: string) => !ours.test(s));
++		const { sections, todoReady } = await core.session.beforePrompt(ctx, { after: !main(ctx) ? nextUseOf(ctx) : undefined });
++		const ours = new RegExp(`(?:^|\\n\\n)<(${Object.values(PROMPT_TAGS).join("|")})>\\n[\\s\\S]*?\\n</\\1>(?=\\n\\n|$)`, "g");
 +		const incoming = Array.isArray(event.systemPrompt) ? event.systemPrompt : [event.systemPrompt || ""];
-+		const base = incoming.filter((s: string) => !ours.test(s));
++		const cleaned = incoming.map((s: string) => s.replace(ours, ""));
++		const base = cleaned.filter(Boolean);
  		const out: string[] = [];
  		// Something else (an earlier injection, another installer) may already carry the contract.
  		if (sections.contract && !base.some((s: string) => s.includes(sections.contract!.slice(0, 80)))) out.push(tagged("contract", sections.contract));
@@ -25,17 +70,15 @@ index e57c8f6..2c65310 100644
 -		if (main(ctx) && sections.todo) out.push(tagged("todo", sections.todo));
 -		if (!out.length) return;
 -		return { systemPrompt: [...base, out.join("\n\n")] };
-+		const systemPrompt = out.length ? [...base, out.join("\n\n")] : base.length !== incoming.length ? base : undefined;
++		const systemPrompt = out.length ? [...base, out.join("\n\n")] : cleaned.some((s: string, i: number) => s !== incoming[i]) ? base : undefined;
 +		// A task progressing between prompts must not change the instructions of a cached conversation.
 +		// OMP persists this developer message alongside the user turn, so continuations replay it in place.
 +		let message;
-+		if (main(ctx)) {
++		if (main(ctx) && todoReady) {
 +			const manager = ctx.sessionManager;
-+			let afterCompaction = false;
 +			let previous: string | undefined;
 +			for (let entry = manager.getLeafEntry?.(); entry; entry = entry.parentId && manager.getEntry(entry.parentId)) {
-+				if (entry.type === "reset_boundary") break;
-+				if (entry.type === "compaction") afterCompaction = true;
++				if (entry.type === "reset_boundary" || entry.type === "compaction") break;
 +				if (entry.type === "custom_message" && entry.customType === TODO_SNAPSHOT) {
 +					previous = entry.content;
 +					break;
@@ -44,7 +87,7 @@ index e57c8f6..2c65310 100644
 +			const state = sections.todo ?? (previous !== undefined ? "No active Kata plan at the start of this turn." : undefined);
 +			if (state) {
 +				const content = tagged("todo", `${state}\nThis snapshot records the start of a turn. Later Kata snapshots and todo results supersede it.`);
-+				if (content !== previous || afterCompaction) message = { customType: TODO_SNAPSHOT, content, display: false, attribution: "agent" };
++				if (content !== previous) message = { customType: TODO_SNAPSHOT, content, display: false, attribution: "agent" };
 +			}
 +		}
 +		if (systemPrompt || message) return { systemPrompt, message };
@@ -52,23 +95,36 @@ index e57c8f6..2c65310 100644
  
  	async function begin(ctx: any) {
 diff --git a/tests/takeover.test.ts b/tests/takeover.test.ts
-index 6ae373b..7939420 100644
+index 6ae373b..6a8ae1e 100644
 --- a/tests/takeover.test.ts
 +++ b/tests/takeover.test.ts
-@@ -199,3 +199,34 @@ test("a folder without .kata.toml gets no contract section at all", async () =>
+@@ -199,3 +199,73 @@ test("a folder without .kata.toml gets no contract section at all", async () =>
    const result = await app.event("before_agent_start", { systemPrompt: ["base"] });
    expect((result?.systemPrompt ?? ["base"]).join("\n")).not.toContain("kata_contract");
  });
 +
 +test("changing the Kata plan appends a developer snapshot without rewriting turn policy", async () => {
-+  const app = host({ cwd: repo("cacheprefixrepo") });
++  const binding = Promise.withResolvers<void>();
++  const branchEntered = Promise.withResolvers<void>();
++  const branchBinding = Promise.withResolvers<void>();
++  let delayedSession: string | undefined;
++  let holdBranch = false;
++  const app = host({ cwd: repo("cacheprefixrepo"), before: async (args: string[]) => {
++    if (delayedSession && args.includes(`omp.session_id=${delayedSession}`)) await binding.promise;
++    if (holdBranch && ["show", "list"].includes(args[0])) {
++      branchEntered.resolve();
++      await branchBinding.promise;
++    }
++  } });
 +  await app.event("session_start");
 +  await app.call({ op: "init", items: ["Establish cache baseline", "Verify continuation"] });
-+  const prompt = () => app.event("before_agent_start", { systemPrompt: ["base"] });
++  const prompt = (systemPrompt: string | string[] = ["base"]) => app.event("before_agent_start", { systemPrompt });
 +  const first = await prompt();
 +  expect(first.systemPrompt?.join("\n") ?? "base").not.toContain("<kata_todo>");
 +  expect(first.message.content).toContain("Verify continuation");
 +  expect(first.message.attribution).toBe("agent");
++  const reloaded = await prompt("base\n\n<kata_todo>\nOld inline plan\n</kata_todo>");
++  expect(reloaded.systemPrompt).toEqual(["base"]);
 +
 +  let previous = { id: "snapshot", type: "custom_message", ...first.message };
 +  let leaf: typeof previous | { type: "compaction" | "reset_boundary"; parentId: string } = previous;
@@ -89,4 +145,30 @@ index 6ae373b..7939420 100644
 +  expect((await prompt()).message.content).toBe(next.message.content);
 +  leaf = { type: "reset_boundary", parentId: previous.id };
 +  expect((await prompt()).message.content).toBe(next.message.content);
++
++  holdBranch = true;
++  const switching = app.event("session_branch");
++  await branchEntered.promise;
++  leaf = previous;
++  try {
++    expect((await prompt())?.message).toBeUndefined();
++  } finally {
++    holdBranch = false;
++    branchBinding.resolve();
++  }
++  await switching;
++
++  delayedSession = `${app.sid}-new`;
++  app.ctx.sessionManager.getSessionId = () => delayedSession;
++  leaf = previous;
++  try {
++    expect((await prompt())?.message).toBeUndefined();
++  } finally {
++    binding.resolve();
++  }
++  await app.call({ op: "view" });
++  for (const type of ["compaction", "reset_boundary"] as const) {
++    leaf = { type, parentId: previous.id };
++    expect((await prompt())?.message).toBeUndefined();
++  }
 +});

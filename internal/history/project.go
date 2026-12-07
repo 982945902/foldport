@@ -34,6 +34,7 @@ type Policy struct {
 	nudges              *Nudges
 	offerTrace          archive.FoldOfferTrace
 	compactionBoundary  string
+	ompAgentTurn        bool
 }
 
 func DefaultPolicy() Policy {
@@ -47,6 +48,12 @@ func (p Policy) WithOfferTrace(trace archive.FoldOfferTrace) Policy {
 
 func (p Policy) WithCompactionBoundary(boundary string) Policy {
 	p.compactionBoundary = boundary
+	return p
+}
+
+// WithOMPAgentTurn marks a continuation started by the OMP harness.
+func (p Policy) WithOMPAgentTurn() Policy {
+	p.ompAgentTurn = true
 	return p
 }
 

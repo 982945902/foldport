@@ -154,6 +154,31 @@ func TestTokenNudgeStructuredGrantSurvivesQuietProjection(t *testing.T) {
 	}
 }
 
+func TestPendingSubmittedFoldDoesNotReduceNudgePressure(t *testing.T) {
+	store := triggerStore(t)
+	p := DefaultPolicy().WithWindow(40000, &Nudges{})
+	p.Author, p.TokenTrigger, p.BatchApplySubmitted, p.KeepRecent = "model", true, true, 1
+	ctx := context.Background()
+	const session = "pending-pressure"
+	const summary = "The first range records evidence about the original request and pending verification."
+	old := strings.Repeat("old ", 12000)
+	other := strings.Repeat("new ", 9000)
+	active := strings.Repeat("now ", 10500)
+	body := fmt.Appendf(nil, `{"tools":[{"type":"function","name":"foldport_submit_summary","description":"Foldport history"}],"input":[{"role":"user","content":"start"},{"role":"assistant","content":%q},{"role":"user","content":"next"},{"role":"assistant","content":%q},{"role":"user","content":%q}]}`, old, other, active)
+	initial, offered, err := ProjectWithOffers(ctx, store, session, 0, body, p)
+	if err != nil || !offered {
+		t.Fatalf("expected initial offers, got %t, %v", offered, err)
+	}
+	offer := regexp.MustCompile(`o_[A-Za-z0-9_-]{11}`).Find(initial)
+	if _, err := SubmitSummary(ctx, store, session, 0, p, string(offer), "", summary); err != nil {
+		t.Fatal(err)
+	}
+	projected, offered, err := ProjectWithOffers(ctx, store, session, 0, body, p)
+	if err != nil || !offered || !bytes.Contains(projected, []byte(old)) || bytes.Contains(projected, []byte(summary)) {
+		t.Fatalf("the live prompt should still trigger offers while the first summary is pending: offered=%t, %v", offered, err)
+	}
+}
+
 func TestNudgeCadenceAndColdHistory(t *testing.T) {
 	var n Nudges
 	owner := summaryOwner{session: "growth"}

@@ -35,7 +35,7 @@ func Native(headers http.Header) bool {
 func StripHeaders(headers http.Header) {
 	for _, name := range [...]string{
 		"X-Bili-Host-Recovery-Owner", "X-Bili-Plugin", "X-Bili-Plugin-Conversation", "X-Bili-Pf-Delta",
-		"X-Foldport-Omp-Lineage",
+		"X-Foldport-Omp-Lineage", "X-Foldport-Omp-Agent-Turn",
 	} {
 		headers.Del(name)
 	}

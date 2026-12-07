@@ -26,15 +26,15 @@ type SummarizerConfig struct {
 }
 
 const (
-	summaryParallelism = 2
-	summarySlots       = 64
-	summaryLifetime    = 10 * time.Minute
-	summaryCooldown    = time.Minute
-	autoFoldCooldown   = 10 * time.Minute
-	autoFoldBatchSize  = 4
-	summaryBatchAge    = time.Minute
-	summaryMaxDelay    = 3 * time.Minute
-	summaryPressure    = 85 // percent of the effective context window
+	summaryParallelism    = 2
+	summarySlots          = 64
+	summaryLifetime       = 10 * time.Minute
+	summaryCooldown       = time.Minute
+	autoFoldCooldown      = 10 * time.Minute
+	autoFoldBatchSize     = 4
+	summaryBatchAge       = time.Minute
+	summarySavingsDivisor = 10 // minimum fraction of the live prompt reclaimed below pressure
+	summaryPressure       = 85 // percent of the effective context window
 )
 
 type summaryOwner struct {

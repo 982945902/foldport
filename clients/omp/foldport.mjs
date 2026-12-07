@@ -2,7 +2,7 @@
 // in OMP and select foldport/auto/gpt-6.2-astra. Responses and MCP use /v1/responses and /mcp by default.
 // These bare SDK imports are resolved by OMP's extension loader, including in the standalone binary.
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -90,6 +90,41 @@ function filterTools(payload, registered, selection) {
     }
   }
   if (tools) return payload.toolConfig ? { ...payload, toolConfig: { ...container, tools } } : { ...payload, tools };
+}
+
+function textOf(message) {
+  if (typeof message.content === 'string') return message.content;
+  if (message.content?.length === 1 && message.content[0].type === 'text') return message.content[0].text;
+}
+
+function prepareOMPContext(context) {
+  let marker;
+  let messages;
+  const source = context.messages;
+  for (let i = 0; i < source.length; i++) {
+    const m = source[i];
+    // OMP's Responses SDK sends developer messages as user items. Carry a
+    // request-local marker through encoding so user text cannot claim this role.
+    const text = m.role === 'developer' && m.attribution === 'agent' && textOf(m);
+    if (!text || !text.startsWith('<kata_todo>\n')) continue;
+    marker ??= `foldport-kata-${randomUUID()}:`;
+    messages ??= source.slice();
+    messages[i] = { ...m, content: [{ type: 'text', text: marker + text }] };
+  }
+  const isNotice = m => m?.attribution === 'agent' && textOf(m)?.startsWith('<system-notice>\n');
+  const last = source.findLast(m => m.role !== 'developer' || isNotice(m));
+  const agentTurn = isNotice(last);
+  return { context: messages ? { ...context, messages } : context, marker, agentTurn };
+}
+
+function restoreKataRole(payload, marker) {
+  if (!marker || !Array.isArray(payload.input)) return;
+  for (let i = 0; i < payload.input.length; i++) {
+    const item = payload.input[i];
+    const part = item.content?.[0];
+    if ((item.role !== 'user' && item.role !== 'developer') || item.content?.length !== 1 || part?.type !== 'input_text' || !part.text?.startsWith(marker)) continue;
+    payload.input[i] = { ...item, role: 'developer', content: [{ ...part, text: part.text.slice(marker.length) }] };
+  }
 }
 
 export function loadFoldportClientConfig(filename) {
@@ -273,7 +308,8 @@ export function registerFoldport(pi, {
         ? `omp-side-${createHash('sha256').update(options.sessionId).digest('hex').slice(0, 48)}`
         : undefined;
       const binding = { model, main, sideSession };
-      return streamSimple(wireModel, context, {
+      const omp = main ? prepareOMPContext(context) : undefined;
+      return streamSimple(wireModel, omp?.context ?? context, {
         ...options,
         // An empty key tells the Responses SDK to skip its sessionId fallback.
         promptCacheKey: options.promptCacheKey ?? '',
@@ -282,6 +318,7 @@ export function registerFoldport(pi, {
         maxInFlightRequests: {}, beforeDispatch: undefined,
         async onPayload(payload, _wireModel, signal) {
           binding.owner = undefined;
+          restoreKataRole(payload, omp?.marker);
           const prepared = await request.run(binding, () => options.onPayload?.(payload, model, signal)) ?? payload;
           const owner = binding.owner;
           const body = filterTools(prepared, owner?.registered ?? registered, owner?.selection) ?? prepared;
@@ -328,6 +365,7 @@ export function registerFoldport(pi, {
           headers.delete('X-Foldport-Omp-Boundary');
           headers.delete('X-Foldport-Omp-Lineage');
           headers.delete('X-Foldport-History-Budget-Tokens');
+          headers.delete('X-Foldport-Omp-Agent-Turn');
           if (branch) {
             headers.set('X-Foldport-Omp-Tip', branch.tip);
             if (branch.boundary) headers.set('X-Foldport-Omp-Boundary', branch.boundary);
@@ -337,6 +375,7 @@ export function registerFoldport(pi, {
             headers.set('X-Bili-Plugin-Conversation', owner.id);
             headers.set('X-Bili-Host-Recovery-Owner', 'omp');
             if (branch?.lineage) headers.set('X-Foldport-Omp-Lineage', branch.lineage);
+            if (branch && omp?.agentTurn) headers.set('X-Foldport-Omp-Agent-Turn', '1');
             if (Number.isSafeInteger(model.contextWindow) && model.contextWindow > 0) {
               headers.set('X-Foldport-Context-Tokens', String(model.contextWindow));
             }
