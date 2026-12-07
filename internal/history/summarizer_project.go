@@ -126,15 +126,19 @@ func foldBatchReason(age time.Duration, window, tokens int, items []item) string
 	case age < summaryBatchAge:
 		return ""
 	}
-	for i := len(items) - 1; i >= 0; i-- {
-		if items[i].kind != "instruction" {
-			if items[i].user {
-				return "turn_boundary"
-			}
-			break
-		}
+	if newUserTurn(items) {
+		return "turn_boundary"
 	}
 	return ""
+}
+
+func newUserTurn(items []item) bool {
+	for i := len(items) - 1; i >= 0; i-- {
+		if items[i].kind != "instruction" {
+			return items[i].user
+		}
+	}
+	return false
 }
 
 func pendingRange(units []archive.FoldOffer, job summaryPart) (int, int) {

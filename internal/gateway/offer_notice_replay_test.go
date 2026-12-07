@@ -183,7 +183,7 @@ func TestMigratedOffersKeepTheForwardedPrefix(t *testing.T) {
 	srv.Close()
 	srv = open()
 	assertPrefix(quiet, project(owner, "initial", "none", toolRound))
-	if _, err := archiveDB.Exec(`UPDATE history_pending_folds SET submitted_at=? WHERE session=?`, time.Now().Add(-time.Minute).UnixMicro(), owner); err != nil {
+	if _, err := archiveDB.Exec(`UPDATE history_pending_folds SET submitted_at=? WHERE session=?`, time.Now().Add(-4*time.Minute).UnixMicro(), owner); err != nil {
 		t.Fatal(err)
 	}
 	assertPrefix(quiet, project(owner, "initial", "none", toolRound))

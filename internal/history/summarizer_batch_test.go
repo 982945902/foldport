@@ -134,3 +134,29 @@ func TestBackgroundSummariesApplyTogether(t *testing.T) {
 		s.wg.Wait()
 	})
 }
+
+func TestSubmittedFoldBatchWaitsForSavingsOrPressure(t *testing.T) {
+	userTurn := []item{{user: true}, {kind: "instruction"}}
+	toolTurn := []item{{user: true}, {kind: "result"}}
+	for _, tc := range []struct {
+		name    string
+		age     time.Duration
+		tokens  int
+		savings int
+		items   []item
+		want    string
+	}{
+		{"aged small batch on user turn", 4 * time.Minute, 120000, 5000, userTurn, ""},
+		{"just below minimum savings", 4 * time.Minute, 30000, minAutoSavings - 1, userTurn, ""},
+		{"aged large batch during tool turn", 4 * time.Minute, 120000, 12000, toolTurn, ""},
+		{"recent large batch", summaryBatchAge - time.Second, 120000, 12000, userTurn, ""},
+		{"mature large batch", summaryBatchAge, 120000, 12000, userTurn, "turn_boundary"},
+		{"immediate pressure", 0, 425000, 5000, toolTurn, "pressure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := submittedFoldBatchReason(tc.age, 500000, tc.tokens, tc.savings, tc.items); got != tc.want {
+				t.Fatalf("publication reason = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

@@ -9,6 +9,10 @@ import (
 	"foldport/internal/textunit"
 )
 
+// Below context pressure, reclaim at least this fraction of the live prompt
+// before replacing its cached prefix at a user boundary.
+const submittedBatchSavingsDivisor = 10
+
 func projectTokenNudge(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, p Policy, offered *bool) ([]byte, error) {
 	start, end, err := inputRange(body)
 	if err != nil {
@@ -63,12 +67,16 @@ func projectTokenNudge(ctx context.Context, store *archive.Store, session string
 func applySubmittedFolds(ctx context.Context, store *archive.Store, session string, body []byte, items []item, views []archive.FoldView, p Policy, now time.Time) ([]archive.FoldView, error) {
 	var oldest time.Time
 	count := 0
+	savings := 0
 	for _, view := range views {
 		if !view.SubmittedAt.IsZero() {
 			count++
 			if oldest.IsZero() || view.SubmittedAt.Before(oldest) {
 				oldest = view.SubmittedAt
 			}
+			original := body[items[view.First].start:items[view.Past-1].end]
+			replacement := authoredMessage(view.Ref, view.Topic, view.Summary)
+			savings += max(0, (tokenWeight(original)-tokenWeight(replacement))/4)
 		}
 	}
 	if count == 0 {
@@ -80,7 +88,8 @@ func applySubmittedFolds(ctx context.Context, store *archive.Store, session stri
 			applied = append(applied, view)
 		}
 	}
-	reason := foldBatchReason(now.Sub(oldest), p.window, tokensForView(body, items, applied), items)
+	tokens := tokensForView(body, items, applied)
+	reason := submittedFoldBatchReason(now.Sub(oldest), p.window, tokens, savings, items)
 	if reason == "" {
 		return applied, nil
 	}
@@ -90,6 +99,16 @@ func applySubmittedFolds(ctx context.Context, store *archive.Store, session stri
 	slog.InfoContext(ctx, "foldport submitted summary batch applied", "session", session, "request_id", p.offerTrace.RequestID,
 		"profile", p.offerTrace.Profile, "group", p.offerTrace.Group, "reason", reason, "folds", count)
 	return views, nil
+}
+
+func submittedFoldBatchReason(age time.Duration, window, tokens, savings int, items []item) string {
+	if window > 0 && tokens >= window*summaryPressure/100 {
+		return "pressure"
+	}
+	if age >= summaryBatchAge && savings >= max(minAutoSavings, tokens/submittedBatchSavingsDivisor) && newUserTurn(items) {
+		return "turn_boundary"
+	}
+	return ""
 }
 
 func renderNudged(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, items []item, views []archive.FoldView, offers []archive.FoldOffer, tool string, p Policy, structured bool, offered *bool) ([]byte, error) {
