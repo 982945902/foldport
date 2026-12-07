@@ -233,6 +233,8 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 		return Views{}, errors.Join(err, demoteErr)
 	}
 	hasTask := strings.TrimSpace(r.task) != ""
+	// Content-addressed refs have a fixed width and contain no JSON escapes.
+	const sampleRef = "fp_AAAAAAAAAAAAAAAAAAAAAA"
 	var newScripts []*evalScript
 	// The result and script have separate decisions. A result seen before
 	// script trimming was enabled pins its historical call in full.
@@ -252,6 +254,10 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 			want[script.row] = old
 			script.value = script.replacement(old.Ref, v.tool)
 		} else {
+			before := len(x.arguments.data)
+			if before-len(script.replacement(sampleRef, v.tool)) < max(256, before/10) {
+				continue
+			}
 			newScripts = append(newScripts, script)
 		}
 	}
@@ -269,7 +275,7 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 		}
 		excerpts[i] = viewExcerpt{proof, text}
 	}
-	trimOverhead := len(archive.ToolExcerpt("fp_AAAAAAAAAAAAAAAAAAAAAA", v.tool, ""))
+	trimOverhead := len(archive.ToolExcerpt(sampleRef, v.tool, ""))
 	for i, x := range r.results {
 		old, seen := prior[x.id]
 		fresh := !seen && hasTask && x.resultIndex >= r.trailing && x.callIndex > r.lastUser
@@ -395,12 +401,7 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 				if ref == "" || !sameEntry(ctx, store, session, ref, entries[entry]) {
 					continue
 				}
-				value := script.replacement(ref, v.tool)
-				before := len(script.call.arguments.data)
-				if before-len(value) < max(256, before/10) {
-					continue
-				}
-				script.value = value
+				script.value = script.replacement(ref, v.tool)
 				row := &want[script.row]
 				row.Proof = script.call.evalProof() + evalScriptVersion
 				row.Ref = ref

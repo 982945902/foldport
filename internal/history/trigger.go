@@ -25,6 +25,7 @@ type Nudges struct {
 
 type nudgeState struct {
 	window, baseline, shown int
+	pressureShown           bool
 }
 
 func (p Policy) WithWindow(window int, nudges *Nudges) Policy {
@@ -49,7 +50,9 @@ func (n *Nudges) offer(owner summaryOwner, window, tokens, pending int) bool {
 	pressure := tokens >= window*75/100
 	grown := tokens-max(state.baseline, state.shown) >= nudgeCadence
 	first := fresh && tokens >= window*45/100
-	show := pressure && pending >= max(5000, (window+50)/100) || !pressure && pending >= nudgeGrowth && (grown || first)
+	show := pressure && pending >= max(5000, (window+50)/100) && (!state.pressureShown || grown) ||
+		!pressure && pending >= nudgeGrowth && (grown || first)
+	state.pressureShown = pressure && (state.pressureShown || show)
 	if show {
 		state.shown = tokens
 	}

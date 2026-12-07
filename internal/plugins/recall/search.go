@@ -94,8 +94,8 @@ func (rank *reranker) searchTool(ctx context.Context, store *archive.Store, c *p
 	if err := pluginrt.Decode(args, &a); err != nil {
 		return nil, err
 	}
-	if !validQuery(a.Query) || a.Limit < 1 || a.Limit > 100 {
-		return nil, errors.New("query must have 1–32 terms, limit 1–100")
+	if a.Limit < 1 || a.Limit > 100 {
+		return nil, errors.New("limit must be 1–100")
 	}
 	if a.Ref != "" {
 		if strings.HasPrefix(a.Ref, "local://") {
@@ -106,6 +106,9 @@ func (rank *reranker) searchTool(ctx context.Context, store *archive.Store, c *p
 			return nil, errArchiveRefNotFound
 		}
 		return hits, err
+	}
+	if !validQuery(a.Query) {
+		return nil, errors.New("query must have 1–32 terms, limit 1–100")
 	}
 	return rank.archive(ctx, store, c.Session, a.Query, a.Limit, nil)
 }

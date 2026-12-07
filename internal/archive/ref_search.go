@@ -2,6 +2,7 @@ package archive
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"strings"
 
@@ -26,11 +27,21 @@ func searchPhrase(query string) (string, bool) {
 
 // SearchRef scans one live entry for literal matches in source order.
 func (s *Store) SearchRef(ctx context.Context, session, ref, query string, limit int) ([]RefHit, error) {
+	if len(query) > 8192 {
+		return nil, errors.New("literal query must be at most 8192 bytes")
+	}
+	phrase, _ := searchPhrase(query)
+	if phrase == `""` || strings.TrimSpace(phrase) == "" {
+		return nil, errors.New("literal query must not be empty")
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+	limit = min(limit, 100)
 	entry, err := s.Get(ctx, session, ref)
 	if err != nil {
 		return nil, err
 	}
-	phrase, _ := searchPhrase(query)
 	pattern, err := regexp.Compile("(?i)" + regexp.QuoteMeta(phrase))
 	if err != nil {
 		return nil, err

@@ -459,6 +459,7 @@ func renderAuthored(ctx context.Context, body []byte, items []item, views []arch
 			Role    string `json:"role"`
 			Content string `json:"content"`
 		}{"developer", hint.String()})
+		sent := true
 		if structured && replay.anchor != nil {
 			var previous offerNotice
 			if n := len(replay.notices); n > 0 {
@@ -466,15 +467,22 @@ func renderAuthored(ctx context.Context, body []byte, items []item, views []arch
 			}
 			if previous.offset == at && bytes.Equal(previous.Message, msg) {
 				msg = nil
-			} else if err := replay.remember(ctx, len(items), msg); err != nil {
-				return nil, err
+			} else {
+				var err error
+				sent, err = replay.remember(ctx, len(items), msg)
+				if err != nil {
+					return nil, err
+				}
+				if !sent {
+					msg = nil
+				}
 			}
 		}
 		if msg != nil {
 			out.WriteByte(',')
 			out.Write(msg)
 		}
-		if structured && offered != nil {
+		if sent && structured && offered != nil {
 			*offered = true
 		}
 	}

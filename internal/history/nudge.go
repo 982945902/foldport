@@ -38,16 +38,26 @@ func projectTokenNudge(ctx context.Context, store *archive.Store, session string
 	if err != nil {
 		return nil, err
 	}
+	var replay offerNoticeReplay
+	if p.ReplayOfferNotices {
+		replay, err = loadOfferNotices(ctx, store, session, ttl, body, items, views, p)
+		if err != nil {
+			return nil, err
+		}
+	}
 	proof := grantProof(ctx, session, body, items, eligibility)
 	tool, structured := compressionTool(body)
-	if tool != "" && !(p.QuietReceipts && quietResultBatch(items)) {
+	if tool != "" && !(structured && replay.full) && !(p.QuietReceipts && quietResultBatch(items)) {
+		if replay.historyChanged {
+			p.nudges.Reset(store, session)
+		}
 		available, pending := nudgeCandidates(body, items, selectUnfolded(units, committed), p.QuietReceipts)
 		if p.nudges.offer(summaryOwner{store, session}, p.window, tokensForView(body, items, views), pending) {
 			_, offers, err := syncAuthoredOffers(ctx, store, session, ttl, available, true, 0, structured, proof, p)
 			if err != nil {
 				return nil, err
 			}
-			return renderNudged(ctx, store, session, ttl, body, items, views, offers, tool, p, structured, offered)
+			return renderAuthored(ctx, body, items, views, offers, tool, p, structured, offered, replay)
 		}
 	}
 	if err := store.CheckFoldOfferBranch(ctx, session, proof); err != nil {
@@ -57,7 +67,7 @@ func projectTokenNudge(ctx context.Context, store *archive.Store, session string
 	if _, _, err := store.SyncFoldOffers(ctx, session, ttl, nil, false, 0); err != nil {
 		return nil, err
 	}
-	return renderNudged(ctx, store, session, ttl, body, items, views, nil, "", p, false, offered)
+	return renderAuthored(ctx, body, items, views, nil, "", p, false, offered, replay)
 }
 
 func applySubmittedFolds(ctx context.Context, store *archive.Store, session string, body []byte, items []item, views []archive.FoldView, p Policy, now time.Time) ([]archive.FoldView, error) {
@@ -95,18 +105,6 @@ func applySubmittedFolds(ctx context.Context, store *archive.Store, session stri
 	slog.InfoContext(ctx, "foldport submitted summary batch applied", "session", session, "request_id", p.offerTrace.RequestID,
 		"profile", p.offerTrace.Profile, "group", p.offerTrace.Group, "reason", reason, "folds", count)
 	return views, nil
-}
-
-func renderNudged(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, items []item, views []archive.FoldView, offers []archive.FoldOffer, tool string, p Policy, structured bool, offered *bool) ([]byte, error) {
-	var replay offerNoticeReplay
-	if p.ReplayOfferNotices && len(items) > 0 {
-		var err error
-		replay, err = loadOfferNotices(ctx, store, session, ttl, body, items, views, p, structured && len(offers) > 0)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return renderAuthored(ctx, body, items, views, offers, tool, p, structured, offered, replay)
 }
 
 func nudgeCandidates(body []byte, items []item, units []archive.FoldOffer, quiet bool) ([]archive.FoldOffer, int) {

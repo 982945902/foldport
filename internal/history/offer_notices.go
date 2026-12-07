@@ -32,11 +32,13 @@ type offerNoticeReplay struct {
 	anchor           archive.FoldOfferProof
 	notices          []offerNotice
 	log              offerNoticeLog
+	full             bool
+	historyChanged   bool
 }
 
 // Offer notices are prompt history, separate from the grants that decide whether
 // an ID may be submitted. Reuse them only on the same unmodified input prefix.
-func loadOfferNotices(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, items []item, views []archive.FoldView, p Policy, issuing bool) (offerNoticeReplay, error) {
+func loadOfferNotices(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, items []item, views []archive.FoldView, p Policy) (offerNoticeReplay, error) {
 	base := leadingInstructions(items)
 	if base == len(items) {
 		return offerNoticeReplay{}, nil
@@ -53,16 +55,12 @@ func loadOfferNotices(ctx context.Context, store *archive.Store, session string,
 	if err != nil || len(raw) == 0 {
 		return replay, err
 	}
-	// Retire the accumulated notices at the next issuance once they reach the
-	// budget. A changed compaction boundary or applied fold also starts fresh.
-	if issuing && len(raw) >= offerNoticeBudget {
-		return replay, nil
-	}
 	var saved offerNoticeLog
 	if err := json.Unmarshal(raw, &saved); err != nil {
 		return replay, err
 	}
 	if saved.Boundary != replay.log.Boundary || !slices.Equal(saved.Folds, replay.log.Folds) {
+		replay.historyChanged = true
 		return replay, nil
 	}
 	last := 0
@@ -82,18 +80,24 @@ func loadOfferNotices(ctx context.Context, store *archive.Store, session string,
 		replay.notices = append(replay.notices, notice)
 		last = notice.After
 	}
+	// Retain the sent prefix even when an older gateway already exceeded the cap.
+	replay.full = len(raw) >= offerNoticeBudget && len(replay.notices) == len(saved.Notices)
 	return replay, nil
 }
 
-func (r *offerNoticeReplay) remember(ctx context.Context, past int, message []byte) error {
+func (r *offerNoticeReplay) remember(ctx context.Context, past int, message []byte) (bool, error) {
 	proof, err := r.anchor(past)
 	if err != nil {
-		return err
+		return false, err
 	}
 	r.log.Notices = append(r.notices, offerNotice{After: past - r.base, Proof: proof, Message: message})
 	body, err := json.Marshal(r.log)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return r.store.SaveOfferNotices(ctx, r.session, r.profile, body, r.ttl)
+	if len(body) > offerNoticeBudget {
+		return false, nil
+	}
+	err = r.store.SaveOfferNotices(ctx, r.session, r.profile, body, r.ttl)
+	return err == nil, err
 }

@@ -281,12 +281,20 @@ func TestToolOutputTrim(t *testing.T) {
 		}
 	}
 
-	// Expire only the archived original, leaving the committed view in place.
 	db, err := sql.Open("sqlite3", filepath.Join(state, "groups", "default", "archive.sqlite")+"?_busy_timeout=5000")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	var lowGainEntries int
+	if err := db.QueryRow(`SELECT count(*) FROM archive_entries WHERE session=? AND kind='tool_call' AND body=?`, "owner", jsLowGain).Scan(&lowGainEntries); err != nil {
+		t.Fatal(err)
+	}
+	if lowGainEntries != 0 {
+		t.Fatal("eval script with insufficient net savings was archived")
+	}
+
+	// Expire only the archived original, leaving the committed view in place.
 	updated, err := db.Exec(`UPDATE archive_entries SET expires=1 WHERE session=? AND ref IN (?,?)`, "owner", ref, scriptRef)
 	if err != nil {
 		t.Fatal(err)

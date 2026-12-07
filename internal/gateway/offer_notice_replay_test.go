@@ -127,9 +127,13 @@ func TestMigratedOffersKeepTheForwardedPrefix(t *testing.T) {
 	if len(second.Input) != len(quiet.Input)+1 || len(pattern.Find(second.Input[len(quiet.Input)])) == 0 {
 		t.Fatal("next candidate notice was not appended")
 	}
+	const forkOwner = "forked-offer-owner"
+	if got := project(forkOwner, "initial", "auto", input); len(got.Input) != len(input)+1 {
+		t.Fatal("missing candidate notice before switching branches")
+	}
 	fork := append([]string(nil), input...)
 	fork[1] = message("assistant", "history changed on a sibling branch")
-	if got := project(owner, "initial", "none", fork); len(got.Input) != len(fork) {
+	if got := project(forkOwner, "initial", "none", fork); len(got.Input) != len(fork) {
 		t.Fatal("sibling branch received an unmatched candidate notice")
 	}
 	if got := project("other", "initial", "none", input); len(got.Input) != len(input) {
@@ -139,12 +143,12 @@ func TestMigratedOffersKeepTheForwardedPrefix(t *testing.T) {
 		t.Fatal("new compaction boundary reused the previous notice")
 	}
 
-	// Obtain a grant for the active branch, expire it on disk, and verify that
-	// a historical notice is not authorization. A fresh proof may renew it.
+	// Expire a grant on the active branch. A replayed notice cannot authorize
+	// submission on its own, but a fresh proof of the same range may renew it.
 	current := project(owner, "initial", "auto", input)
 	assertPrefix(second, current)
 	if len(current.Input) != len(second.Input) {
-		t.Fatal("reissuing an identical notice at the same position changed the input")
+		t.Fatal("a repeated request at the same position changed the input")
 	}
 	ids := pattern.FindAllString(string(current.Input[len(current.Input)-1]), -1)
 	if len(ids) != 2 {
@@ -197,5 +201,64 @@ func TestMigratedOffersKeepTheForwardedPrefix(t *testing.T) {
 	assertPrefix(folded, replayed)
 	if len(folded.Input) != len(replayed.Input) {
 		t.Fatal("subsequent replay changed the applied batch")
+	}
+
+	const pressureOwner = "pressure-offer-owner"
+	pressureInput := append([]string(nil), input...)
+	previous := project(pressureOwner, "initial", "auto", pressureInput)
+	if len(previous.Input) != len(pressureInput)+1 || pattern.Find(previous.Input[len(pressureInput)]) == nil {
+		t.Fatal("first request under pressure did not get an offer notice")
+	}
+	for round := range 12 {
+		pressureInput = append(pressureInput, message("user", fmt.Sprintf("continue pressure round %d", round)))
+		current := project(pressureOwner, "initial", "auto", pressureInput)
+		assertPrefix(previous, current)
+		if len(current.Input) != len(pressureInput)+1 {
+			t.Fatalf("pressure round %d reissued the offer notice", round)
+		}
+		previous = current
+	}
+	var raw []byte
+	if err := archiveDB.QueryRow(`SELECT body FROM history_offer_notices WHERE session=?`, pressureOwner).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var journal struct {
+		Boundary string `json:"boundary"`
+		Notices  []struct {
+			After   int    `json:"after"`
+			Proof   string `json:"proof"`
+			Message struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"notices"`
+	}
+	if err := json.Unmarshal(raw, &journal); err != nil || len(journal.Notices) != 1 {
+		t.Fatalf("invalid pressure notice journal: %v", err)
+	}
+	const budget = 24 << 10
+	srv.Close()
+	srv = open()
+	for _, size := range []int{budget - 100, budget + 100} {
+		journal.Notices[0].Message.Content += strings.Repeat("x", size-len(raw))
+		var err error
+		raw, err = json.Marshal(journal)
+		if err != nil || len(raw) != size {
+			t.Fatalf("prepare %d-byte notice journal: size %d, %v", size, len(raw), err)
+		}
+		if _, err := archiveDB.Exec(`UPDATE history_offer_notices SET body=? WHERE session=?`, raw, pressureOwner); err != nil {
+			t.Fatal(err)
+		}
+		preserved := project(pressureOwner, "initial", "none", pressureInput)
+		pressureInput = append(pressureInput, message("user", "next high-pressure turn after restart"))
+		current := project(pressureOwner, "initial", "auto", pressureInput)
+		assertPrefix(preserved, current)
+		if len(current.Input) != len(pressureInput)+1 {
+			t.Fatalf("%d-byte journal appended another offer", size)
+		}
+	}
+	compacted := project(pressureOwner, "new-boundary", "auto", pressureInput)
+	if len(compacted.Input) != len(pressureInput)+1 || pattern.Find(compacted.Input[len(pressureInput)]) == nil {
+		t.Fatal("new compaction boundary did not allow a fresh notice")
 	}
 }

@@ -14,7 +14,6 @@ Bili 原仓 `master` 为 `202f50e34`，fork 的 `master` 为 `ac40a1280`，OMP �
 | P1 | [x] 采集上游 Responses 输入与缓存用量 | 已完成的请求将 provider 报告的输入和缓存命中 token 存入现有 SQLite 快照，随会话详情 API 返回。缺省和负数不写入，显式 0 保留。JSON、分片 SSE、收到完成事件后提前关流和旧 SQLite 行均有回归。现有每请求估算口径继续适用。[Headroom #5093](https://github.com/headroomlabs-ai/headroom/pull/5093) · [完成事件观察器](../internal/promptstats/completion.go) · [网关回归](../internal/gateway/prompt_metrics_test.go) |
 | P1 | [x] 用真实 provider 对照确定缓存命中门槛 | 固定 Codex 和 ChatGPT API 的 `gpt-6.2-sol` 路由，各跑三组折叠与未折叠对照。门禁和实测见下文。[Bili #8195](https://github.com/ranxianglei/billion-context/pull/8195) · [实测脚本](../experiments/fold_cache.py) |
 | P1 | [x] 区分本轮首次发送与历史回放的节省 | 对最终出站、随请求成功发送的折叠与工具视图，以存储组、会话、OMP 分支和替换指纹做持久归因。`savingsAttribution` 给出本次估算，`savingsAttributionTotals` 累计已归因的请求。新分支独立归因，旧客户端保留原有总估算。备份保存归因记录及累计值。[Headroom #5093](https://github.com/headroomlabs-ai/headroom/pull/5093) · [网关回归](../internal/gateway/prompt_savings_test.go) · [备份回归](../internal/gateway/session_backup_test.go) |
-| P2 | [ ] 为本机候选版本提供独立状态目录的验证入口 | Bili 给非发布构建分离数据根。Foldport 已支持 `-state` 和 `-listen`，单会话 SQLite 可以导入临时网关。把这组已有入口串成可重复的本机验收流程。验收是候选版与正式版并行运行、候选版只打开临时状态目录、导入后能调用会话工具、退出只清理自己创建的目录。[Bili #8198](https://github.com/ranxianglei/billion-context/pull/8198) · [单会话备份](../README.md#single-session-sqlite-backup--restore) |
 | P2 | [x] 覆盖 Jev 原文到期后的回放 | 网关回归只让归档原文到期，保留视图记录。连续两次回放均恢复工具全文，其余引用照常回放，裁剪模型没有再次调用。[Headroom #4798](https://github.com/headroomlabs-ai/headroom/pull/4798) · [网关回归](../internal/gateway/tool_output_trim_test.go) |
 
 每次跟踪先对照上表基线追改动，记录原仓与 fork 的分支、提交和实际运行入口。优先记录可在现有 Responses 路径独立验证的行为。

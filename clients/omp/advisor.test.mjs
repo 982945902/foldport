@@ -123,6 +123,16 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
       const background = await send(label, mainTools, undefined, true, {}, [trigger, overlay, kata]);
       assert.equal(background.headers.get('x-foldport-omp-agent-turn'), '1');
     }
+    for (const overlayRole of ['custom', 'user']) {
+      const taggedOverlay = { ...overlay, role: overlayRole, customType: 'jev-harness', attribution: 'user' };
+      const background = await send(`jev-background-${overlayRole}`, mainTools, undefined, true, {}, [aside, taggedOverlay]);
+      assert.equal(background.headers.get('x-foldport-omp-agent-turn'), '1');
+      assert.equal(background.body.input.at(-1).content[0].text, overlay.content);
+      const foreground = await send(`jev-foreground-${overlayRole}`, mainTools, undefined, true, {},
+        [aside, asUser(overlay.content), taggedOverlay]);
+      assert.equal(foreground.headers.get('x-foldport-omp-agent-turn'), null);
+      assert.deepEqual(foreground.body.input.slice(-2).map(item => item.content[0].text), [overlay.content, overlay.content]);
+    }
     const human = await send('human', mainTools, undefined, true, {}, [notify, aside, asUser(notice), overlay, kata]);
     assert.equal(human.headers.get('x-foldport-omp-agent-turn'), null);
     const resumed = await send('manual-resume', mainTools, undefined, true, {}, [aside, { ...auto, userInitiated: true }, overlay]);

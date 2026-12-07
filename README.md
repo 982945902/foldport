@@ -260,6 +260,7 @@ curl --fail -X PUT "$backup" -H "X-Foldport-Session: $session" \
   - High-water mark (`>= 75%` window): triggers once foldable tokens reach `max(5,000, 1% of window)`.
   - Always preserves user messages, the last 3 input items, and ~5,000 trailing tokens.
 - **Short Offer-ID Protocol**: Clients declaring `foldport_submit_summary` receive up to 64 short `offer_id`s per turn (valid for 10 minutes by default, bounded by shorter raw retention) with byte budgets for summaries and optional topics. Submitting `{"summaries":[{"offer_id":"o_…","summary":"…","topic":"optional"}]}` returns ordered `ref`s or per-item errors; duplicate valid submissions return the original ref. Clients declaring only legacy `compress` still receive hash-delimited ranges and submit `{"content":"…"}` (`min_summary_chars` defaults to 50 UTF-16 units per batch; `max_summary_chars` defaults to 20,000 per segment). Logs correlate `request_id` (`X-Foldport-Request-ID`), `batch_id`, and `offer_id`.
+- For profiles with offer replay, the first eligible high-pressure request can issue a notice. Further notices under sustained pressure follow the token-growth cadence. At the 24 KiB replay budget, existing notices stay in the forwarded prefix and new ones wait for a history fold or compaction.
 
 #### 2. Background Summarization (`FOLDPORT_PROFILE=summary`)
 - Uses Magpie `group/foldport-summary` in the background, targeting half of the primary model window by default (`history.config.summarizer.auto_target_tokens`).

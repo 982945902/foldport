@@ -173,6 +173,8 @@ func TestPendingSubmittedFoldDoesNotReduceNudgePressure(t *testing.T) {
 	if _, err := SubmitSummary(ctx, store, session, 0, p, string(offer), "", summary); err != nil {
 		t.Fatal(err)
 	}
+	// Force a fresh cadence decision to check pressure with the summary pending.
+	p = p.WithWindow(p.window, &Nudges{})
 	projected, offered, err := ProjectWithOffers(ctx, store, session, 0, body, p)
 	if err != nil || !offered || !bytes.Contains(projected, []byte(old)) || bytes.Contains(projected, []byte(summary)) {
 		t.Fatalf("the live prompt should still trigger offers while the first summary is pending: offered=%t, %v", offered, err)
@@ -199,6 +201,28 @@ func TestNudgeCadenceAndColdHistory(t *testing.T) {
 	}
 	if !n.offer(summaryOwner{session: "recovered"}, 200000, 90000, 50000) {
 		t.Fatal("a restored session with enough eligible history should get an offer")
+	}
+}
+
+func TestPressureNudgeCadence(t *testing.T) {
+	var nudges Nudges
+	owner := summaryOwner{session: "pressure"}
+	for _, step := range []struct {
+		tokens, pending int
+		want            bool
+	}{
+		{74_999, 5_000, false},
+		{75_000, 4_999, false},
+		{75_000, 5_000, true},
+		{75_000, 5_000, false},
+		{97_499, 5_000, false},
+		{97_500, 5_000, true},
+		{74_999, 5_000, false},
+		{75_000, 5_000, true},
+	} {
+		if got := nudges.offer(owner, 100_000, step.tokens, step.pending); got != step.want {
+			t.Fatalf("tokens=%d pending=%d: nudge=%v, want %v", step.tokens, step.pending, got, step.want)
+		}
 	}
 }
 

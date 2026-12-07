@@ -103,6 +103,12 @@ function prepareOMPContext(context) {
   const source = context.messages;
   for (let i = 0; i < source.length; i++) {
     const m = source[i];
+    if (m.role === 'custom' && m.customType === 'jev-harness') {
+      // The Responses SDK only encodes user and developer context messages.
+      messages ??= source.slice();
+      messages[i] = { ...m, role: 'developer' };
+      continue;
+    }
     // OMP's Responses SDK sends developer messages as user items. Carry a
     // request-local marker through encoding so user text cannot claim this role.
     const text = m.role === 'developer' && m.attribution === 'agent' && textOf(m);
@@ -113,9 +119,10 @@ function prepareOMPContext(context) {
   }
   const isBackground = m => m.attribution === 'agent' && (m.role === 'user' ||
     m.role === 'developer' && textOf(m)?.startsWith('<system-notice>\n')) || m.synthetic && !m.userInitiated;
-  // A developer overlay supplies context for a turn already in progress.
+  // Developer and tagged Jev overlays supply context for a turn already in progress.
   // OMP asides can also arrive as agent-attributed user messages.
-  const last = source.findLast(m => m.role !== 'developer' || m.userInitiated || isBackground(m));
+  const last = source.findLast(m => m.customType !== 'jev-harness' &&
+    (m.role !== 'developer' || m.userInitiated || isBackground(m)));
   const agentTurn = !!last && !last.userInitiated && isBackground(last);
   return { context: messages ? { ...context, messages } : context, marker, agentTurn };
 }

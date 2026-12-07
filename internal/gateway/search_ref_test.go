@@ -49,6 +49,20 @@ func TestSearchByRef(t *testing.T) {
 	ref := put(prefix+first+" from a.o\nld: "+second+" from b.o\n", 0)
 	put("only in unrelated entry: "+second, 0)
 	expired := put("expired output: "+second, time.Nanosecond)
+	longPhrase := strings.Repeat("stage completed ", 40) + "ld: [foo::bar]"
+	longRef := put("build log\n"+longPhrase+"\n", 0)
+	frequentRef := put(strings.Repeat("diagnostic\n", 120), 0)
+	for _, tc := range []struct{ limit, want int }{{-1, 10}, {0, 10}, {101, 100}} {
+		actual, err := store.SearchRef(context.Background(), session, frequentRef, "diagnostic", tc.limit)
+		if err != nil || len(actual) != tc.want {
+			t.Errorf("store limit %d returned %d matches, want %d: %v", tc.limit, len(actual), tc.want, err)
+		}
+	}
+	for _, query := range []string{"", " \t\n", `""`, `"   "`} {
+		if _, err := store.SearchRef(context.Background(), session, frequentRef, query, 10); err == nil || !strings.Contains(err.Error(), "literal query must not be empty") {
+			t.Errorf("store accepted blank literal query %q: %v", query, err)
+		}
+	}
 	if err := groups.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -107,6 +121,23 @@ func TestSearchByRef(t *testing.T) {
 	miss := search(session, ref, "only in unrelated entry", 10)
 	if miss.IsError || len(miss.Content) != 2 || miss.Content[0].Text != "[]" || miss.Content[1].Text != "No match found in the specified archive entry." {
 		t.Fatalf("scoped miss should stay within the supplied ref: %+v", miss)
+	}
+	for _, query := range []string{longPhrase, `"` + longPhrase + `"`} {
+		located := hitsOf(search(session, longRef, query, 2))
+		if len(located) != 1 || located[0].Line != 2 || located[0].Offset != len("build log\n") {
+			t.Fatalf("long literal did not locate the original: %+v", located)
+		}
+	}
+	for _, tc := range []struct{ query, want string }{
+		{`""`, "literal query must not be empty"},
+		{strings.Repeat("界", 2731), "literal query must be at most 8192 bytes"},
+	} {
+		if r := search(session, longRef, tc.query, 2); !r.IsError || !strings.Contains(r.Content[0].Text, tc.want) {
+			t.Fatalf("unexpected ref query result, wanted %q: %+v", tc.want, r)
+		}
+	}
+	if r := call(session, "foldport_search", fmt.Sprintf(`{"query":%q}`, longPhrase)); !r.IsError || !strings.Contains(r.Content[0].Text, "query must have 1–32 terms") {
+		t.Fatalf("conversation-search term limit was not enforced: %+v", r)
 	}
 	for _, tc := range []struct{ owner, ref, message string }{
 		{"different-session", ref, "reference not found in this conversation"},
