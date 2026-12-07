@@ -150,3 +150,64 @@ func (d *dashboard) readEvalHistory(ctx context.Context) []eval.SnapshotSummary 
 	}
 	return snaps
 }
+
+func (d *dashboard) serveEvalRunL2(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Origin") != "http://"+r.Host {
+		http.Error(w, "same-origin request required", http.StatusForbidden)
+		return
+	}
+	runCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	rep, err := eval.RunReplaySuite(runCtx, "")
+	if err != nil {
+		log.Printf("dashboard eval run-l2: %v", err)
+		http.Error(w, "L2 replay failed", http.StatusInternalServerError)
+		return
+	}
+	run := rep.ToEvalRun()
+	if d.state != "" {
+		if store, err := eval.OpenStore(eval.DefaultStorePath(d.state)); err == nil {
+			if id, err := store.RecordRun(runCtx, run); err == nil {
+				run.ID = id
+			}
+			_ = store.Close()
+		}
+		d.invalidateEvalCache()
+	}
+	writeJSON(w, map[string]any{"run": run, "report": rep})
+}
+
+func (d *dashboard) serveEvalRunQuality(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Origin") != "http://"+r.Host {
+		http.Error(w, "same-origin request required", http.StatusForbidden)
+		return
+	}
+	runCtx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	rep, err := eval.EvaluateSummaryQuality(runCtx, eval.QualityConfig{
+		StateDir:    d.state,
+		SampleLimit: 60,
+	})
+	if err != nil {
+		log.Printf("dashboard eval run-quality: %v", err)
+		http.Error(w, "L3 quality audit failed", http.StatusInternalServerError)
+		return
+	}
+	run := rep.ToEvalRun()
+	if d.state != "" {
+		if store, err := eval.OpenStore(eval.DefaultStorePath(d.state)); err == nil {
+			if id, err := store.RecordRun(runCtx, run); err == nil {
+				run.ID = id
+			}
+			_ = store.Close()
+		}
+		d.invalidateEvalCache()
+	}
+	writeJSON(w, map[string]any{"run": run, "report": rep})
+}
+
+func (d *dashboard) invalidateEvalCache() {
+	d.evalMu.Lock()
+	d.evalCache = nil
+	d.evalMu.Unlock()
+}

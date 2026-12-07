@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"foldport/internal/eval"
@@ -24,6 +26,12 @@ func main() {
 	switch sub {
 	case "online":
 		runOnline(args)
+	case "replay":
+		runReplay(args)
+	case "quality":
+		runQuality(args)
+	case "gate":
+		runGate(args)
 	case "record-run":
 		runRecordRun(args)
 	case "history":
@@ -38,11 +46,14 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, `foldport-eval — Foldport systematic evaluation CLI
+	fmt.Fprintln(os.Stderr, `foldport-eval — Foldport systematic evaluation CLI (L1 / L2 / L3)
 
 Commands:
-  online      Collect L1 online telemetry, run cache-bust attribution, save to eval.sqlite, and render report
-  record-run  Record an L2 offline replay or L3 live gate/quality run into eval.sqlite
+  online      L1: Collect online telemetry, run 7-cause cache-bust attribution, save snapshot to eval.sqlite
+  replay      L2: Run in-process deterministic golden replay benchmark (zero API cost), optional baseline diff
+  quality     L3: Run 4-dimension summary quality & source-anchor recall audit on archive.sqlite (zero API cost)
+  gate        L3: Run or import experiments/fold_cache.py live cache gate and record into eval.sqlite
+  record-run  Record an external L2/L3 evaluation run into eval.sqlite
   history     List recent L1 snapshots and L2/L3 eval runs from eval.sqlite`)
 }
 
@@ -55,6 +66,32 @@ func defaultPaths() (stateDir, logPath, magpiePath, ompDir string) {
 	magpiePath = filepath.Join(home, ".config", "magpie", "usage.jsonl")
 	ompDir = filepath.Join(home, ".omp", "agent")
 	return
+}
+
+func detectCommitSHA(explicit string) string {
+	if strings.TrimSpace(explicit) != "" {
+		return strings.TrimSpace(explicit)
+	}
+	out, err := exec.Command("git", "rev-parse", "--short", "HEAD").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func saveEvalRun(ctx context.Context, stateDir string, run eval.EvalRun) {
+	if stateDir == "" {
+		return
+	}
+	store, err := eval.OpenStore(eval.DefaultStorePath(stateDir))
+	if err != nil {
+		log.Printf("warning: could not open eval store: %v", err)
+		return
+	}
+	defer store.Close()
+	if _, err := store.RecordRun(ctx, run); err != nil {
+		log.Printf("warning: could not record eval run: %v", err)
+	}
 }
 
 func runOnline(args []string) {
@@ -107,6 +144,149 @@ func runOnline(args []string) {
 	}
 }
 
+func runReplay(args []string) {
+	defState, _, _, _ := defaultPaths()
+	fs := flag.NewFlagSet("replay", flag.ExitOnError)
+	stateDir := fs.String("state", defState, "Foldport state directory for eval.sqlite")
+	commit := fs.String("commit", "", "git commit SHA (defaults to current HEAD)")
+	baselinePath := fs.String("baseline", "", "optional baseline replay JSON file to diff against")
+	format := fs.String("format", "markdown", "output format: markdown or json")
+	save := fs.Bool("save", true, "persist L2 replay run into <state>/eval.sqlite")
+	fs.Parse(args)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	rep, err := eval.RunReplaySuite(ctx, detectCommitSHA(*commit))
+	if err != nil {
+		log.Fatalf("run L2 replay suite: %v", err)
+	}
+
+	var diff *eval.ReplayDiff
+	if *baselinePath != "" {
+		raw, err := os.ReadFile(*baselinePath)
+		if err != nil {
+			log.Fatalf("read -baseline: %v", err)
+		}
+		var base eval.ReplayReport
+		if err := json.Unmarshal(raw, &base); err != nil {
+			log.Fatalf("parse -baseline: %v", err)
+		}
+		d := eval.DiffReplayReports(&base, rep)
+		diff = &d
+	}
+
+	if *save {
+		saveEvalRun(ctx, *stateDir, rep.ToEvalRun())
+	}
+
+	switch *format {
+	case "json":
+		out := any(rep)
+		if diff != nil {
+			out = map[string]any{"report": rep, "diff": diff}
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(out)
+	default:
+		fmt.Print(eval.RenderReplayMarkdown(rep, diff))
+	}
+	if !rep.Passed || (diff != nil && len(diff.Regressions) > 0) {
+		os.Exit(1)
+	}
+}
+
+func runQuality(args []string) {
+	defState, _, _, _ := defaultPaths()
+	fs := flag.NewFlagSet("quality", flag.ExitOnError)
+	stateDir := fs.String("state", defState, "Foldport state directory")
+	limit := fs.Int("limit", 60, "max summaries to sample across archive groups")
+	passScore := fs.Float64("pass-score", 70, "minimum average quality score to pass (0-100)")
+	commit := fs.String("commit", "", "git commit SHA (defaults to current HEAD)")
+	format := fs.String("format", "markdown", "output format: markdown or json")
+	save := fs.Bool("save", true, "persist L3 quality audit run into <state>/eval.sqlite")
+	fs.Parse(args)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	rep, err := eval.EvaluateSummaryQuality(ctx, eval.QualityConfig{
+		StateDir:    *stateDir,
+		SampleLimit: *limit,
+		PassScore:   *passScore,
+		CommitSHA:   detectCommitSHA(*commit),
+	})
+	if err != nil {
+		log.Fatalf("evaluate summary quality: %v", err)
+	}
+	if *save {
+		saveEvalRun(ctx, *stateDir, rep.ToEvalRun())
+	}
+
+	switch *format {
+	case "json":
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(rep)
+	default:
+		fmt.Print(eval.RenderQualityMarkdown(rep))
+	}
+	if !rep.Passed {
+		os.Exit(1)
+	}
+}
+
+func runGate(args []string) {
+	defState, _, _, _ := defaultPaths()
+	fs := flag.NewFlagSet("gate", flag.ExitOnError)
+	stateDir := fs.String("state", defState, "Foldport state directory for eval.sqlite")
+	fromFile := fs.String("from-file", "", "import existing fold_cache.py JSONL output without running live requests")
+	script := fs.String("script", "experiments/fold_cache.py", "path to fold_cache.py")
+	gatewayBin := fs.String("gateway", "", "path to compiled foldport binary")
+	proxyURL := fs.String("proxy", os.Getenv("MAGPIE_BASE_URL"), "upstream proxy URL")
+	provider := fs.String("provider", "codex", "provider filter")
+	model := fs.String("model", "codex/gpt-6.2-sol", "model route")
+	groups := fs.Int("groups", 3, "number of probe groups")
+	runLive := fs.Bool("run-live", false, "explicitly permit sending live model requests")
+	commit := fs.String("commit", "", "git commit SHA (defaults to current HEAD)")
+	format := fs.String("format", "text", "output format: text or json")
+	save := fs.Bool("save", true, "persist L3 cache gate run into <state>/eval.sqlite")
+	fs.Parse(args)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+
+	rep, err := eval.RunCacheGate(ctx, eval.CacheGateConfig{
+		ScriptPath: *script,
+		GatewayBin: *gatewayBin,
+		ProxyURL:   *proxyURL,
+		Provider:   *provider,
+		Model:      *model,
+		Groups:     *groups,
+		RunLive:    *runLive,
+		FromFile:   *fromFile,
+		CommitSHA:  detectCommitSHA(*commit),
+	})
+	if err != nil {
+		log.Fatalf("run L3 cache gate: %v", err)
+	}
+	if *save {
+		saveEvalRun(ctx, *stateDir, rep.ToEvalRun())
+	}
+
+	if *format == "json" {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(rep)
+	} else {
+		fmt.Printf("L3 Cache Gate [%s]: %s (score=%.1f)\n", rep.Suite, rep.Summary, rep.Score)
+	}
+	if !rep.Passed {
+		os.Exit(max(1, rep.ExitCode))
+	}
+}
+
 func runRecordRun(args []string) {
 	defState, _, _, _ := defaultPaths()
 	fs := flag.NewFlagSet("record-run", flag.ExitOnError)
@@ -143,7 +323,7 @@ func runRecordRun(args []string) {
 	id, err := store.RecordRun(ctx, eval.EvalRun{
 		Kind:       *kind,
 		Suite:      *suite,
-		CommitSHA:  *commit,
+		CommitSHA:  detectCommitSHA(*commit),
 		Passed:     *passed,
 		Score:      *score,
 		Summary:    *summary,

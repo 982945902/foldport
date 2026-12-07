@@ -53,4 +53,34 @@ func TestEvalEndpoints(t *testing.T) {
 	if len(refreshed.History) != 1 || refreshed.History[0].Window != "3h" {
 		t.Fatalf("expected 1 persisted snapshot in history, got %+v", refreshed.History)
 	}
+
+	// POST /api/eval/run-l2 runs deterministic L2 replay and records into eval_runs.
+	l2Req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18645/api/eval/run-l2", nil)
+	l2Req.Header.Set("Origin", "http://127.0.0.1:18645")
+	l2Rec := httptest.NewRecorder()
+	d.serveEvalRunL2(l2Rec, l2Req)
+	if l2Rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/eval/run-l2 status=%d body=%s", l2Rec.Code, l2Rec.Body.String())
+	}
+
+	// POST /api/eval/run-quality runs L3 summary quality audit and records into eval_runs.
+	qReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18645/api/eval/run-quality", nil)
+	qReq.Header.Set("Origin", "http://127.0.0.1:18645")
+	qRec := httptest.NewRecorder()
+	d.serveEvalRunQuality(qRec, qReq)
+	if qRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/eval/run-quality status=%d body=%s", qRec.Code, qRec.Body.String())
+	}
+
+	// Subsequent GET /api/eval reflects both newly persisted eval_runs.
+	checkReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18645/api/eval?window=3h", nil)
+	checkRec := httptest.NewRecorder()
+	d.serveEval(checkRec, checkReq)
+	var after evalAPIResponse
+	if err := json.Unmarshal(checkRec.Body.Bytes(), &after); err != nil {
+		t.Fatalf("decode after-runs response: %v", err)
+	}
+	if len(after.Report.Runs) != 2 {
+		t.Fatalf("expected 2 eval_runs after L2 + L3 runs, got %d", len(after.Report.Runs))
+	}
 }

@@ -41,8 +41,10 @@ L1  线上持续观测与自动归因 (Online Telemetry & Attribution)   [Phase 
   - `POST /api/eval/refresh`：同源手动触发即时重算并落盘快照
   - 新增 `Eval 评估` 标签页，与现有 `会话与上下文` 标签页平滑切换，复用同一套 CSS token 与明暗主题。
 
-## 4. 演进路线
+## 4. 演进与交付状态
 
-- **Phase 1（本分支）**：`internal/eval`（采集器、归因引擎、评分器、SQLite 存储）+ `cmd/foldport-eval` + Dashboard `Eval` Tab + 完整单测与线上实盘验证。
-- **Phase 2（L2）**：脱敏 Golden Traces 提取器 + 双二进制确定性回放跑分（逐轮最长公共前缀比 + 压缩净省 + 不变量断言），结果写入 `eval_runs`。
-- **Phase 3（L3）**：收编 `experiments/fold_cache.py` 为多场景门禁套件 + 周期性摘要 4 维抽检与 Needle-in-Folded-History QA，接入发版卡口。
+- **L1（已落地）**：`internal/eval`（采集器、7 类缓存跌穿自动归因引擎、100 分健康评分器、`eval.sqlite` 存储）+ `foldport-eval online` + Dashboard `Eval 评估` 标签页。
+- **L2（已落地）**：`internal/eval/replay.go` 内置 5 套零成本确定性黄金回放套件（`prefix_stability_across_offers`、`pressure_offer_notice_budget`、`eval_script_trim_and_restart`、`submitted_summary_batch_and_deferral`、`branch_compaction_and_ref_search`）+ `foldport-eval replay [--baseline]` 双版本回归 Diff + Dashboard 一键运行。
+- **L3（已落地）**：
+  - `internal/eval/l3_gate.go` + `foldport-eval gate`：收编 `experiments/fold_cache.py` 真实缓存门禁，支持实时执行或离线导入 JSONL，结果结构化入库 `eval_runs`。
+  - `internal/eval/l3_quality.go` + `foldport-eval quality`：零成本 4 维摘要质量与源锚点召回审计（Topic/结构 25 + 证据与源锚点召回 30 + 无泄漏/无死循环卫生 25 + 决策/状态信号 20），支持 Dashboard 一键抽检与下钻最差样本。

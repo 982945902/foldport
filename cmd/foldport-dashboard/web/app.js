@@ -1067,6 +1067,15 @@ function renderEvalRunsTable(runs) {
     const pill = element('span', run.passed ? 'PASS' : 'FAIL', 'eval-cause-pill');
     pill.dataset.tone = run.passed ? 'success' : 'error';
     statusCell.append(pill);
+    const actionCell = cell('td', '', '明细');
+    if (run.detailsJson) {
+      const btn = element('button', '查看', 'compact');
+      btn.type = 'button';
+      btn.addEventListener('click', () => showEvalRunDetail(run));
+      actionCell.append(btn);
+    } else {
+      actionCell.textContent = '—';
+    }
     tr.append(
       cell('th', evalTimeFmt.format(new Date(run.createdAt)), '时间', 'mono'),
       cell('td', run.kind, '层级', 'mono'),
@@ -1075,9 +1084,77 @@ function renderEvalRunsTable(runs) {
       statusCell,
       cell('td', Number.isFinite(run.score) ? run.score.toFixed(1) : '—', '得分', 'numeric mono'),
       cell('td', run.summary || '—', '摘要'),
+      actionCell,
     );
     return tr;
   }));
+}
+
+function showEvalRunDetail(run) {
+  const box = $('eval-run-detail');
+  const body = $('eval-run-detail-body');
+  text('eval-run-detail-title', `#${run.id} ${run.kind} · ${run.suite} (${run.passed ? 'PASS' : 'FAIL'} · ${run.score.toFixed(1)})`);
+  let parsed = null;
+  try {
+    parsed = JSON.parse(run.detailsJson || '');
+  } catch {
+    parsed = null;
+  }
+  const ul = element('ul', '', 'eval-detail-list');
+  if (parsed?.scenarios?.length) {
+    for (const s of parsed.scenarios) {
+      const li = element('li', '', 'eval-detail-item');
+      const left = element('span', `${s.passed ? '✓' : '✗'} ${s.name} — ${s.description}`);
+      const right = element('span', `前缀稳定 ${percentages.format(s.prefixStability)} · 压缩 ${percentages.format(s.compressionSavings)} · 异常拆前缀 ${s.unplannedPrefixBreaks} · 重启一致 ${s.restartByteIdentical ? '是' : '否'} (${s.invariantsPassed}/${s.invariantsTotal})`, 'mono');
+      li.append(left, right);
+      if (s.notes?.length) li.append(element('p', s.notes.join('；'), 'meta'));
+      if (s.failures?.length) li.append(element('p', `失败: ${s.failures.join('；')}`, 'meta'));
+      ul.append(li);
+    }
+  } else if (parsed && typeof parsed.avgTopicStructure === 'number') {
+    const dimLi = element('li', '', 'eval-detail-item');
+    dimLi.append(
+      element('span', `四维均分：Topic/结构 ${parsed.avgTopicStructure.toFixed(1)}/25 · 证据/锚点 ${parsed.avgEvidenceGrounding.toFixed(1)}/30 · 卫生无泄漏 ${parsed.avgHygieneNoLeak.toFixed(1)}/25 · 决策信号 ${parsed.avgDecisionSignal.toFixed(1)}/20`),
+      element('span', `样本 ${parsed.sampled} · 锚点召回中位 ${parsed.medianAnchorRecallPct.toFixed(1)}% · 压缩中位 ${parsed.medianCompressionPct.toFixed(1)}%`, 'mono'),
+    );
+    ul.append(dimLi);
+    for (const w of (parsed.worstSamples || [])) {
+      const li = element('li', '', 'eval-detail-item');
+      li.append(
+        element('span', `${w.ref} (${w.group}) · ${w.topic || '(无标题)'}`),
+        element('span', `分 ${w.score.toFixed(1)} · ${w.summaryChars}字 · ${(w.issues || ['ok']).join(', ')}`, 'mono'),
+      );
+      ul.append(li);
+    }
+  } else {
+    const pre = element('pre', run.detailsJson || '无明细', 'mono');
+    body.replaceChildren(pre);
+    box.hidden = false;
+    return;
+  }
+  body.replaceChildren(ul);
+  box.hidden = false;
+}
+
+async function triggerEvalBenchmark(endpoint, label) {
+  const bL2 = $('eval-run-l2');
+  const bQ = $('eval-run-quality');
+  bL2.disabled = true;
+  bQ.disabled = true;
+  text('eval-run-status', `正在执行 ${label}…`);
+  try {
+    const response = await fetch(endpoint, { method: 'POST' });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const payload = await response.json();
+    text('eval-run-status', `${label}完成：${payload.run.passed ? 'PASS' : 'FAIL'}（得分 ${payload.run.score.toFixed(1)}）· ${payload.run.summary}`);
+    await loadEval(false);
+    if (payload.run) showEvalRunDetail(payload.run);
+  } catch (error) {
+    text('eval-run-status', `${label}执行失败（${error.message}）`);
+  } finally {
+    bL2.disabled = false;
+    bQ.disabled = false;
+  }
 }
 
 for (const btn of document.querySelectorAll('.eval-window')) {
@@ -1090,6 +1167,9 @@ for (const btn of document.querySelectorAll('.eval-window')) {
   });
 }
 $('eval-refresh').addEventListener('click', () => void loadEval(true));
+$('eval-run-l2').addEventListener('click', () => void triggerEvalBenchmark('/api/eval/run-l2', 'L2 离线确定性回放'));
+$('eval-run-quality').addEventListener('click', () => void triggerEvalBenchmark('/api/eval/run-quality', 'L3 摘要质量抽检'));
+$('eval-run-detail-close').addEventListener('click', () => { $('eval-run-detail').hidden = true; });
 $('eval-cause-filter').addEventListener('change', event => {
   evalState.causeFilter = event.target.value;
   renderEvalBustsTable();

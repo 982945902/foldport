@@ -56,6 +56,8 @@ func main() {
 	mux.HandleFunc("GET /api/sessions/{key}/context", d.servePromptContext)
 	mux.HandleFunc("GET /api/eval", d.serveEval)
 	mux.HandleFunc("POST /api/eval/refresh", d.serveEvalRefresh)
+	mux.HandleFunc("POST /api/eval/run-l2", d.serveEvalRunL2)
+	mux.HandleFunc("POST /api/eval/run-quality", d.serveEvalRunQuality)
 	mux.HandleFunc("GET /api/profiles", d.serveProfiles)
 	mux.HandleFunc("POST /api/profiles", d.serveProfiles)
 	mux.HandleFunc("GET /api/tickets", d.serveTickets)

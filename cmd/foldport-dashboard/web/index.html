@@ -460,9 +460,13 @@
 
         <section class="panel eval-panel" aria-labelledby="eval-runs-title">
           <header class="panel-head">
-            <h2 id="eval-runs-title">L2 离线回放与 L3 门禁记录（eval_runs）</h2>
-            <span class="meta">通过 foldport-eval record-run 接入 CI / 发版门禁</span>
+            <h2 id="eval-runs-title">L2 离线回放与 L3 门禁/质检记录（eval_runs）</h2>
+            <div class="eval-run-actions">
+              <button id="eval-run-l2" type="button" class="compact">运行 L2 离线回放</button>
+              <button id="eval-run-quality" type="button" class="compact">运行 L3 摘要质检</button>
+            </div>
           </header>
+          <p id="eval-run-status" class="meta" role="status"></p>
           <div class="eval-table-wrap" role="region" tabindex="0" aria-labelledby="eval-runs-title">
             <table class="eval-table eval-runs-table">
               <thead>
@@ -474,12 +478,20 @@
                   <th scope="col">结果</th>
                   <th scope="col" class="numeric">得分</th>
                   <th scope="col">摘要</th>
+                  <th scope="col">明细</th>
                 </tr>
               </thead>
               <tbody id="eval-runs-body"></tbody>
             </table>
           </div>
-          <p id="eval-runs-empty" class="empty" hidden>尚无 L2/L3 评测运行记录。可使用 foldport-eval record-run 写入缓存门禁与离线回放结果。</p>
+          <p id="eval-runs-empty" class="empty" hidden>尚无 L2/L3 评测运行记录。可点击上方按钮即时运行零成本 L2 回放 / L3 摘要质检，或使用 foldport-eval gate 写入真实缓存门禁。</p>
+          <div id="eval-run-detail" class="eval-run-detail" hidden>
+            <div class="eval-run-detail-head">
+              <h3 id="eval-run-detail-title"></h3>
+              <button id="eval-run-detail-close" type="button" class="compact">收起明细</button>
+            </div>
+            <div id="eval-run-detail-body"></div>
+          </div>
         </section>
       </div>
     </div>
