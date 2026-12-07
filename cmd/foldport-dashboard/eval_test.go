@@ -26,8 +26,8 @@ func TestEvalEndpoints(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if resp.Report == nil || resp.Report.Window != "3h" || resp.Report.Health.Grade != "A" {
-		t.Fatalf("unexpected report: %+v", resp.Report)
+	if resp.Report == nil || resp.Report.Window != "3h" || resp.Report.Health.Status != "insufficient_data" || resp.Report.Health.Grade != "N/A" {
+		t.Fatalf("empty state must return insufficient_data/N/A, got %+v", resp.Report)
 	}
 
 	// POST /api/eval/refresh rejects missing Origin header.
@@ -82,5 +82,14 @@ func TestEvalEndpoints(t *testing.T) {
 	}
 	if len(after.Report.Runs) != 2 {
 		t.Fatalf("expected 2 eval_runs after L2 + L3 runs, got %d", len(after.Report.Runs))
+	}
+	foundInsufficient := false
+	for _, r := range after.Report.Runs {
+		if r.Kind == "l3_quality" && r.Status == "insufficient_data" && !r.Passed {
+			foundInsufficient = true
+		}
+	}
+	if !foundInsufficient {
+		t.Fatalf("expected empty-state l3_quality run to record status=insufficient_data, got %+v", after.Report.Runs)
 	}
 }

@@ -188,6 +188,7 @@ func Evaluate(ctx context.Context, cfg Config) (*Report, error) {
 		report.ROI.Main = magpie.main
 		report.ROI.Side = magpie.side
 		report.ROI.Aux = magpie.aux
+		report.ROI.WindowROIDataAvailable = magpie.main.Requests > 0 || magpie.side.Requests > 0 || magpie.aux.Requests > 0
 		if magpie.main.UncachedTokens > 0 {
 			report.ROI.SideToMainUncachedRatio = float64(magpie.side.UncachedTokens) / float64(magpie.main.UncachedTokens)
 		}
@@ -354,6 +355,25 @@ func buildTimeBuckets(since, until time.Time, window time.Duration, bySession ma
 }
 
 func scoreAndAlert(r *Report) {
+	hasAnySource := r.Sources.FoldportMetrics || r.Sources.FoldportArchive || r.Sources.FoldportLog || r.Sources.MagpieUsage || r.Sources.OMPSessions
+	hasAnyObservation := r.ROI.Main.Requests > 0 || r.ROI.Side.Requests > 0 || r.ROI.Aux.Requests > 0 ||
+		r.Policy.ActiveSummaries > 0 || r.Policy.OffersIssuedCount > 0 || r.Policy.HistorySummaryCalls > 0 ||
+		r.Fidelity.JevTrimmedCount > 0 || r.Fidelity.RetrieveCalls > 0 || r.Fidelity.SearchCalls > 0 ||
+		len(r.Sessions) > 0
+	if !hasAnySource || !hasAnyObservation {
+		r.Health.Status = "insufficient_data"
+		r.Health.Score = 0
+		r.Health.Grade = "N/A"
+		r.Health.Alerts = append(r.Health.Alerts, Alert{
+			Severity: "low",
+			Code:     "INSUFFICIENT_DATA",
+			Title:    "数据不足",
+			Detail:   "当前时间窗口内缺少可用遥测数据或观测样本，暂不给出健康评分与窗口 ROI。",
+		})
+		return
+	}
+
+	r.Health.Status = "ok"
 	score := 100.0
 
 	// 1. Cache Hit Rate (up to -40 pts)
@@ -470,7 +490,11 @@ func RenderMarkdown(r *Report) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Foldport Eval Report (%s)\n\n", r.Window)
 	fmt.Fprintf(&b, "- **Generated**: %s (Window: `%s` → `%s`)\n", r.GeneratedAt.Format(time.RFC3339), r.Since.Format("01-02 15:04"), r.Until.Format("01-02 15:04"))
-	fmt.Fprintf(&b, "- **Health Score**: **%d / 100 (Grade %s)**\n", r.Health.Score, r.Health.Grade)
+	if r.Health.Status == "insufficient_data" {
+		fmt.Fprintf(&b, "- **Health Score**: **数据不足 (N/A)**\n")
+	} else {
+		fmt.Fprintf(&b, "- **Health Score**: **%d / 100 (Grade %s)**\n", r.Health.Score, r.Health.Grade)
+	}
 	fmt.Fprintf(&b, "- **Sources**: FoldportMetrics=%v, Archive=%v, Log=%v, Magpie=%v, OMP=%v\n\n",
 		r.Sources.FoldportMetrics, r.Sources.FoldportArchive, r.Sources.FoldportLog, r.Sources.MagpieUsage, r.Sources.OMPSessions)
 
@@ -488,9 +512,13 @@ func RenderMarkdown(r *Report) string {
 	writeTrafficRow(&b, "Main Sessions", r.ROI.Main)
 	writeTrafficRow(&b, "omp-side", r.ROI.Side)
 	writeTrafficRow(&b, "Foldport Aux", r.ROI.Aux)
-	fmt.Fprintf(&b, "\n- Window Cache Savings: **$%.2f** | Cache Bust Waste: **$%.2f** (%s tok) | Aux Cost: **$%.2f** | **Net Window ROI: $%.2f**\n",
-		r.ROI.EstimatedGrossSavedUSD, r.ROI.CacheBustWasteUSD, formatInt64(r.ROI.CacheBustWasteTokens), r.ROI.Aux.EstimatedUSD, r.ROI.NetROIUSD)
-	fmt.Fprintf(&b, "- Active Sessions Cumulative Foldport Saved Tokens: **%s** (first=%s, replay=%s)\n\n",
+	if r.ROI.WindowROIDataAvailable {
+		fmt.Fprintf(&b, "\n- Window Cache Savings: **$%.2f** | Cache Bust Waste: **$%.2f** (%s tok) | Aux Cost: **$%.2f** | **Net Window ROI: $%.2f**\n",
+			r.ROI.EstimatedGrossSavedUSD, r.ROI.CacheBustWasteUSD, formatInt64(r.ROI.CacheBustWasteTokens), r.ROI.Aux.EstimatedUSD, r.ROI.NetROIUSD)
+	} else {
+		b.WriteString("\n- **Window ROI**: **数据不足**（缺少同窗口增量用量数据，未将历史累计节省混入窗口 ROI）\n")
+	}
+	fmt.Fprintf(&b, "- Cumulative Foldport Saved Tokens (active sessions in window, separate from window ROI): **%s** (first=%s, replay=%s)\n\n",
 		formatInt64(r.ROI.FoldportSavedTokens), formatInt64(r.ROI.FirstSavedTokens), formatInt64(r.ROI.ReplaySavedTokens))
 
 	b.WriteString("## 2. Cache Bust Attribution\n")

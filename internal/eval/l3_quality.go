@@ -29,6 +29,7 @@ type QualityReport struct {
 	Suite                 string           `json:"suite"`
 	GeneratedAt           time.Time        `json:"generatedAt"`
 	CommitSHA             string           `json:"commitSha,omitempty"`
+	Status                string           `json:"status"` // "pass", "fail", "insufficient_data"
 	Sampled               int              `json:"sampled"`
 	GroundedWithSource    int              `json:"groundedWithSource"`
 	Passed                bool             `json:"passed"`
@@ -154,8 +155,9 @@ func EvaluateSummaryQuality(ctx context.Context, cfg QualityConfig) (*QualityRep
 
 	rep.Sampled = len(audits)
 	if rep.Sampled == 0 {
-		rep.Score = 100
-		rep.Passed = true
+		rep.Status = "insufficient_data"
+		rep.Score = 0
+		rep.Passed = false
 		return rep, nil
 	}
 
@@ -176,6 +178,11 @@ func EvaluateSummaryQuality(ctx context.Context, cfg QualityConfig) (*QualityRep
 	rep.MedianCompressionPct = medianFloat(compRatios)
 	rep.MedianAnchorRecallPct = medianFloat(recallRatios)
 	rep.Passed = rep.Score >= passScore && rep.LeakCount == 0
+	if rep.Passed {
+		rep.Status = "pass"
+	} else {
+		rep.Status = "fail"
+	}
 
 	slices.SortFunc(audits, func(a, b SummaryAudit) int {
 		if a.Score != b.Score {
@@ -418,25 +425,47 @@ func medianFloat(vals []float64) float64 {
 
 func (r *QualityReport) ToEvalRun() EvalRun {
 	raw, _ := json.Marshal(r)
+	status := r.Status
+	if status == "" {
+		if r.Sampled == 0 {
+			status = "insufficient_data"
+		} else if r.Passed {
+			status = "pass"
+		} else {
+			status = "fail"
+		}
+	}
+	summary := fmt.Sprintf("sampled=%d · score=%.1f · anchor_recall=%.1f%% · compress=%.1f%% · leaks=%d · weak=%d",
+		r.Sampled, r.Score, r.MedianAnchorRecallPct, r.MedianCompressionPct, r.LeakCount, r.WeakCount)
+	if status == "insufficient_data" {
+		summary = "数据不足（归档中无已提交历史摘要样本）"
+	}
 	return EvalRun{
 		CreatedAt:  r.GeneratedAt,
 		Kind:       "l3_quality",
 		Suite:      r.Suite,
 		CommitSHA:  r.CommitSHA,
+		Status:     status,
 		Passed:     r.Passed,
 		Score:      r.Score,
-		Summary:    fmt.Sprintf("sampled=%d · score=%.1f · anchor_recall=%.1f%% · compress=%.1f%% · leaks=%d · weak=%d", r.Sampled, r.Score, r.MedianAnchorRecallPct, r.MedianCompressionPct, r.LeakCount, r.WeakCount),
+		Summary:    summary,
 		DetailsRaw: string(raw),
 	}
 }
 
 func RenderQualityMarkdown(r *QualityReport) string {
 	var b strings.Builder
-	status := "PASS"
-	if !r.Passed {
-		status = "FAIL"
+	statusLabel := "PASS"
+	if r.Status == "insufficient_data" || r.Sampled == 0 {
+		statusLabel = "INSUFFICIENT DATA"
+	} else if !r.Passed {
+		statusLabel = "FAIL"
 	}
-	fmt.Fprintf(&b, "# Foldport L3 Summary Quality Audit (%s) — %s\n\n", r.Suite, status)
+	fmt.Fprintf(&b, "# Foldport L3 Summary Quality Audit (%s) — %s\n\n", r.Suite, statusLabel)
+	if r.Status == "insufficient_data" || r.Sampled == 0 {
+		b.WriteString("- **Status**: **数据不足**（未在归档库中找到可抽检的历史摘要记录，不计入通过/高分）\n")
+		return b.String()
+	}
 	fmt.Fprintf(&b, "- **Sampled**: %d (with archived source: %d) | **Score**: **%.1f / 100** | **Leaks**: %d | **Weak (<60)**: %d\n",
 		r.Sampled, r.GroundedWithSource, r.Score, r.LeakCount, r.WeakCount)
 	fmt.Fprintf(&b, "- **Dimensions**: Topic/Structure=%.1f/25 · Evidence/Grounding=%.1f/30 · Hygiene/NoLeak=%.1f/25 · DecisionSignal=%.1f/20\n",

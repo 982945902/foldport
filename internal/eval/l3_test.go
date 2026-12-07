@@ -8,37 +8,96 @@ import (
 	"testing"
 )
 
-func TestParseCacheGateOutput(t *testing.T) {
-	jsonl := strings.Join([]string{
-		`{"event":"group","group":1,"passed":true,"input_reduction_pct":28.5,"folded_stable_uncached_median":240}`,
-		`{"event":"group","group":2,"passed":true,"input_reduction_pct":28.1,"folded_stable_uncached_median":250}`,
-		`{"event":"group","group":3,"passed":false,"input_reduction_pct":27.9,"folded_stable_uncached_median":4100}`,
-		`{"event":"summary","passed":true,"groups_passed":2,"groups_total":3}`,
+func TestParseCacheGateOutputNativeProtocol(t *testing.T) {
+	// 1. Native pass (2/3 passing meets ceil(2*3/3)=2 threshold)
+	passJSONL := strings.Join([]string{
+		`{"pair":1,"passed":true,"median_input_savings":0.285,"control_first_uncached":32000,"folded_first_uncached":26000,"median_control_stable_uncached":128,"median_folded_stable_uncached":240}`,
+		`{"pair":2,"passed":true,"median_input_savings":0.281,"control_first_uncached":32000,"folded_first_uncached":26000,"median_control_stable_uncached":128,"median_folded_stable_uncached":250}`,
+		`{"pair":3,"passed":false,"median_input_savings":0.279,"control_first_uncached":32000,"folded_first_uncached":26000,"median_control_stable_uncached":128,"median_folded_stable_uncached":4100}`,
+		`{"status":"pass","passing_pairs":2,"total_pairs":3}`,
 	}, "\n")
 
-	rep, err := ParseCacheGateOutput([]byte(jsonl), "codex/gpt-6.2-sol", "abc1234", 0)
+	rep, err := ParseCacheGateOutput([]byte(passJSONL), "codex/gpt-6.2-sol", "440e643", -1)
 	if err != nil {
-		t.Fatalf("ParseCacheGateOutput failed: %v", err)
+		t.Fatalf("ParseCacheGateOutput(pass) failed: %v", err)
 	}
-	if !rep.Passed || rep.GroupsPassed != 2 || rep.GroupsTotal != 3 || rep.Outcome != "pass" {
-		t.Fatalf("unexpected gate report: %+v", rep)
+	if !rep.Passed || rep.Outcome != "pass" || rep.ExitCode != 0 || rep.PairsPassed != 2 || rep.PairsTotal != 3 {
+		t.Fatalf("unexpected pass report: %+v", rep)
 	}
-	if rep.ReductionPct < 27.5 || rep.ReductionPct > 29.0 {
-		t.Fatalf("unexpected reduction pct: %.2f", rep.ReductionPct)
+	if rep.ReductionPct < 28.0 || rep.ReductionPct > 28.2 {
+		t.Fatalf("unexpected median reduction pct: %.2f", rep.ReductionPct)
+	}
+	if rep.StableUncached != 250 {
+		t.Fatalf("expected median folded stable uncached 250, got %.1f", rep.StableUncached)
 	}
 	run := rep.ToEvalRun()
-	if run.Kind != "l3_cache_gate" || !run.Passed || run.CommitSHA != "abc1234" {
+	if run.Kind != "l3_cache_gate" || run.Status != "pass" || !run.Passed || run.CommitSHA != "440e643" {
 		t.Fatalf("unexpected EvalRun: %+v", run)
 	}
 
-	// Exit code 2 should map to inconclusive & passed=false
-	inc, err := ParseCacheGateOutput([]byte(`{}`), "codex/gpt-6.2-sol", "abc1234", 2)
-	if err != nil || inc.Passed || inc.Outcome != "inconclusive" {
-		t.Fatalf("expected inconclusive failure, got %+v err=%v", inc, err)
+	// 2. Native single-pair pass (exact review sample from fold_dev)
+	singlePass := strings.Join([]string{
+		`{"pair":1,"passed":true,"median_input_savings":0.25,"control_first_uncached":32000,"folded_first_uncached":26000,"median_control_stable_uncached":128,"median_folded_stable_uncached":256}`,
+		`{"status":"pass","passing_pairs":1,"total_pairs":1}`,
+	}, "\n")
+	sp, err := ParseCacheGateOutput([]byte(singlePass), "codex/gpt-6.2-sol", "440e643", -1)
+	if err != nil || !sp.Passed || sp.Outcome != "pass" || sp.PairsPassed != 1 || sp.PairsTotal != 1 || sp.ReductionPct != 25.0 {
+		t.Fatalf("single-pair native pass failed: %+v err=%v", sp, err)
+	}
+
+	// 3. Native measured-failure (1/3 < 2/3 threshold)
+	failJSONL := strings.Join([]string{
+		`{"pair":1,"passed":true,"median_input_savings":0.25,"control_first_uncached":32000,"folded_first_uncached":26000,"median_control_stable_uncached":128,"median_folded_stable_uncached":256}`,
+		`{"pair":2,"passed":false,"median_input_savings":0.10,"control_first_uncached":32000,"folded_first_uncached":26000,"median_control_stable_uncached":128,"median_folded_stable_uncached":4096}`,
+		`{"pair":3,"passed":false,"median_input_savings":0.12,"control_first_uncached":32000,"folded_first_uncached":26000,"median_control_stable_uncached":128,"median_folded_stable_uncached":4096}`,
+		`{"status":"measured-failure","passing_pairs":1,"total_pairs":3}`,
+	}, "\n")
+	mf, err := ParseCacheGateOutput([]byte(failJSONL), "codex/gpt-6.2-sol", "440e643", -1)
+	if err != nil || mf.Passed || mf.Outcome != "measured-failure" || mf.ExitCode != 1 || mf.PairsPassed != 1 || mf.PairsTotal != 3 {
+		t.Fatalf("unexpected measured-failure report: %+v err=%v", mf, err)
+	}
+
+	// Guard: even if status line claimed pass with 1/3 pairs, enforce >= 2/3 threshold
+	bogusPass := strings.Replace(failJSONL, `"measured-failure"`, `"pass"`, 1)
+	bp, err := ParseCacheGateOutput([]byte(bogusPass), "codex/gpt-6.2-sol", "440e643", -1)
+	if err != nil || bp.Passed || bp.Outcome != "measured-failure" {
+		t.Fatalf("1/3 pairs must never pass 2/3 gate: %+v err=%v", bp, err)
+	}
+
+	// 4. Native missing-report (exit 2)
+	missingJSONL := `{"status":"missing-report","reason":"response missing cached_tokens counter"}`
+	mr, err := ParseCacheGateOutput([]byte(missingJSONL), "codex/gpt-6.2-sol", "440e643", -1)
+	if err != nil || mr.Passed || mr.Outcome != "missing-report" || mr.ExitCode != 2 || !strings.Contains(mr.Reason, "cached_tokens") {
+		t.Fatalf("unexpected missing-report: %+v err=%v", mr, err)
+	}
+
+	// 5. Native invalid-experiment (exit 3)
+	invalidJSONL := `{"status":"invalid-experiment","reason":"control history was modified"}`
+	inv, err := ParseCacheGateOutput([]byte(invalidJSONL), "codex/gpt-6.2-sol", "440e643", -1)
+	if err != nil || inv.Passed || inv.Outcome != "invalid-experiment" || inv.ExitCode != 3 || !strings.Contains(inv.Reason, "control history") {
+		t.Fatalf("unexpected invalid-experiment: %+v err=%v", inv, err)
 	}
 }
 
-func TestEvaluateSummaryQuality(t *testing.T) {
+func TestEvaluateSummaryQualityAndEmptyState(t *testing.T) {
+	// Empty state must report insufficient_data, NOT PASS/100.
+	emptyDir := t.TempDir()
+	emptyRep, err := EvaluateSummaryQuality(context.Background(), QualityConfig{StateDir: emptyDir})
+	if err != nil {
+		t.Fatalf("EvaluateSummaryQuality(empty) failed: %v", err)
+	}
+	if emptyRep.Status != "insufficient_data" || emptyRep.Passed || emptyRep.Score != 0 || emptyRep.Sampled != 0 {
+		t.Fatalf("empty quality audit must report insufficient_data/false/0, got %+v", emptyRep)
+	}
+	emptyRun := emptyRep.ToEvalRun()
+	if emptyRun.Status != "insufficient_data" || emptyRun.Passed {
+		t.Fatalf("empty EvalRun mismatch: %+v", emptyRun)
+	}
+	if !strings.Contains(RenderQualityMarkdown(emptyRep), "数据不足") {
+		t.Errorf("empty quality markdown missing 数据不足:\n%s", RenderQualityMarkdown(emptyRep))
+	}
+
+	// Populated archive with grounded good summary + leaked bad summary
 	tmp := t.TempDir()
 	groupDir := filepath.Join(tmp, "groups", "work")
 	if err := os.MkdirAll(groupDir, 0o755); err != nil {
@@ -66,7 +125,7 @@ func TestEvaluateSummaryQuality(t *testing.T) {
 	rep, err := EvaluateSummaryQuality(context.Background(), QualityConfig{
 		StateDir:    tmp,
 		SampleLimit: 20,
-		CommitSHA:   "deadbeef",
+		CommitSHA:   "440e643",
 	})
 	if err != nil {
 		t.Fatalf("EvaluateSummaryQuality failed: %v", err)
@@ -74,8 +133,8 @@ func TestEvaluateSummaryQuality(t *testing.T) {
 	if rep.Sampled != 2 || rep.GroundedWithSource != 1 || rep.LeakCount != 1 {
 		t.Fatalf("unexpected counts: %+v", rep)
 	}
-	if rep.Passed {
-		t.Fatalf("expected Passed=false due to prompt_leak, got %+v", rep)
+	if rep.Passed || rep.Status != "fail" {
+		t.Fatalf("expected Passed=false/fail due to prompt_leak, got %+v", rep)
 	}
 	if rep.WorstSamples[0].Ref != "fp_leak000002" {
 		t.Fatalf("expected leaked sample ranked worst, got %+v", rep.WorstSamples[0])

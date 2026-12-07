@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS eval_runs (
 	kind TEXT NOT NULL,
 	suite TEXT NOT NULL,
 	commit_sha TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT '',
 	passed INTEGER NOT NULL,
 	score REAL NOT NULL DEFAULT 0,
 	summary TEXT NOT NULL DEFAULT '',
@@ -89,6 +90,8 @@ func OpenStore(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("init eval schema: %w", err)
 	}
+	// Best-effort additive migration for existing eval.sqlite files created before status column existed.
+	_, _ = db.Exec(`ALTER TABLE eval_runs ADD COLUMN status TEXT NOT NULL DEFAULT ''`)
 	return &Store{db: db}, nil
 }
 
@@ -231,15 +234,23 @@ func (s *Store) RecordRun(ctx context.Context, run EvalRun) (int64, error) {
 	if run.CreatedAt.IsZero() {
 		run.CreatedAt = time.Now().UTC()
 	}
+	status := run.Status
+	if status == "" {
+		if run.Passed {
+			status = "pass"
+		} else {
+			status = "fail"
+		}
+	}
 	passed := 0
 	if run.Passed {
 		passed = 1
 	}
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO eval_runs(created_at, kind, suite, commit_sha, passed, score, summary, details_json)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO eval_runs(created_at, kind, suite, commit_sha, status, passed, score, summary, details_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		run.CreatedAt.UTC().Format(time.RFC3339Nano),
-		run.Kind, run.Suite, run.CommitSHA, passed, run.Score, run.Summary, run.DetailsRaw,
+		run.Kind, run.Suite, run.CommitSHA, status, passed, run.Score, run.Summary, run.DetailsRaw,
 	)
 	if err != nil {
 		return 0, err
@@ -252,12 +263,20 @@ func (s *Store) ListRuns(ctx context.Context, limit int) ([]EvalRun, error) {
 		limit = 20
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, created_at, kind, suite, commit_sha, passed, score, summary, details_json
+		SELECT id, created_at, kind, suite, commit_sha, status, passed, score, summary, details_json
 		FROM eval_runs
 		ORDER BY created_at DESC
 		LIMIT ?`, limit)
 	if err != nil {
-		return nil, err
+		// Backward-compatible fallback for read-only DBs without the status column.
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, created_at, kind, suite, commit_sha, '', passed, score, summary, details_json
+			FROM eval_runs
+			ORDER BY created_at DESC
+			LIMIT ?`, limit)
+		if err != nil {
+			return nil, err
+		}
 	}
 	defer rows.Close()
 	out := []EvalRun{}
@@ -267,12 +286,19 @@ func (s *Store) ListRuns(ctx context.Context, limit int) ([]EvalRun, error) {
 		var passed int
 		if err := rows.Scan(
 			&item.ID, &atRaw, &item.Kind, &item.Suite, &item.CommitSHA,
-			&passed, &item.Score, &item.Summary, &item.DetailsRaw,
+			&item.Status, &passed, &item.Score, &item.Summary, &item.DetailsRaw,
 		); err != nil {
 			continue
 		}
 		item.CreatedAt, _ = time.Parse(time.RFC3339Nano, atRaw)
 		item.Passed = passed != 0
+		if item.Status == "" {
+			if item.Passed {
+				item.Status = "pass"
+			} else {
+				item.Status = "fail"
+			}
+		}
 		out = append(out, item)
 	}
 	return out, nil

@@ -42,8 +42,9 @@ type DataSources struct {
 }
 
 type HealthSummary struct {
+	Status string  `json:"status"` // "ok" or "insufficient_data"
 	Score  int     `json:"score"`
-	Grade  string  `json:"grade"`
+	Grade  string  `json:"grade"` // "A".."D" or "N/A"
 	Alerts []Alert `json:"alerts"`
 }
 
@@ -68,9 +69,11 @@ type TrafficStats struct {
 }
 
 type ROIMetrics struct {
+	WindowROIDataAvailable  bool         `json:"windowRoiAvailable"`
 	Main                    TrafficStats `json:"main"`
 	Side                    TrafficStats `json:"side"`
 	Aux                     TrafficStats `json:"aux"`
+	// Cumulative lifetime savings reported by Foldport prompt-metrics for sessions active in this window (kept separate from window-scoped ROI).
 	FoldportSavedTokens     int64        `json:"foldportSavedTokens"`
 	FirstSavedTokens        int64        `json:"firstSavedTokens"`
 	ReplaySavedTokens       int64        `json:"replaySavedTokens"`
@@ -202,6 +205,7 @@ type EvalRun struct {
 	Kind       string    `json:"kind"` // "l2_replay", "l3_cache_gate", "l3_quality"
 	Suite      string    `json:"suite"`
 	CommitSHA  string    `json:"commitSha,omitempty"`
+	Status     string    `json:"status,omitempty"` // "pass", "fail", "insufficient_data", "missing-report", "invalid-experiment"
 	Passed     bool      `json:"passed"`
 	Score      float64   `json:"score"`
 	Summary    string    `json:"summary"`

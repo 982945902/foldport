@@ -1350,6 +1350,13 @@ table { inline-size: 100%; border-collapse: separate; border-spacing: 0; text-al
   color: var(--error);
 }
 
+.eval-grade[data-grade="NA"] {
+  background: var(--soft);
+  border-color: var(--line-strong);
+  color: var(--muted);
+  font-size: .95rem;
+}
+
 .eval-alerts {
   list-style: none;
   margin: .85rem 0 0;

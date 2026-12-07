@@ -899,9 +899,10 @@ function renderEval() {
 
   // Health & Alerts
   const grade = $('eval-grade');
-  grade.textContent = r.health.grade || '—';
-  grade.dataset.grade = r.health.grade || 'A';
-  text('eval-score', `${r.health.score} / 100`);
+  const insufficient = r.health.status === 'insufficient_data';
+  grade.textContent = insufficient ? 'N/A' : (r.health.grade || '—');
+  grade.dataset.grade = insufficient ? 'NA' : (r.health.grade || 'A');
+  text('eval-score', insufficient ? '数据不足' : `${r.health.score} / 100`);
   text('eval-window-range', `窗口 ${r.window} · ${evalTimeFmt.format(new Date(r.since))} → ${evalTimeFmt.format(new Date(r.until))}`);
   text('eval-snapshot-count', `历史快照 ${hist.length}`);
 
@@ -923,21 +924,28 @@ function renderEval() {
   }
 
   // 4 KPI Cards
-  text('eval-hit-rate', r.sources.magpieUsage ? percentages.format(r.cache.hitRate) : '未接入 Magpie');
-  text('eval-ws-rate', r.sources.magpieUsage ? `WS增量 ${percentages.format(r.cache.wsIncrementalRate)}` : '');
-  text('eval-hit-sub', `${numbers.format(r.cache.totalRequests)} 请求 · FULL ${numbers.format(r.cache.fullResends)} · 0缓存 ${numbers.format(r.cache.zeroCache)}`);
+  const hasWindowROI = Boolean(r.roi.windowRoiAvailable);
+  text('eval-hit-rate', hasWindowROI && r.cache.totalRequests > 0 ? percentages.format(r.cache.hitRate) : '数据不足');
+  text('eval-ws-rate', hasWindowROI && r.cache.totalRequests > 0 ? `WS增量 ${percentages.format(r.cache.wsIncrementalRate)}` : '');
+  text('eval-hit-sub', hasWindowROI
+    ? `${numbers.format(r.cache.totalRequests)} 请求 · FULL ${numbers.format(r.cache.fullResends)} · 0缓存 ${numbers.format(r.cache.zeroCache)}`
+    : '缺少同窗口 Magpie 请求数据');
 
-  text('eval-net-roi', r.sources.magpieUsage ? evalUsd.format(r.roi.netROIUSD) : '—');
-  text('eval-gross-saved', r.sources.magpieUsage ? `缓存省 ${evalUsd.format(r.roi.estimatedGrossSavedUSD)}` : '');
-  text('eval-roi-sub', `主会话花费 ${evalUsd.format(r.roi.main.estimatedUSD)} · 辅助模型 ${evalUsd.format(r.roi.aux.estimatedUSD)}`);
+  text('eval-net-roi', hasWindowROI ? evalUsd.format(r.roi.netROIUSD) : '数据不足');
+  text('eval-gross-saved', hasWindowROI ? `缓存省 ${evalUsd.format(r.roi.estimatedGrossSavedUSD)}` : '');
+  text('eval-roi-sub', hasWindowROI
+    ? `主会话花费 ${evalUsd.format(r.roi.main.estimatedUSD)} · 辅助模型 ${evalUsd.format(r.roi.aux.estimatedUSD)}`
+    : '缺少同窗口增量用量（不混入累计节省）');
 
-  text('eval-bust-waste', formatCompactTokens(r.roi.cacheBustWasteTokens));
-  text('eval-bust-count', `${numbers.format(r.cache.bustCount)} 次`);
-  text('eval-bust-sub', `估算额外支出 ${evalUsd.format(r.roi.cacheBustWasteUSD)}`);
+  text('eval-bust-waste', hasWindowROI ? formatCompactTokens(r.roi.cacheBustWasteTokens) : '数据不足');
+  text('eval-bust-count', hasWindowROI ? `${numbers.format(r.cache.bustCount)} 次` : '');
+  text('eval-bust-sub', hasWindowROI ? `估算额外支出 ${evalUsd.format(r.roi.cacheBustWasteUSD)}` : '需接入同窗口缓存读指标');
 
-  text('eval-side-spend', evalUsd.format(r.roi.side.estimatedUSD));
-  text('eval-side-ratio', r.roi.sideToMainUncachedRatio > 0 ? `${r.roi.sideToMainUncachedRatio.toFixed(2)}x 主会话` : '');
-  text('eval-side-sub', `${numbers.format(r.roi.side.requests)} 次 · 命中 ${percentages.format(r.roi.side.cacheHitRate)} · 未缓存 ${formatCompactTokens(r.roi.side.uncachedTokens)}`);
+  text('eval-side-spend', hasWindowROI ? evalUsd.format(r.roi.side.estimatedUSD) : '数据不足');
+  text('eval-side-ratio', hasWindowROI && r.roi.sideToMainUncachedRatio > 0 ? `${r.roi.sideToMainUncachedRatio.toFixed(2)}x 主会话` : '');
+  text('eval-side-sub', hasWindowROI
+    ? `${numbers.format(r.roi.side.requests)} 次 · 命中 ${percentages.format(r.roi.side.cacheHitRate)} · 未缓存 ${formatCompactTokens(r.roi.side.uncachedTokens)}`
+    : '缺少同窗口侧通道流量');
 
   // Time Bucket Trend Chart
   const buckets = r.buckets || [];
@@ -983,7 +991,7 @@ function renderEval() {
   }
 
   // Fidelity & Policy Panel
-  text('eval-cumulative-saved', `累计净省 ${formatCompactTokens(r.roi.foldportSavedTokens)}`);
+  text('eval-cumulative-saved', `活跃会话累计净省(非窗口增量) ${formatCompactTokens(r.roi.foldportSavedTokens)}`);
   text('eval-retrieve', `${numbers.format(r.fidelity.retrieveCalls)} / ${numbers.format(r.fidelity.earlyRetrieveCount)} (${percentages.format(r.fidelity.earlyRetrieveRate)})`);
   text('eval-search', `${numbers.format(r.fidelity.searchCalls)} / ${numbers.format(r.fidelity.refSearchCalls)}`);
   text('eval-jev', `${numbers.format(r.fidelity.evalTrimmedCount)} / ${numbers.format(r.fidelity.jevTrimmedCount)}`);
@@ -1059,13 +1067,26 @@ function renderEvalSessionsTable(sessions) {
   }));
 }
 
+function evalRunStatusMeta(run) {
+  const st = run.status || (run.passed ? 'pass' : 'fail');
+  switch (st) {
+    case 'pass': return { label: 'PASS', tone: 'success' };
+    case 'insufficient_data': return { label: '数据不足', tone: 'warn' };
+    case 'missing-report': return { label: '缺少报告', tone: 'warn' };
+    case 'invalid-experiment': return { label: '实验无效', tone: 'warn' };
+    case 'measured-failure': return { label: 'FAIL', tone: 'error' };
+    default: return { label: run.passed ? 'PASS' : 'FAIL', tone: run.passed ? 'success' : 'error' };
+  }
+}
+
 function renderEvalRunsTable(runs) {
   $('eval-runs-empty').hidden = runs.length > 0;
   $('eval-runs-body').replaceChildren(...runs.map(run => {
     const tr = document.createElement('tr');
     const statusCell = cell('td', '', '结果');
-    const pill = element('span', run.passed ? 'PASS' : 'FAIL', 'eval-cause-pill');
-    pill.dataset.tone = run.passed ? 'success' : 'error';
+    const stMeta = evalRunStatusMeta(run);
+    const pill = element('span', stMeta.label, 'eval-cause-pill');
+    pill.dataset.tone = stMeta.tone;
     statusCell.append(pill);
     const actionCell = cell('td', '', '明细');
     if (run.detailsJson) {
@@ -1076,13 +1097,16 @@ function renderEvalRunsTable(runs) {
     } else {
       actionCell.textContent = '—';
     }
+    const scoreText = (run.status === 'insufficient_data' || run.status === 'missing-report' || run.status === 'invalid-experiment')
+      ? '—'
+      : (Number.isFinite(run.score) ? run.score.toFixed(1) : '—');
     tr.append(
       cell('th', evalTimeFmt.format(new Date(run.createdAt)), '时间', 'mono'),
       cell('td', run.kind, '层级', 'mono'),
       cell('td', run.suite, '套件'),
       cell('td', run.commitSha ? run.commitSha.slice(0, 8) : '—', 'Commit', 'mono'),
       statusCell,
-      cell('td', Number.isFinite(run.score) ? run.score.toFixed(1) : '—', '得分', 'numeric mono'),
+      cell('td', scoreText, '得分', 'numeric mono'),
       cell('td', run.summary || '—', '摘要'),
       actionCell,
     );
@@ -1093,7 +1117,9 @@ function renderEvalRunsTable(runs) {
 function showEvalRunDetail(run) {
   const box = $('eval-run-detail');
   const body = $('eval-run-detail-body');
-  text('eval-run-detail-title', `#${run.id} ${run.kind} · ${run.suite} (${run.passed ? 'PASS' : 'FAIL'} · ${run.score.toFixed(1)})`);
+  const stMeta = evalRunStatusMeta(run);
+  const titleScore = stMeta.tone === 'warn' ? stMeta.label : `${stMeta.label} · ${run.score.toFixed(1)}`;
+  text('eval-run-detail-title', `#${run.id} ${run.kind} · ${run.suite} (${titleScore})`);
   let parsed = null;
   try {
     parsed = JSON.parse(run.detailsJson || '');
@@ -1111,20 +1137,34 @@ function showEvalRunDetail(run) {
       if (s.failures?.length) li.append(element('p', `失败: ${s.failures.join('；')}`, 'meta'));
       ul.append(li);
     }
-  } else if (parsed && typeof parsed.avgTopicStructure === 'number') {
-    const dimLi = element('li', '', 'eval-detail-item');
-    dimLi.append(
-      element('span', `四维均分：Topic/结构 ${parsed.avgTopicStructure.toFixed(1)}/25 · 证据/锚点 ${parsed.avgEvidenceGrounding.toFixed(1)}/30 · 卫生无泄漏 ${parsed.avgHygieneNoLeak.toFixed(1)}/25 · 决策信号 ${parsed.avgDecisionSignal.toFixed(1)}/20`),
-      element('span', `样本 ${parsed.sampled} · 锚点召回中位 ${parsed.medianAnchorRecallPct.toFixed(1)}% · 压缩中位 ${parsed.medianCompressionPct.toFixed(1)}%`, 'mono'),
-    );
-    ul.append(dimLi);
-    for (const w of (parsed.worstSamples || [])) {
+  } else if (parsed?.pairs?.length) {
+    for (const p of parsed.pairs) {
       const li = element('li', '', 'eval-detail-item');
       li.append(
-        element('span', `${w.ref} (${w.group}) · ${w.topic || '(无标题)'}`),
-        element('span', `分 ${w.score.toFixed(1)} · ${w.summaryChars}字 · ${(w.issues || ['ok']).join(', ')}`, 'mono'),
+        element('span', `${p.passed ? '✓' : '✗'} Pair #${p.pair}`),
+        element('span', `输入降幅 ${percentages.format(p.medianInputSavings)} · 折叠首轮未缓存 ${numbers.format(p.foldedFirstUncached)} · 稳定未缓存(控/折) ${numbers.format(p.medianControlStableUncached)}/${numbers.format(p.medianFoldedStableUncached)}`, 'mono'),
       );
       ul.append(li);
+    }
+  } else if (parsed && typeof parsed.avgTopicStructure === 'number') {
+    if (parsed.status === 'insufficient_data' || parsed.sampled === 0) {
+      const emptyLi = element('li', '数据不足：归档库中暂无历史摘要样本，无法计算四维质量分。', 'eval-detail-item');
+      ul.append(emptyLi);
+    } else {
+      const dimLi = element('li', '', 'eval-detail-item');
+      dimLi.append(
+        element('span', `四维均分：Topic/结构 ${parsed.avgTopicStructure.toFixed(1)}/25 · 证据/锚点 ${parsed.avgEvidenceGrounding.toFixed(1)}/30 · 卫生无泄漏 ${parsed.avgHygieneNoLeak.toFixed(1)}/25 · 决策信号 ${parsed.avgDecisionSignal.toFixed(1)}/20`),
+        element('span', `样本 ${parsed.sampled} · 锚点召回中位 ${parsed.medianAnchorRecallPct.toFixed(1)}% · 压缩中位 ${parsed.medianCompressionPct.toFixed(1)}%`, 'mono'),
+      );
+      ul.append(dimLi);
+      for (const w of (parsed.worstSamples || [])) {
+        const li = element('li', '', 'eval-detail-item');
+        li.append(
+          element('span', `${w.ref} (${w.group}) · ${w.topic || '(无标题)'}`),
+          element('span', `分 ${w.score.toFixed(1)} · ${w.summaryChars}字 · ${(w.issues || ['ok']).join(', ')}`, 'mono'),
+        );
+        ul.append(li);
+      }
     }
   } else {
     const pre = element('pre', run.detailsJson || '无明细', 'mono');
@@ -1146,7 +1186,8 @@ async function triggerEvalBenchmark(endpoint, label) {
     const response = await fetch(endpoint, { method: 'POST' });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const payload = await response.json();
-    text('eval-run-status', `${label}完成：${payload.run.passed ? 'PASS' : 'FAIL'}（得分 ${payload.run.score.toFixed(1)}）· ${payload.run.summary}`);
+    const stMeta = evalRunStatusMeta(payload.run);
+    text('eval-run-status', `${label}完成：${stMeta.label} · ${payload.run.summary}`);
     await loadEval(false);
     if (payload.run) showEvalRunDetail(payload.run);
   } catch (error) {

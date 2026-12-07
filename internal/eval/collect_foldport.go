@@ -63,14 +63,29 @@ func collectFoldportMetrics(ctx context.Context, stateDir string, since time.Tim
 	}
 	defer rows.Close()
 
+	activeSessions := make(map[string]struct{})
 	for rows.Next() {
-		var group, session, latestAtRaw string
+		var group, session string
+		var latestAtVal any
 		var totalSaved int64
 		var snapRaw []byte
-		if err := rows.Scan(&group, &session, &latestAtRaw, &totalSaved, &snapRaw); err != nil {
+		if err := rows.Scan(&group, &session, &latestAtVal, &totalSaved, &snapRaw); err != nil {
 			continue
 		}
-		latestAt, _ := time.Parse(time.RFC3339Nano, latestAtRaw)
+		var snap struct {
+			At         time.Time `json:"at"`
+			Model      string    `json:"model"`
+			Window     int       `json:"window"`
+			SentTokens int       `json:"sentTokens"`
+		}
+		_ = json.Unmarshal(snapRaw, &snap)
+
+		latestAt := parsePromptMetricsTime(latestAtVal, snap.At)
+		// Strictly exclude sessions whose latest_at is missing or outside the window.
+		if latestAt.IsZero() || latestAt.Before(since) {
+			continue
+		}
+		activeSessions[group+"\x00"+session] = struct{}{}
 		row := out.ensureSession(session)
 		if row.group == "" {
 			row.group = group
@@ -78,29 +93,81 @@ func collectFoldportMetrics(ctx context.Context, stateDir string, since time.Tim
 		row.savedTokens += totalSaved
 		if latestAt.After(row.latestAt) {
 			row.latestAt = latestAt
-			var snap struct {
-				Model      string `json:"model"`
-				Window     int    `json:"window"`
-				SentTokens int    `json:"sentTokens"`
-			}
-			if json.Unmarshal(snapRaw, &snap) == nil {
-				row.latestModel = snap.Model
-				row.latestWindow = snap.Window
-				row.latestContext = snap.SentTokens
-			}
+			row.latestModel = snap.Model
+			row.latestWindow = snap.Window
+			row.latestContext = snap.SentTokens
 		}
-		if latestAt.IsZero() || !latestAt.Before(since) {
-			out.totalSavedTokens += totalSaved
-		}
+		out.totalSavedTokens += totalSaved
 	}
 
-	// Optional savings attribution totals (introduced in newer Foldport builds).
-	var firstSum, replaySum sql.NullInt64
-	if err := db.QueryRowContext(ctx, `SELECT COALESCE(SUM(first_saved_tokens), 0), COALESCE(SUM(replay_saved_tokens), 0) FROM prompt_savings`).Scan(&firstSum, &replaySum); err == nil {
-		out.firstSavedTokens = firstSum.Int64
-		out.replaySavedTokens = replaySum.Int64
+	// Optional savings attribution totals (cumulative totals scoped only to sessions active in this window).
+	if sRows, err := db.QueryContext(ctx, `SELECT storage_group, session, first_saved_tokens, replay_saved_tokens FROM prompt_savings`); err == nil {
+		for sRows.Next() {
+			var group, session string
+			var firstSaved, replaySaved int64
+			if sRows.Scan(&group, &session, &firstSaved, &replaySaved) != nil {
+				continue
+			}
+			if _, ok := activeSessions[group+"\x00"+session]; !ok {
+				continue
+			}
+			out.firstSavedTokens += firstSaved
+			out.replaySavedTokens += replaySaved
+		}
+		sRows.Close()
 	}
 	return true, nil
+}
+
+// parsePromptMetricsTime handles Foldport's native Unix-nanosecond INTEGER column
+// as well as numeric strings or RFC3339 timestamps, falling back to snapshot.at.
+func parsePromptMetricsTime(val any, fallback time.Time) time.Time {
+	switch v := val.(type) {
+	case int64:
+		if v > 0 {
+			return unixSmart(v)
+		}
+	case float64:
+		if v > 0 {
+			return unixSmart(int64(v))
+		}
+	case []byte:
+		if t := parseTimeString(string(v)); !t.IsZero() {
+			return t
+		}
+	case string:
+		if t := parseTimeString(v); !t.IsZero() {
+			return t
+		}
+	}
+	return fallback
+}
+
+func parseTimeString(s string) time.Time {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}
+	}
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
+		return unixSmart(n)
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t
+	}
+	return time.Time{}
+}
+
+func unixSmart(n int64) time.Time {
+	switch {
+	case n >= 1e17:
+		return time.Unix(0, n)
+	case n >= 1e14:
+		return time.UnixMicro(n)
+	case n >= 1e11:
+		return time.UnixMilli(n)
+	default:
+		return time.Unix(n, 0)
+	}
 }
 
 func collectFoldportArchive(ctx context.Context, stateDir string, out *foldportSnapshotData) (bool, error) {

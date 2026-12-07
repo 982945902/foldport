@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,13 +30,33 @@ func TestEvaluateEndToEndAttributionAndStore(t *testing.T) {
 	base := time.Date(2026, 12, 7, 18, 0, 0, 0, loc)
 	now := base.Add(2 * time.Hour)
 
-	// 1. Seed prompt-metrics.sqlite
-	seedSQLite(t, filepath.Join(stateDir, "prompt-metrics.sqlite"), `
-		CREATE TABLE prompt_metrics (storage_group TEXT, session TEXT, first_at TEXT, latest_at TEXT, requests INTEGER, total_saved_tokens INTEGER, snapshot BLOB);
-		CREATE TABLE prompt_savings (storage_group TEXT, session TEXT, first_saved_tokens INTEGER, replay_saved_tokens INTEGER);
-		INSERT INTO prompt_metrics VALUES ('work', 'sess-alpha', '2026-12-07T10:00:00Z', '2026-12-07T11:30:00Z', 42, 120000, '{"model":"auto/gpt-6.2-sol","window":500000,"sentTokens":350000}');
+	// 1. Seed prompt-metrics.sqlite using main's real INTEGER Unix-nanosecond schema
+	// Include one in-window session (sess-alpha, 120000) and one out-of-window session (sess-stale, 12345).
+	inWindowNs := base.Add(90 * time.Minute).UnixNano()
+	staleNs := base.Add(-2 * time.Hour).UnixNano()
+	seedSQLite(t, filepath.Join(stateDir, "prompt-metrics.sqlite"), fmt.Sprintf(`
+		CREATE TABLE prompt_metrics (
+			storage_group TEXT NOT NULL,
+			session TEXT NOT NULL,
+			first_at INTEGER NOT NULL,
+			latest_at INTEGER NOT NULL,
+			requests INTEGER NOT NULL,
+			total_saved_tokens INTEGER NOT NULL,
+			snapshot BLOB NOT NULL,
+			PRIMARY KEY (storage_group, session)
+		) WITHOUT ROWID;
+		CREATE TABLE prompt_savings (
+			storage_group TEXT NOT NULL,
+			session TEXT NOT NULL,
+			first_saved_tokens INTEGER NOT NULL,
+			replay_saved_tokens INTEGER NOT NULL,
+			PRIMARY KEY (storage_group, session)
+		) WITHOUT ROWID;
+		INSERT INTO prompt_metrics VALUES ('work', 'sess-alpha', %d, %d, 42, 120000, '{"at":"2026-12-07T11:30:00Z","model":"auto/gpt-6.2-sol","window":500000,"sentTokens":350000}');
+		INSERT INTO prompt_metrics VALUES ('work', 'sess-stale', %d, %d, 5, 12345, '{"at":"2026-12-07T08:00:00Z","model":"auto/gpt-6.2-sol","window":500000,"sentTokens":40000}');
 		INSERT INTO prompt_savings VALUES ('work', 'sess-alpha', 20000, 100000);
-	`)
+		INSERT INTO prompt_savings VALUES ('work', 'sess-stale', 2345, 10000);
+	`, inWindowNs, inWindowNs, staleNs, staleNs))
 
 	// 2. Seed archive.sqlite
 	seedSQLite(t, filepath.Join(groupDir, "archive.sqlite"), `
@@ -138,6 +159,19 @@ func TestEvaluateEndToEndAttributionAndStore(t *testing.T) {
 	if !report.Sources.FoldportMetrics || !report.Sources.FoldportArchive || !report.Sources.FoldportLog || !report.Sources.MagpieUsage || !report.Sources.OMPSessions {
 		t.Fatalf("expected all 5 sources active, got %+v", report.Sources)
 	}
+	// Stale session's 12,345 tokens MUST be excluded from the 2h report.
+	if report.ROI.FoldportSavedTokens != 120000 || report.ROI.FirstSavedTokens != 20000 || report.ROI.ReplaySavedTokens != 100000 {
+		t.Fatalf("out-of-window savings leaked into report: saved=%d first=%d replay=%d",
+			report.ROI.FoldportSavedTokens, report.ROI.FirstSavedTokens, report.ROI.ReplaySavedTokens)
+	}
+	if !report.ROI.WindowROIDataAvailable {
+		t.Fatalf("expected WindowROIDataAvailable=true when Magpie window traffic exists")
+	}
+	for _, s := range report.Sessions {
+		if s.Session == "sess-stale" {
+			t.Fatalf("stale out-of-window session should not appear in report.Sessions")
+		}
+	}
 
 	// Verify all 7 distinct bust causes were attributed
 	expectedCauses := []string{
@@ -225,8 +259,51 @@ func TestEvaluateGracefulWithoutOptionalSources(t *testing.T) {
 	if report.Sources.MagpieUsage || report.Sources.OMPSessions || report.Sources.FoldportLog {
 		t.Errorf("expected optional sources false, got %+v", report.Sources)
 	}
-	if report.Health.Grade != "A" || report.Health.Score != 100 {
-		t.Errorf("expected baseline clean score 100/A when no failures, got %+v", report.Health)
+	if report.Health.Status != "insufficient_data" || report.Health.Grade != "N/A" || report.Health.Score != 0 {
+		t.Errorf("empty state must report insufficient_data/N/A/0, got %+v", report.Health)
+	}
+	if report.ROI.WindowROIDataAvailable {
+		t.Errorf("empty state must have WindowROIDataAvailable=false")
+	}
+	md := RenderMarkdown(report)
+	if !strings.Contains(md, "数据不足") {
+		t.Errorf("expected Markdown to indicate 数据不足:\n%s", md)
+	}
+}
+
+func TestEvaluateMetricsOnlyNoWindowROILeak(t *testing.T) {
+	tmp := t.TempDir()
+	now := time.Date(2026, 12, 7, 20, 0, 0, 0, time.UTC)
+	staleNs := now.Add(-30 * time.Hour).UnixNano()
+	freshNs := now.Add(-1 * time.Hour).UnixNano()
+	seedSQLite(t, filepath.Join(tmp, "prompt-metrics.sqlite"), fmt.Sprintf(`
+		CREATE TABLE prompt_metrics (
+			storage_group TEXT NOT NULL, session TEXT NOT NULL,
+			first_at INTEGER NOT NULL, latest_at INTEGER NOT NULL,
+			requests INTEGER NOT NULL, total_saved_tokens INTEGER NOT NULL,
+			snapshot BLOB NOT NULL, PRIMARY KEY (storage_group, session)
+		) WITHOUT ROWID;
+		INSERT INTO prompt_metrics VALUES ('work', 'old-sess', %d, %d, 10, 12345, '{"at":"2026-12-06T14:00:00Z","model":"auto/gpt-6.2-sol","window":500000,"sentTokens":10000}');
+		INSERT INTO prompt_metrics VALUES ('work', 'new-sess', %d, %d, 3, 5000, '{"at":"2026-12-07T19:00:00Z","model":"auto/gpt-6.2-sol","window":500000,"sentTokens":15000}');
+	`, staleNs, staleNs, freshNs, freshNs))
+
+	rep, err := Evaluate(context.Background(), Config{
+		StateDir: tmp,
+		Window:   24 * time.Hour,
+		Now:      now,
+	})
+	if err != nil {
+		t.Fatalf("Evaluate failed: %v", err)
+	}
+	if rep.ROI.FoldportSavedTokens != 5000 {
+		t.Fatalf("expected only in-window cumulative 5000, got %d", rep.ROI.FoldportSavedTokens)
+	}
+	if rep.ROI.WindowROIDataAvailable {
+		t.Fatalf("without Magpie incremental data, WindowROIDataAvailable must be false")
+	}
+	md := RenderMarkdown(rep)
+	if !strings.Contains(md, "Window ROI**: **数据不足**") {
+		t.Errorf("expected Window ROI insufficient data note in markdown:\n%s", md)
 	}
 }
 

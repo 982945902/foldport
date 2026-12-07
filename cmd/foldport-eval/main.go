@@ -232,6 +232,9 @@ func runQuality(args []string) {
 	default:
 		fmt.Print(eval.RenderQualityMarkdown(rep))
 	}
+	if rep.Status == "insufficient_data" {
+		os.Exit(2)
+	}
 	if !rep.Passed {
 		os.Exit(1)
 	}
@@ -247,7 +250,8 @@ func runGate(args []string) {
 	proxyURL := fs.String("proxy", os.Getenv("MAGPIE_BASE_URL"), "upstream proxy URL")
 	provider := fs.String("provider", "codex", "provider filter")
 	model := fs.String("model", "codex/gpt-6.2-sol", "model route")
-	groups := fs.Int("groups", 3, "number of probe groups")
+	pairs := fs.Int("pairs", 3, "number of fresh session pairs passed to fold_cache.py --pairs")
+	stableTurns := fs.Int("stable-turns", 3, "number of measured continuations passed to fold_cache.py --stable-turns")
 	runLive := fs.Bool("run-live", false, "explicitly permit sending live model requests")
 	commit := fs.String("commit", "", "git commit SHA (defaults to current HEAD)")
 	format := fs.String("format", "text", "output format: text or json")
@@ -258,15 +262,16 @@ func runGate(args []string) {
 	defer cancel()
 
 	rep, err := eval.RunCacheGate(ctx, eval.CacheGateConfig{
-		ScriptPath: *script,
-		GatewayBin: *gatewayBin,
-		ProxyURL:   *proxyURL,
-		Provider:   *provider,
-		Model:      *model,
-		Groups:     *groups,
-		RunLive:    *runLive,
-		FromFile:   *fromFile,
-		CommitSHA:  detectCommitSHA(*commit),
+		ScriptPath:  *script,
+		GatewayBin:  *gatewayBin,
+		ProxyURL:    *proxyURL,
+		Provider:    *provider,
+		Model:       *model,
+		Pairs:       *pairs,
+		StableTurns: *stableTurns,
+		RunLive:     *runLive,
+		FromFile:    *fromFile,
+		CommitSHA:   detectCommitSHA(*commit),
 	})
 	if err != nil {
 		log.Fatalf("run L3 cache gate: %v", err)
@@ -382,9 +387,13 @@ func runHistory(args []string) {
 		fmt.Println("  (none)")
 	}
 	for _, r := range runs {
-		status := "FAIL"
-		if r.Passed {
-			status = "PASS"
+		status := strings.ToUpper(r.Status)
+		if status == "" {
+			if r.Passed {
+				status = "PASS"
+			} else {
+				status = "FAIL"
+			}
 		}
 		fmt.Printf("  #%d %s [%s] %s (%s) %s score=%.1f — %s\n",
 			r.ID, r.CreatedAt.Local().Format("01-02 15:04"), r.Kind, r.Suite, r.CommitSHA, status, r.Score, r.Summary)

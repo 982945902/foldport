@@ -3,6 +3,7 @@ package eval
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 
 	"foldport/internal/gateway"
 	"foldport/internal/plugins"
+	_ "github.com/mattn/go-sqlite3"
 )
 
 const ReplaySuiteName = "golden-v1"
@@ -131,11 +133,16 @@ func RunReplaySuite(ctx context.Context, commitSHA string) (*ReplayReport, error
 // ToEvalRun converts an L2 ReplayReport into a storable eval_runs row.
 func (r *ReplayReport) ToEvalRun() EvalRun {
 	raw, _ := json.Marshal(r)
+	status := "fail"
+	if r.Passed {
+		status = "pass"
+	}
 	return EvalRun{
 		CreatedAt:  r.GeneratedAt,
 		Kind:       "l2_replay",
 		Suite:      r.Suite,
 		CommitSHA:  r.CommitSHA,
+		Status:     status,
 		Passed:     r.Passed,
 		Score:      r.Score,
 		Summary:    fmt.Sprintf("%d/%d scenarios passed · prefix=%.1f%% · unplanned_breaks=%d · %dms", r.ScenariosPassed, r.ScenariosTotal, r.MeanPrefixStability*100, r.TotalUnplannedBreaks, r.DurationMs),
@@ -537,12 +544,12 @@ func scenarioPrefixStabilityAcrossOffers(_ context.Context) ReplayScenario {
 	return sc
 }
 
-// --- Scenario 2: High-pressure (>=75% window) offer notice budget monitoring ---
+// --- Scenario 2: High-pressure (>=75% window) offer notice throttle & budget prefix preservation ---
 func scenarioPressureOfferNoticeBudget(_ context.Context) ReplayScenario {
 	start := time.Now()
 	sc := ReplayScenario{
 		Name:        "pressure_offer_notice_budget",
-		Description: "模拟高压(>=75%窗口)连续工具轮，量化 offerNoticeBudget(24KiB) 触发频次与前缀稳定度",
+		Description: "验证高压(>=75%窗口)首次发 offer、后续短轮次不重复发放，以及 24KiB 临界/超预算旧记录的前缀保留",
 	}
 	check := func(ok bool, msg string) {
 		sc.InvariantsTotal++
@@ -563,8 +570,7 @@ func scenarioPressureOfferNoticeBudget(_ context.Context) ReplayScenario {
 
 	const sess = "l2-pressure-budget"
 	tools := []string{submitToolDecl}
-	// Build a high-pressure history (>80% of 37,000 tokens ≈ >125KB) with many foldable spans
-	// so every turn crosses pressure (>=75%) and issues a large offer list.
+	// Build a high-pressure history (>80% of 37,000 tokens ≈ >125KB) with many foldable spans.
 	var input []string
 	for i := 0; i < 24; i++ {
 		input = append(input,
@@ -574,44 +580,110 @@ func scenarioPressureOfferNoticeBudget(_ context.Context) ReplayScenario {
 	}
 	input = append(input, msgJSON("user", "keep recent context active"), msgJSON("assistant", "ok"))
 
-	var prev projectedWire
+	// 1. First request under pressure must issue an offer notice.
+	first, _, err := h.project(sess, "b0", "auto", tools, input)
+	sc.Turns++
+	firstIssued := err == nil && len(first.Input) == len(input)+1 && reOfferID.Match(first.Input[len(input)])
+	check(firstIssued, "first request under pressure must issue an offer notice")
+
+	// 2. Subsequent 12 short pressure rounds must preserve 100% prefix and NOT reissue offers.
+	prev := first
 	var ratios []float64
-	offersSeen := 0
-	for turn := 0; turn < 16; turn++ {
+	reissuedRounds := 0
+	for round := 0; round < 12; round++ {
 		input = append(input,
-			msgJSON("user", fmt.Sprintf("tool step %d", turn)),
-			msgJSON("assistant", fmt.Sprintf("step %d complete", turn)),
+			msgJSON("user", fmt.Sprintf("continue pressure round %d", round)),
+			msgJSON("assistant", fmt.Sprintf("step %d complete", round)),
 		)
-		w, _, err := h.project(sess, "b0", "auto", tools, input)
+		cur, _, err := h.project(sess, "b0", "auto", tools, input)
 		sc.Turns++
 		if err != nil {
-			check(false, fmt.Sprintf("turn %d failed: %v", turn, err))
+			check(false, fmt.Sprintf("round %d failed: %v", round, err))
 			break
 		}
-		if len(w.Input) > 0 && reOfferID.Match(w.Input[len(w.Input)-1]) {
-			offersSeen++
-		}
-		if turn > 0 {
-			r := itemPrefixRatio(prev.Input, w.Input)
-			ratios = append(ratios, r)
-			if r < 0.999 {
-				sc.UnplannedPrefixBreaks++
-				if len(w.Input) < len(prev.Input) {
-					sc.OfferBudgetFlushes++
-				}
+		r := itemPrefixRatio(prev.Input, cur.Input)
+		ratios = append(ratios, r)
+		if r < 0.999 {
+			sc.UnplannedPrefixBreaks++
+			if len(cur.Input) < len(prev.Input) {
+				sc.OfferBudgetFlushes++
 			}
 		}
-		prev = w
+		if len(cur.Input) != len(input)+1 {
+			reissuedRounds++
+		}
+		prev = cur
+	}
+	check(reissuedRounds == 0, fmt.Sprintf("subsequent short pressure rounds must not reissue offers (reissued on %d/12 rounds)", reissuedRounds))
+
+	// 3. Budget-boundary (24KiB-100) and over-budget legacy (24KiB+100) journals must keep prefix intact across restart.
+	archivePath := filepath.Join(h.stateDir, "groups", "default", "archive.sqlite") + "?_busy_timeout=5000"
+	archiveDB, dbErr := sql.Open("sqlite3", archivePath)
+	check(dbErr == nil, fmt.Sprintf("open archive db for budget check: %v", dbErr))
+	if dbErr == nil {
+		defer archiveDB.Close()
+		var raw []byte
+		scanErr := archiveDB.QueryRow(`SELECT body FROM history_offer_notices WHERE session=?`, sess).Scan(&raw)
+		var journal struct {
+			Boundary string `json:"boundary"`
+			Notices  []struct {
+				After   int    `json:"after"`
+				Proof   string `json:"proof"`
+				Message struct {
+					Role    string `json:"role"`
+					Content string `json:"content"`
+				} `json:"message"`
+			} `json:"notices"`
+		}
+		validJournal := scanErr == nil && json.Unmarshal(raw, &journal) == nil && len(journal.Notices) >= 1
+		check(validJournal, fmt.Sprintf("expected persisted pressure offer notice journal: %v", scanErr))
+
+		if validJournal {
+			const budget = offerNoticeBudgetBytes
+			err = h.restart()
+			check(err == nil, "restart before budget boundary check failed")
+			for _, targetSize := range []int{budget - 100, budget + 100} {
+				if len(raw) < targetSize {
+					journal.Notices[0].Message.Content += strings.Repeat("x", targetSize-len(raw))
+					var mErr error
+					raw, mErr = json.Marshal(journal)
+					check(mErr == nil && len(raw) == targetSize, fmt.Sprintf("pad notice journal to %d bytes (got %d, err=%v)", targetSize, len(raw), mErr))
+				}
+				_, execErr := archiveDB.Exec(`UPDATE history_offer_notices SET body=? WHERE session=?`, raw, sess)
+				check(execErr == nil, fmt.Sprintf("update %d-byte notice journal: %v", targetSize, execErr))
+
+				preserved, _, pErr := h.project(sess, "b0", "none", tools, input)
+				sc.Turns++
+				input = append(input, msgJSON("user", fmt.Sprintf("next high-pressure turn at %d bytes", targetSize)))
+				cur, _, cErr := h.project(sess, "b0", "auto", tools, input)
+				sc.Turns++
+
+				r := itemPrefixRatio(preserved.Input, cur.Input)
+				ratios = append(ratios, r)
+				if r < 0.999 {
+					sc.UnplannedPrefixBreaks++
+					sc.OfferBudgetFlushes++
+				}
+				check(pErr == nil && cErr == nil && r == 1.0 && len(cur.Input) == len(input)+1,
+					fmt.Sprintf("%d-byte notice journal must preserve prefix without wiping or reissuing (ratio=%.4f len=%d want=%d)", targetSize, r, len(cur.Input), len(input)+1))
+				prev = cur
+			}
+		}
 	}
 
-	check(sc.Turns == 16, "all 16 high-pressure turns must complete without error")
-	check(offersSeen >= 10, fmt.Sprintf("high-pressure turns should issue offers (saw %d)", offersSeen))
-	// Restart determinism after pressure sequence
+	// 4. Restart determinism on final state.
 	err = h.restart()
-	check(err == nil, "restart failed")
+	check(err == nil, "final restart failed")
 	afterRestart, _, err := h.project(sess, "b0", "none", tools, input)
+	sc.Turns++
 	sc.RestartByteIdentical = err == nil && itemPrefixRatio(prev.Input, afterRestart.Input) == 1.0
 	check(sc.RestartByteIdentical, "post-restart prefix must match last pressure turn")
+
+	// 5. New compaction boundary allows a fresh notice.
+	compacted, _, cErr := h.project(sess, "b1-compacted", "auto", tools, input)
+	sc.Turns++
+	check(cErr == nil && len(compacted.Input) == len(input)+1 && reOfferID.Match(compacted.Input[len(input)]),
+		"new compaction boundary must allow a fresh offer notice")
 
 	if len(ratios) > 0 {
 		sum := 0.0
@@ -620,11 +692,6 @@ func scenarioPressureOfferNoticeBudget(_ context.Context) ReplayScenario {
 		}
 		sc.PrefixStability = sum / float64(len(ratios))
 	}
-	if sc.OfferBudgetFlushes > 0 {
-		sc.Notes = append(sc.Notes, fmt.Sprintf("观测到 %d 次 offerNoticeBudget 清零拆前缀（已知存量优化点，修复 trigger.go/offer_notices.go 后应降至 0）", sc.OfferBudgetFlushes))
-	}
-	// Scenario passes as long as gateway invariants & restart determinism hold;
-	// OfferBudgetFlushes & UnplannedPrefixBreaks still reduce the overall L2 benchmark score!
 	sc.Passed = len(sc.Failures) == 0
 	sc.DurationMs = time.Since(start).Milliseconds()
 	return sc
