@@ -1,0 +1,92 @@
+diff --git a/plugins/oh-my-pi/kata.ts b/plugins/oh-my-pi/kata.ts
+index e57c8f6..2c65310 100644
+--- a/plugins/oh-my-pi/kata.ts
++++ b/plugins/oh-my-pi/kata.ts
+@@ -34,6 +34,7 @@ import { describeTodoCall, describeTodoResult, todoWidget } from "./tsp";
+ type DelegateEvents = Pick<Delegates, "apply" | "start">;
+ 
+ const NAMESPACE = "omp";
++const TODO_SNAPSHOT = "kata:todo-snapshot";
+ const EXECUTABLE = process.env.KATA_OMP_EXECUTABLE || "kata";
+ const EXECUTABLE_VARS = ["KATA_OMP_EXECUTABLE"];
+ export const kataCommands = (command: string) => parseKataCommands(nodePlatform.path, command, EXECUTABLE, EXECUTABLE_VARS);
+@@ -409,15 +410,36 @@ export default function ompKata(pi: any) {
+ 		await enter(ctx);
+ 		const { sections } = await core.session.beforePrompt(ctx, { after: !main(ctx) ? nextUseOf(ctx) : undefined });
+ 		const ours = new RegExp(`^<(${Object.values(PROMPT_TAGS).join("|")})>`);
+-		const base = (Array.isArray(event.systemPrompt) ? event.systemPrompt : [event.systemPrompt || ""]).filter((s: string) => !ours.test(s));
++		const incoming = Array.isArray(event.systemPrompt) ? event.systemPrompt : [event.systemPrompt || ""];
++		const base = incoming.filter((s: string) => !ours.test(s));
+ 		const out: string[] = [];
+ 		// Something else (an earlier injection, another installer) may already carry the contract.
+ 		if (sections.contract && !base.some((s: string) => s.includes(sections.contract!.slice(0, 80)))) out.push(tagged("contract", sections.contract));
+ 		if (sections.assignment) out.push(tagged("assignment", sections.assignment));
+ 		if (sections.inbox) out.push(tagged("inbox", sections.inbox));
+-		if (main(ctx) && sections.todo) out.push(tagged("todo", sections.todo));
+-		if (!out.length) return;
+-		return { systemPrompt: [...base, out.join("\n\n")] };
++		const systemPrompt = out.length ? [...base, out.join("\n\n")] : base.length !== incoming.length ? base : undefined;
++		// A task progressing between prompts must not change the instructions of a cached conversation.
++		// OMP persists this developer message alongside the user turn, so continuations replay it in place.
++		let message;
++		if (main(ctx)) {
++			const manager = ctx.sessionManager;
++			let afterCompaction = false;
++			let previous: string | undefined;
++			for (let entry = manager.getLeafEntry?.(); entry; entry = entry.parentId && manager.getEntry(entry.parentId)) {
++				if (entry.type === "reset_boundary") break;
++				if (entry.type === "compaction") afterCompaction = true;
++				if (entry.type === "custom_message" && entry.customType === TODO_SNAPSHOT) {
++					previous = entry.content;
++					break;
++				}
++			}
++			const state = sections.todo ?? (previous !== undefined ? "No active Kata plan at the start of this turn." : undefined);
++			if (state) {
++				const content = tagged("todo", `${state}\nThis snapshot records the start of a turn. Later Kata snapshots and todo results supersede it.`);
++				if (content !== previous || afterCompaction) message = { customType: TODO_SNAPSHOT, content, display: false, attribution: "agent" };
++			}
++		}
++		if (systemPrompt || message) return { systemPrompt, message };
+ 	});
+ 
+ 	async function begin(ctx: any) {
+diff --git a/tests/takeover.test.ts b/tests/takeover.test.ts
+index 6ae373b..7939420 100644
+--- a/tests/takeover.test.ts
++++ b/tests/takeover.test.ts
+@@ -199,3 +199,34 @@ test("a folder without .kata.toml gets no contract section at all", async () =>
+   const result = await app.event("before_agent_start", { systemPrompt: ["base"] });
+   expect((result?.systemPrompt ?? ["base"]).join("\n")).not.toContain("kata_contract");
+ });
++
++test("changing the Kata plan appends a developer snapshot without rewriting turn policy", async () => {
++  const app = host({ cwd: repo("cacheprefixrepo") });
++  await app.event("session_start");
++  await app.call({ op: "init", items: ["Establish cache baseline", "Verify continuation"] });
++  const prompt = () => app.event("before_agent_start", { systemPrompt: ["base"] });
++  const first = await prompt();
++  expect(first.systemPrompt?.join("\n") ?? "base").not.toContain("<kata_todo>");
++  expect(first.message.content).toContain("Verify continuation");
++  expect(first.message.attribution).toBe("agent");
++
++  let previous = { id: "snapshot", type: "custom_message", ...first.message };
++  let leaf: typeof previous | { type: "compaction" | "reset_boundary"; parentId: string } = previous;
++  app.ctx.sessionManager.getLeafEntry = () => leaf;
++  app.ctx.sessionManager.getEntry = (id: string) => id === previous.id ? previous : undefined;
++  expect((await prompt())?.message).toBeUndefined();
++
++  await app.call({ op: "done", task: "Establish cache baseline", message, evidence });
++  const next = await prompt();
++  expect(next.systemPrompt).toEqual(first.systemPrompt);
++  expect(next.message.content).not.toBe(previous.content);
++  expect(next.message.content).toContain("1/2 done");
++  previous = { ...previous, ...next.message };
++  leaf = previous;
++  expect((await prompt())?.message).toBeUndefined();
++
++  leaf = { type: "compaction", parentId: previous.id };
++  expect((await prompt()).message.content).toBe(next.message.content);
++  leaf = { type: "reset_boundary", parentId: previous.id };
++  expect((await prompt()).message.content).toBe(next.message.content);
++});
