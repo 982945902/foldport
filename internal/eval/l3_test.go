@@ -101,6 +101,32 @@ func TestParseCacheGateOutputNativeProtocol(t *testing.T) {
 	if err != nil || mt.Passed || mt.Outcome != "invalid-experiment" || mt.ExitCode != 3 || !strings.Contains(mt.Reason, "terminal status") {
 		t.Fatalf("truncated JSONL without terminal status must be rejected as invalid-experiment (exit 3), got %+v err=%v", mt, err)
 	}
+
+	// 9. Full native fold_cache.py stream: per-request traces (arm+stage) + pair summaries + terminal status
+	nativeWithTraces := strings.Join([]string{
+		`{"pair":1,"arm":"control","stage":"first","provider":"codex","model":"codex/gpt-6.2-sol","input":32000,"cached":0,"uncached":32000,"snapshot_input":32000,"snapshot_cached":0,"estimated_fold_saved":0}`,
+		`{"pair":1,"arm":"control","stage":"stable-1","provider":"codex","model":"codex/gpt-6.2-sol","input":32000,"cached":31872,"uncached":128,"snapshot_input":32000,"snapshot_cached":31872,"estimated_fold_saved":0}`,
+		`{"pair":1,"arm":"folded","stage":"first","provider":"codex","model":"codex/gpt-6.2-sol","input":24000,"cached":0,"uncached":24000,"snapshot_input":24000,"snapshot_cached":0,"estimated_fold_saved":8000}`,
+		`{"pair":1,"arm":"folded","stage":"stable-1","provider":"codex","model":"codex/gpt-6.2-sol","input":24000,"cached":23744,"uncached":256,"snapshot_input":24000,"snapshot_cached":23744,"estimated_fold_saved":8000}`,
+		`{"pair":1,"passed":true,"median_input_savings":0.25,"control_first_uncached":32000,"folded_first_uncached":24000,"median_control_stable_uncached":128,"median_folded_stable_uncached":256}`,
+		`{"status":"pass","passing_pairs":1,"total_pairs":1}`,
+	}, "\n")
+	nt, err := ParseCacheGateOutput([]byte(nativeWithTraces), "codex/gpt-6.2-sol", "440e643", -1)
+	if err != nil || !nt.Passed || nt.Outcome != "pass" || nt.ExitCode != 0 || nt.PairsPassed != 1 || nt.PairsTotal != 1 || nt.TraceEventsCount != 4 || nt.ReductionPct != 25.0 || nt.StableUncached != 256 {
+		t.Fatalf("native stream with per-request traces should PASS cleanly, got %+v err=%v", nt, err)
+	}
+
+	// 10. Duplicate pair summary lines must still be rejected even when traces are present
+	dupSummary := strings.Join([]string{
+		`{"pair":1,"arm":"control","stage":"first","provider":"codex","model":"codex/gpt-6.2-sol","input":32000,"cached":0,"uncached":32000}`,
+		`{"pair":1,"passed":true,"median_input_savings":0.25,"control_first_uncached":32000,"folded_first_uncached":24000,"median_control_stable_uncached":128,"median_folded_stable_uncached":256}`,
+		`{"pair":1,"passed":true,"median_input_savings":0.25,"control_first_uncached":32000,"folded_first_uncached":24000,"median_control_stable_uncached":128,"median_folded_stable_uncached":256}`,
+		`{"status":"pass","passing_pairs":2,"total_pairs":2}`,
+	}, "\n")
+	ds, err := ParseCacheGateOutput([]byte(dupSummary), "codex/gpt-6.2-sol", "440e643", -1)
+	if err != nil || ds.Passed || ds.Outcome != "invalid-experiment" || ds.ExitCode != 3 {
+		t.Fatalf("duplicate pair summary must still be rejected as invalid-experiment, got %+v err=%v", ds, err)
+	}
 }
 
 func TestEvaluateSummaryQualityAndEmptyState(t *testing.T) {

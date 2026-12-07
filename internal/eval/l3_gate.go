@@ -52,11 +52,12 @@ type CacheGateReport struct {
 	Score          float64         `json:"score"`
 	PairsPassed    int             `json:"pairsPassed"`
 	PairsTotal     int             `json:"pairsTotal"`
-	ReductionPct   float64         `json:"reductionPct,omitempty"`
-	StableUncached float64         `json:"stableUncached,omitempty"`
-	EventsCount    int             `json:"eventsCount"`
-	Summary        string          `json:"summary"`
-	Pairs          []CacheGatePair `json:"pairs,omitempty"`
+	ReductionPct     float64         `json:"reductionPct,omitempty"`
+	StableUncached   float64         `json:"stableUncached,omitempty"`
+	EventsCount      int             `json:"eventsCount"`
+	TraceEventsCount int             `json:"traceEventsCount,omitempty"`
+	Summary          string          `json:"summary"`
+	Pairs            []CacheGatePair `json:"pairs,omitempty"`
 }
 
 // RunCacheGate either parses a saved fold_cache.py JSONL output file or executes
@@ -155,8 +156,17 @@ func ParseCacheGateOutput(raw []byte, suite, commitSHA string, exitCode int) (*C
 		}
 		rep.EventsCount++
 
-		// Pair measurement record: {"pair": <int>, "passed": <bool>, ...}
+		// Distinguish per-request telemetry trace lines (fold_cache.py:205, carrying arm & stage)
+		// from per-pair summary lines (fold_cache.py:310, carrying pair & passed).
 		if pairVal, hasPair := obj["pair"]; hasPair {
+			arm, hasArm := obj["arm"].(string)
+			stage, hasStage := obj["stage"].(string)
+			_, hasPassedKey := obj["passed"]
+			if hasArm && arm != "" && hasStage && stage != "" && !hasPassedKey {
+				rep.TraceEventsCount++
+				continue
+			}
+
 			pairNum, okNum := asIntStrict(pairVal)
 			if !okNum || pairNum <= 0 {
 				invalidPairNum = true
