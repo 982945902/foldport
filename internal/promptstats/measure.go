@@ -16,9 +16,11 @@ type traceKey struct{}
 type Trace struct {
 	lineage  string
 	history  map[[sha256.Size]byte][]replacementWeight
-	pointers map[string]pointer
+	pointers map[pointerKey]pointer
 	emitted  []replacement
 }
+
+type pointerKey struct{ callID, field string }
 
 type pointer struct {
 	digest [sha256.Size]byte
@@ -66,15 +68,15 @@ func (t *Trace) RecordHistory(before int, replacement []byte) {
 	t.history[key] = append(t.history[key], replacementWeight{before, Weight(replacement)})
 }
 
-func (t *Trace) RecordPointer(callID, proof string, before, replacement []byte) {
+func (t *Trace) RecordPointer(callID, field, proof string, before, replacement []byte) {
 	if t.pointers == nil {
-		t.pointers = make(map[string]pointer)
+		t.pointers = make(map[pointerKey]pointer)
 	}
 	p := pointer{digest: sha256.Sum256(replacement), weight: replacementWeight{Weight(before), Weight(replacement)}}
 	if t.lineage != "" {
 		p.proof = proof
 	}
-	t.pointers[callID] = p
+	t.pointers[pointerKey{callID, field}] = p
 }
 
 func (t *Trace) MatchHistory(raw []byte) (delta int, matched bool) {
@@ -94,12 +96,13 @@ func (t *Trace) MatchHistory(raw []byte) (delta int, matched bool) {
 	return matches[0].delta(), true
 }
 
-func (t *Trace) MatchPointer(callID string, raw []byte) int {
+func (t *Trace) MatchPointer(callID, field string, raw []byte) int {
 	if t == nil {
 		return 0
 	}
-	if p, ok := t.pointers[callID]; ok && p.digest == sha256.Sum256(raw) {
-		delete(t.pointers, callID)
+	key := pointerKey{callID, field}
+	if p, ok := t.pointers[key]; ok && p.digest == sha256.Sum256(raw) {
+		delete(t.pointers, key)
 		if t.lineage != "" {
 			// The Jev view proof already binds the tool, call and original result.
 			var evidence [2 * sha256.Size]byte

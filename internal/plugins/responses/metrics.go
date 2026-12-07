@@ -91,7 +91,7 @@ func measurePrompt(body []byte, trace *promptstats.Trace, classify, captureFolds
 
 func (m *promptMeasure) classify(item wireValue, trace *promptstats.Trace, captureFolds bool) int {
 	var role, kind string
-	var output, callID wireValue
+	var output, arguments, callID wireValue
 	item.children('{', func(key string, field wireValue) {
 		switch key {
 		case "type":
@@ -100,14 +100,21 @@ func (m *promptMeasure) classify(item wireValue, trace *promptstats.Trace, captu
 			role = field.text()
 		case "output":
 			output = field
+		case "arguments":
+			arguments = field
 		case "call_id":
 			callID = field
 		}
 	})
 	switch kind {
+	case "function_call":
+		if saved := trace.MatchPointer(callID.text(), "arguments", arguments.raw); saved > 0 {
+			m.pointer += saved
+			return pointers
+		}
 	case "function_call_output", "custom_tool_call_output", "local_shell_call_output", "shell_call_output", "apply_patch_call_output", "mcp_call":
 		if bytes.Contains(output.raw, []byte(archive.ToolHeader)) && archive.IsToolPointer(output.text()) {
-			m.pointer += trace.MatchPointer(callID.text(), output.raw)
+			m.pointer += trace.MatchPointer(callID.text(), "output", output.raw)
 			return pointers
 		}
 		return toolResults

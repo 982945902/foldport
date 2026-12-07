@@ -120,12 +120,12 @@ func userText(v span) (task string, compact bool) {
 }
 
 type exchange struct {
-	id, tool, args, typ    string
-	call, result, output   span
-	callIndex, resultIndex int
-	callMeta, resultMeta   [4]string // item id, namespace, status, explicit is_error
-	ambiguous              bool
-	eligible               bool
+	id, tool, args, typ             string
+	call, arguments, result, output span
+	callIndex, resultIndex          int
+	callMeta, resultMeta            [4]string // item id, namespace, status, explicit is_error
+	ambiguous                       bool
+	eligible                        bool
 }
 
 func provenance(f fields) [4]string {
@@ -198,7 +198,7 @@ func inspect(body []byte, tool string) (request, error) {
 			full = full && r.lastUser >= 0
 		case "function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output":
 			id := p.text("call_id")
-			if strings.TrimSpace(id) == "" {
+			if strings.TrimSpace(id) == "" || strings.HasPrefix(id, evalScriptKey) {
 				full = false
 				return
 			}
@@ -215,7 +215,8 @@ func inspect(body []byte, tool string) (request, error) {
 				if typ == "custom_tool_call" {
 					key = "input"
 				}
-				x.args, ok = p[key].str()
+				x.arguments = p[key]
+				x.args, ok = x.arguments.str()
 				x.eligible = ok && x.tool != "" && p.complete() && p.supported(key, true)
 				x.callMeta = provenance(p)
 				pending++

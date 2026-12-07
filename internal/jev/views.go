@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -23,13 +24,14 @@ type replacement struct {
 }
 
 type Views struct {
-	armed bool
-	tool  string
-	byID  map[string]replacement
+	armed   bool
+	tool    string
+	byID    map[string]replacement
+	scripts map[string]replacement
 }
 
 func (v Views) Armed() bool { return v.armed }
-func (v Views) Count() int  { return len(v.byID) }
+func (v Views) Count() int  { return len(v.byID) + len(v.scripts) }
 
 // encoding/json substitutes U+FFFD for invalid UTF-8 and unpaired UTF-16
 // surrogates. Do not claim to have recovered a lossy substitution as original.
@@ -204,6 +206,19 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 	for i, x := range r.results {
 		want[i].CallID = x.id // explicit FULL unless positively verified below
 	}
+	var scripts []evalScript
+	if policy.Trim != nil {
+		for _, x := range r.results {
+			if policy.excludes(x.tool) {
+				continue
+			}
+			if script, ok := readEvalScript(x); ok {
+				script.row = len(want)
+				scripts = append(scripts, script)
+				want = append(want, archive.JevView{CallID: evalScriptKey + x.id})
+			}
+		}
+	}
 	if !v.armed {
 		_, err := store.CommitJevViews(ctx, session, ttl, want, nil)
 		return v, err
@@ -216,6 +231,34 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 	if err != nil {
 		_, demoteErr := store.CommitJevViews(ctx, session, ttl, want, nil)
 		return Views{}, errors.Join(err, demoteErr)
+	}
+	hasTask := strings.TrimSpace(r.task) != ""
+	var newScripts []*evalScript
+	// The result and script have separate decisions. A result seen before
+	// script trimming was enabled pins its historical call in full.
+	for i := range scripts {
+		script := &scripts[i]
+		x := script.call
+		old, seen := prior[want[script.row].CallID]
+		_, resultSeen := prior[x.id]
+		fresh := !resultSeen && hasTask && x.resultIndex >= r.trailing && x.callIndex > r.lastUser
+		if (seen && old.Ref == "") || (!seen && !fresh) {
+			continue
+		}
+		o, ok := x.original()
+		if !ok {
+			continue
+		}
+		proof := x.proof(o)
+		if seen {
+			if old.Proof != proof+evalScriptVersion || !sameEntry(ctx, store, session, old.Ref, script.original()) {
+				continue
+			}
+			want[script.row] = old
+		} else {
+			newScripts = append(newScripts, script)
+		}
+		script.proof = proof
 	}
 	verified := make(map[int]archive.Original)
 	var candidates []Candidate
@@ -232,7 +275,6 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 		excerpts[i] = viewExcerpt{proof, text}
 	}
 	trimOverhead := len(archive.ToolExcerpt("fp_AAAAAAAAAAAAAAAAAAAAAA", v.tool, ""))
-	hasTask := strings.TrimSpace(r.task) != ""
 	for i, x := range r.results {
 		old, seen := prior[x.id]
 		fresh := !seen && hasTask && x.resultIndex >= r.trailing && x.callIndex > r.lastUser
@@ -328,10 +370,13 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 		}
 	}
 	var titles map[string]string
-	if len(selected) > 0 {
-		entries := make([]archive.Original, len(selected))
-		for j, i := range selected {
-			entries[j] = verified[i]
+	if len(selected)+len(newScripts) > 0 {
+		entries := make([]archive.Original, 0, len(selected)+len(newScripts))
+		for _, i := range selected {
+			entries = append(entries, verified[i])
+		}
+		for _, script := range newScripts {
+			entries = append(entries, script.original())
 		}
 		refs, err := store.PutBatch(ctx, session, entries, ttl)
 		confirmed := err == nil && len(refs) == len(entries)
@@ -339,7 +384,7 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 			confirmed = refs[j] != "" && sameEntry(ctx, store, session, refs[j], entries[j])
 		}
 		if confirmed {
-			titles = make(map[string]string, len(selected))
+			titles = make(map[string]string, len(entries))
 			for j, i := range selected {
 				want[i].Proof = r.results[i].proof(verified[i]) + excerpts[i].proof
 				want[i].Ref = refs[j]
@@ -350,13 +395,19 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 				}
 				titles[x.id] = title
 			}
+			for j, script := range newScripts {
+				row := &want[script.row]
+				row.Proof = script.proof + evalScriptVersion
+				row.Ref = refs[len(selected)+j]
+				titles[row.CallID] = "eval: " + head(script.source, policy.MaxHeadChars)
+			}
 		}
 	}
 	actual, err := store.CommitJevViews(ctx, session, ttl, want, titles)
 	if err != nil {
 		return Views{}, err
 	}
-	for i, row := range want {
+	for i, row := range want[:len(r.results)] {
 		if row.Ref == "" || actual[row.CallID] != row {
 			continue
 		}
@@ -373,13 +424,23 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 		wireProof, _, _ := strings.Cut(row.Proof, ".")
 		v.byID[row.CallID] = replacement{wireProof, value}
 	}
+	for _, script := range scripts {
+		row := want[script.row]
+		if row.Ref == "" || actual[row.CallID] != row {
+			continue
+		}
+		if v.scripts == nil {
+			v.scripts = make(map[string]replacement)
+		}
+		v.scripts[script.call.id] = replacement{script.proof, script.replacement(row.Ref, v.tool)}
+	}
 	return v, nil
 }
 
 // Render checks each surviving pair again. A projection may have removed
 // whole turns or moved item offsets; it is not authority to edit new outputs.
 func (v Views) Render(ctx context.Context, body []byte) ([]byte, error) {
-	if len(v.byID) == 0 {
+	if v.Count() == 0 {
 		return body, nil
 	}
 	r, err := inspect(body, v.tool)
@@ -389,27 +450,48 @@ func (v Views) Render(ctx context.Context, body []byte) ([]byte, error) {
 	if !r.native {
 		return body, nil
 	}
-	var out bytes.Buffer
+	type wireEdit struct {
+		original span
+		value    []byte
+	}
+	var batch [8]wireEdit
+	edits := batch[:0]
 	trace := promptstats.From(ctx)
-	last := 0
 	for _, x := range r.results {
-		repl, allowed := v.byID[x.id]
-		if !allowed {
+		output, script := v.byID[x.id], v.scripts[x.id]
+		if output.value == nil && script.value == nil {
 			continue
 		}
 		o, ok := x.original()
-		if !ok || x.proof(o) != repl.proof {
+		if !ok {
 			continue
 		}
-		out.Write(body[last:x.output.at])
-		out.Write(repl.value)
-		if trace != nil {
-			trace.RecordPointer(x.id, repl.proof, x.output.data, repl.value)
+		proof := x.proof(o)
+		if script.value != nil && script.proof == proof {
+			edits = append(edits, wireEdit{x.arguments, script.value})
+			if trace != nil {
+				trace.RecordPointer(x.id, "arguments", proof, x.arguments.data, script.value)
+			}
 		}
-		last = x.output.at + len(x.output.data)
+		if output.value != nil && output.proof == proof {
+			edits = append(edits, wireEdit{x.output, output.value})
+			if trace != nil {
+				trace.RecordPointer(x.id, "output", proof, x.output.data, output.value)
+			}
+		}
 	}
-	if last == 0 {
+	if len(edits) == 0 {
 		return body, nil
+	}
+	if len(v.scripts) != 0 {
+		slices.SortFunc(edits, func(a, b wireEdit) int { return a.original.at - b.original.at })
+	}
+	var out bytes.Buffer
+	last := 0
+	for _, edit := range edits {
+		out.Write(body[last:edit.original.at])
+		out.Write(edit.value)
+		last = edit.original.at + len(edit.original.data)
 	}
 	out.Write(body[last:])
 	return out.Bytes(), nil
