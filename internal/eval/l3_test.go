@@ -77,6 +77,23 @@ func TestParseCacheGateOutputNativeProtocol(t *testing.T) {
 	if err != nil || inv.Passed || inv.Outcome != "invalid-experiment" || inv.ExitCode != 3 || !strings.Contains(inv.Reason, "control history") {
 		t.Fatalf("unexpected invalid-experiment: %+v err=%v", inv, err)
 	}
+
+	// 6. Incomplete / conflicting evidence: 1 pair record vs terminal passing_pairs=1, total_pairs=3
+	incompletePass := strings.Join([]string{
+		`{"pair":1,"passed":true,"median_input_savings":0.25,"median_folded_stable_uncached":256}`,
+		`{"status":"pass","passing_pairs":1,"total_pairs":3}`,
+	}, "\n")
+	inc, err := ParseCacheGateOutput([]byte(incompletePass), "codex/gpt-6.2-sol", "440e643", -1)
+	if err != nil || inc.Passed || inc.Outcome != "invalid-experiment" || inc.ExitCode != 3 {
+		t.Fatalf("incomplete pair batch must be rejected as invalid-experiment (exit 3), got %+v err=%v", inc, err)
+	}
+
+	// 7. Empty status=pass with 0 pair records must NEVER pass
+	emptyPass := `{"status":"pass"}`
+	ep, err := ParseCacheGateOutput([]byte(emptyPass), "codex/gpt-6.2-sol", "440e643", -1)
+	if err != nil || ep.Passed || ep.Outcome != "invalid-experiment" || ep.ExitCode != 3 {
+		t.Fatalf("empty status=pass must be rejected as invalid-experiment (exit 3), got %+v err=%v", ep, err)
+	}
 }
 
 func TestEvaluateSummaryQualityAndEmptyState(t *testing.T) {

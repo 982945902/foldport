@@ -69,19 +69,24 @@ type TrafficStats struct {
 }
 
 type ROIMetrics struct {
-	WindowROIDataAvailable  bool         `json:"windowRoiAvailable"`
-	Main                    TrafficStats `json:"main"`
-	Side                    TrafficStats `json:"side"`
-	Aux                     TrafficStats `json:"aux"`
+	// UpstreamTrafficAvailable is true when window-scoped Magpie usage records exist.
+	UpstreamTrafficAvailable bool         `json:"upstreamTrafficAvailable"`
+	// WindowROIDataAvailable is true only when Foldport-attributable same-window savings
+	// increments or comparison data exist (ordinary upstream cache discounts alone do not qualify).
+	WindowROIDataAvailable   bool         `json:"windowRoiAvailable"`
+	Main                     TrafficStats `json:"main"`
+	Side                     TrafficStats `json:"side"`
+	Aux                      TrafficStats `json:"aux"`
 	// Cumulative lifetime savings reported by Foldport prompt-metrics for sessions active in this window (kept separate from window-scoped ROI).
-	FoldportSavedTokens     int64        `json:"foldportSavedTokens"`
-	FirstSavedTokens        int64        `json:"firstSavedTokens"`
-	ReplaySavedTokens       int64        `json:"replaySavedTokens"`
-	EstimatedGrossSavedUSD  float64      `json:"estimatedGrossSavedUSD"`
-	CacheBustWasteTokens    int64        `json:"cacheBustWasteTokens"`
-	CacheBustWasteUSD       float64      `json:"cacheBustWasteUSD"`
-	NetROIUSD               float64      `json:"netROIUSD"`
-	SideToMainUncachedRatio float64      `json:"sideToMainUncachedRatio"`
+	FoldportSavedTokens      int64        `json:"foldportSavedTokens"`
+	FirstSavedTokens         int64        `json:"firstSavedTokens"`
+	ReplaySavedTokens        int64        `json:"replaySavedTokens"`
+	// Ordinary upstream prompt-cache read discount in this window (separate from Foldport net ROI).
+	UpstreamCacheDiscountUSD float64      `json:"upstreamCacheDiscountUSD"`
+	CacheBustWasteTokens     int64        `json:"cacheBustWasteTokens"`
+	CacheBustWasteUSD        float64      `json:"cacheBustWasteUSD"`
+	NetROIUSD                float64      `json:"netROIUSD"`
+	SideToMainUncachedRatio  float64      `json:"sideToMainUncachedRatio"`
 }
 
 type CacheMetrics struct {

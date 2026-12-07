@@ -924,26 +924,29 @@ function renderEval() {
   }
 
   // 4 KPI Cards
+  const hasUpstream = Boolean(r.roi.upstreamTrafficAvailable);
   const hasWindowROI = Boolean(r.roi.windowRoiAvailable);
-  text('eval-hit-rate', hasWindowROI && r.cache.totalRequests > 0 ? percentages.format(r.cache.hitRate) : '数据不足');
-  text('eval-ws-rate', hasWindowROI && r.cache.totalRequests > 0 ? `WS增量 ${percentages.format(r.cache.wsIncrementalRate)}` : '');
-  text('eval-hit-sub', hasWindowROI
+  text('eval-hit-rate', hasUpstream && r.cache.totalRequests > 0 ? percentages.format(r.cache.hitRate) : '数据不足');
+  text('eval-ws-rate', hasUpstream && r.cache.totalRequests > 0 ? `WS增量 ${percentages.format(r.cache.wsIncrementalRate)}` : '');
+  text('eval-hit-sub', hasUpstream
     ? `${numbers.format(r.cache.totalRequests)} 请求 · FULL ${numbers.format(r.cache.fullResends)} · 0缓存 ${numbers.format(r.cache.zeroCache)}`
     : '缺少同窗口 Magpie 请求数据');
 
   text('eval-net-roi', hasWindowROI ? evalUsd.format(r.roi.netROIUSD) : '数据不足');
-  text('eval-gross-saved', hasWindowROI ? `缓存省 ${evalUsd.format(r.roi.estimatedGrossSavedUSD)}` : '');
+  text('eval-gross-saved', hasUpstream ? `上游缓存折扣 ${evalUsd.format(r.roi.upstreamCacheDiscountUSD)}` : '');
   text('eval-roi-sub', hasWindowROI
     ? `主会话花费 ${evalUsd.format(r.roi.main.estimatedUSD)} · 辅助模型 ${evalUsd.format(r.roi.aux.estimatedUSD)}`
-    : '缺少同窗口增量用量（不混入累计节省）');
+    : (hasUpstream
+      ? `主会话 ${evalUsd.format(r.roi.main.estimatedUSD)} · 上游折扣不计入 Foldport 净收益`
+      : '缺少同窗口可归因增量（不混入累计节省）'));
 
-  text('eval-bust-waste', hasWindowROI ? formatCompactTokens(r.roi.cacheBustWasteTokens) : '数据不足');
-  text('eval-bust-count', hasWindowROI ? `${numbers.format(r.cache.bustCount)} 次` : '');
-  text('eval-bust-sub', hasWindowROI ? `估算额外支出 ${evalUsd.format(r.roi.cacheBustWasteUSD)}` : '需接入同窗口缓存读指标');
+  text('eval-bust-waste', hasUpstream ? formatCompactTokens(r.roi.cacheBustWasteTokens) : '数据不足');
+  text('eval-bust-count', hasUpstream ? `${numbers.format(r.cache.bustCount)} 次` : '');
+  text('eval-bust-sub', hasUpstream ? `估算额外支出 ${evalUsd.format(r.roi.cacheBustWasteUSD)}` : '需接入同窗口缓存读指标');
 
-  text('eval-side-spend', hasWindowROI ? evalUsd.format(r.roi.side.estimatedUSD) : '数据不足');
-  text('eval-side-ratio', hasWindowROI && r.roi.sideToMainUncachedRatio > 0 ? `${r.roi.sideToMainUncachedRatio.toFixed(2)}x 主会话` : '');
-  text('eval-side-sub', hasWindowROI
+  text('eval-side-spend', hasUpstream ? evalUsd.format(r.roi.side.estimatedUSD) : '数据不足');
+  text('eval-side-ratio', hasUpstream && r.roi.sideToMainUncachedRatio > 0 ? `${r.roi.sideToMainUncachedRatio.toFixed(2)}x 主会话` : '');
+  text('eval-side-sub', hasUpstream
     ? `${numbers.format(r.roi.side.requests)} 次 · 命中 ${percentages.format(r.roi.side.cacheHitRate)} · 未缓存 ${formatCompactTokens(r.roi.side.uncachedTokens)}`
     : '缺少同窗口侧通道流量');
 

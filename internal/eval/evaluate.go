@@ -188,7 +188,7 @@ func Evaluate(ctx context.Context, cfg Config) (*Report, error) {
 		report.ROI.Main = magpie.main
 		report.ROI.Side = magpie.side
 		report.ROI.Aux = magpie.aux
-		report.ROI.WindowROIDataAvailable = magpie.main.Requests > 0 || magpie.side.Requests > 0 || magpie.aux.Requests > 0
+		report.ROI.UpstreamTrafficAvailable = magpie.main.Requests > 0 || magpie.side.Requests > 0 || magpie.aux.Requests > 0
 		if magpie.main.UncachedTokens > 0 {
 			report.ROI.SideToMainUncachedRatio = float64(magpie.side.UncachedTokens) / float64(magpie.main.UncachedTokens)
 		}
@@ -223,8 +223,8 @@ func Evaluate(ctx context.Context, cfg Config) (*Report, error) {
 		report.ROI.CacheBustWasteTokens = totalWasteTokens
 		report.ROI.CacheBustWasteUSD = totalWasteUSD
 
-		// Window-scoped gross cache savings = cached reads that avoided uncached input billing.
-		grossCacheSavedUSD := 0.0
+		// Window-scoped upstream prompt-cache read discount (kept separate from Foldport-attributable net ROI).
+		upstreamDiscountUSD := 0.0
 		for id, reqs := range magpie.bySession {
 			sm := ensureSession(id)
 			for _, r := range reqs {
@@ -238,7 +238,7 @@ func Evaluate(ctx context.Context, cfg Config) (*Report, error) {
 				sm.UncachedTokens += r.uncachedIn
 				sm.CachedTokens += r.cachedRead
 				sm.EstimatedUSD += estimateCostUSD(r.model, r.uncachedIn, r.cachedRead, r.output)
-				grossCacheSavedUSD += estimateUncachedDeltaUSD(r.model, r.cachedRead)
+				upstreamDiscountUSD += estimateUncachedDeltaUSD(r.model, r.cachedRead)
 				if r.model != "" {
 					sm.Model = r.model
 				}
@@ -248,8 +248,11 @@ func Evaluate(ctx context.Context, cfg Config) (*Report, error) {
 				sm.CacheHitRate = float64(sm.CachedTokens) / float64(tot)
 			}
 		}
-		report.ROI.EstimatedGrossSavedUSD = grossCacheSavedUSD
-		report.ROI.NetROIUSD = grossCacheSavedUSD - totalWasteUSD - magpie.aux.EstimatedUSD
+		report.ROI.UpstreamCacheDiscountUSD = upstreamDiscountUSD
+		// Foldport-attributable window net ROI requires same-window Foldport savings delta or
+		// control comparison; ordinary upstream cache discount alone must not be attributed to Foldport.
+		report.ROI.WindowROIDataAvailable = false
+		report.ROI.NetROIUSD = 0
 
 		report.Buckets = buildTimeBuckets(since, now, window, magpie.bySession, busts)
 	}
@@ -512,11 +515,14 @@ func RenderMarkdown(r *Report) string {
 	writeTrafficRow(&b, "Main Sessions", r.ROI.Main)
 	writeTrafficRow(&b, "omp-side", r.ROI.Side)
 	writeTrafficRow(&b, "Foldport Aux", r.ROI.Aux)
+	if r.ROI.UpstreamTrafficAvailable {
+		fmt.Fprintf(&b, "\n- Upstream Cache Discount (window, non-Foldport-attributed): **$%.2f** | Cache Bust Waste: **$%.2f** (%s tok) | Aux Cost: **$%.2f**\n",
+			r.ROI.UpstreamCacheDiscountUSD, r.ROI.CacheBustWasteUSD, formatInt64(r.ROI.CacheBustWasteTokens), r.ROI.Aux.EstimatedUSD)
+	}
 	if r.ROI.WindowROIDataAvailable {
-		fmt.Fprintf(&b, "\n- Window Cache Savings: **$%.2f** | Cache Bust Waste: **$%.2f** (%s tok) | Aux Cost: **$%.2f** | **Net Window ROI: $%.2f**\n",
-			r.ROI.EstimatedGrossSavedUSD, r.ROI.CacheBustWasteUSD, formatInt64(r.ROI.CacheBustWasteTokens), r.ROI.Aux.EstimatedUSD, r.ROI.NetROIUSD)
+		fmt.Fprintf(&b, "- **Foldport Window Net ROI**: **$%.2f**\n", r.ROI.NetROIUSD)
 	} else {
-		b.WriteString("\n- **Window ROI**: **数据不足**（缺少同窗口增量用量数据，未将历史累计节省混入窗口 ROI）\n")
+		b.WriteString("- **Foldport Window Net ROI**: **数据不足**（缺少同窗口可归因增量或对照基线，未将普通上游缓存折扣或历史累计节省混入）\n")
 	}
 	fmt.Fprintf(&b, "- Cumulative Foldport Saved Tokens (active sessions in window, separate from window ROI): **%s** (first=%s, replay=%s)\n\n",
 		formatInt64(r.ROI.FoldportSavedTokens), formatInt64(r.ROI.FirstSavedTokens), formatInt64(r.ROI.ReplaySavedTokens))

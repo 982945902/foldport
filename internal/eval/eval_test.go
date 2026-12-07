@@ -164,8 +164,14 @@ func TestEvaluateEndToEndAttributionAndStore(t *testing.T) {
 		t.Fatalf("out-of-window savings leaked into report: saved=%d first=%d replay=%d",
 			report.ROI.FoldportSavedTokens, report.ROI.FirstSavedTokens, report.ROI.ReplaySavedTokens)
 	}
-	if !report.ROI.WindowROIDataAvailable {
-		t.Fatalf("expected WindowROIDataAvailable=true when Magpie window traffic exists")
+	if !report.ROI.UpstreamTrafficAvailable {
+		t.Fatalf("expected UpstreamTrafficAvailable=true when Magpie window traffic exists")
+	}
+	if report.ROI.WindowROIDataAvailable {
+		t.Fatalf("expected WindowROIDataAvailable=false without same-window Foldport attributable delta")
+	}
+	if report.ROI.UpstreamCacheDiscountUSD <= 0 {
+		t.Fatalf("expected positive UpstreamCacheDiscountUSD from Magpie cached reads, got %.4f", report.ROI.UpstreamCacheDiscountUSD)
 	}
 	for _, s := range report.Sessions {
 		if s.Session == "sess-stale" {
@@ -302,8 +308,41 @@ func TestEvaluateMetricsOnlyNoWindowROILeak(t *testing.T) {
 		t.Fatalf("without Magpie incremental data, WindowROIDataAvailable must be false")
 	}
 	md := RenderMarkdown(rep)
-	if !strings.Contains(md, "Window ROI**: **数据不足**") {
-		t.Errorf("expected Window ROI insufficient data note in markdown:\n%s", md)
+	if !strings.Contains(md, "Foldport Window Net ROI**: **数据不足**") {
+		t.Errorf("expected Foldport Window Net ROI insufficient data note in markdown:\n%s", md)
+	}
+}
+
+func TestEvaluateMagpieOnlyDoesNotAttributeCacheDiscountToFoldportROI(t *testing.T) {
+	tmp := t.TempDir()
+	now := time.Date(2026, 12, 7, 13, 0, 0, 0, time.UTC)
+	usagePath := filepath.Join(tmp, "magpie-only.jsonl")
+	line := `{"t":"2026-12-07T12:40:46Z","agent":"omp","provider":"codex","req":"group/auto-gpt-6-2-sol","served":"gpt-6.2-sol","in":2000,"out":200,"cache_read":350000,"session":"ordinary-cache-fixture","status":200,"ep":"/v1/responses"}` + "\n"
+	if err := os.WriteFile(usagePath, []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := Evaluate(context.Background(), Config{
+		StateDir:        filepath.Join(tmp, "empty-state"),
+		MagpieUsagePath: usagePath,
+		Window:          24 * time.Hour,
+		Now:             now,
+	})
+	if err != nil {
+		t.Fatalf("Evaluate(magpie-only) failed: %v", err)
+	}
+	if rep.Sources.FoldportMetrics || rep.ROI.FoldportSavedTokens != 0 {
+		t.Fatalf("expected no Foldport metrics/savings, got sources=%+v saved=%d", rep.Sources, rep.ROI.FoldportSavedTokens)
+	}
+	if !rep.ROI.UpstreamTrafficAvailable || rep.ROI.UpstreamCacheDiscountUSD < 0.62 || rep.ROI.UpstreamCacheDiscountUSD > 0.64 {
+		t.Fatalf("expected upstream cache discount ~$0.63 separated from Foldport ROI, got %+v", rep.ROI)
+	}
+	if rep.ROI.WindowROIDataAvailable || rep.ROI.NetROIUSD != 0 {
+		t.Fatalf("ordinary Magpie cache hit must NOT set WindowROIDataAvailable=true or NetROIUSD=$0.63: %+v", rep.ROI)
+	}
+	md := RenderMarkdown(rep)
+	if !strings.Contains(md, "Upstream Cache Discount") || !strings.Contains(md, "Foldport Window Net ROI**: **数据不足**") {
+		t.Errorf("markdown should separate upstream discount and mark Foldport Window Net ROI insufficient:\n%s", md)
 	}
 }
 
