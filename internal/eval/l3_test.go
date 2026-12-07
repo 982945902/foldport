@@ -94,6 +94,13 @@ func TestParseCacheGateOutputNativeProtocol(t *testing.T) {
 	if err != nil || ep.Passed || ep.Outcome != "invalid-experiment" || ep.ExitCode != 3 {
 		t.Fatalf("empty status=pass must be rejected as invalid-experiment (exit 3), got %+v err=%v", ep, err)
 	}
+
+	// 8. Truncated JSONL (pair record without terminal status line) must NEVER pass
+	missingTerminal := `{"pair":1,"passed":true,"median_input_savings":0.25,"control_first_uncached":32000,"folded_first_uncached":26000,"median_control_stable_uncached":128,"median_folded_stable_uncached":256}`
+	mt, err := ParseCacheGateOutput([]byte(missingTerminal), "codex/gpt-6.2-sol", "440e643", -1)
+	if err != nil || mt.Passed || mt.Outcome != "invalid-experiment" || mt.ExitCode != 3 || !strings.Contains(mt.Reason, "terminal status") {
+		t.Fatalf("truncated JSONL without terminal status must be rejected as invalid-experiment (exit 3), got %+v err=%v", mt, err)
+	}
 }
 
 func TestEvaluateSummaryQualityAndEmptyState(t *testing.T) {

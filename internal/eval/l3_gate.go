@@ -271,25 +271,32 @@ func ParseCacheGateOutput(raw []byte, suite, commitSHA string, exitCode int) (*C
 		finalizeGateSummary(rep)
 		return rep, nil
 	}
-	if statusFromStream == "pass" || statusFromStream == "measured-failure" {
-		if !hasStreamTotal || !hasStreamPassing {
-			markInvalid(fmt.Sprintf("terminal status=%s missing passing_pairs/total_pairs counts", statusFromStream))
-			finalizeGateSummary(rep)
-			return rep, nil
+	if statusFromStream != "pass" && statusFromStream != "measured-failure" {
+		if statusFromStream == "" {
+			markInvalid("missing terminal status record (truncated gate output)")
+		} else {
+			markInvalid(fmt.Sprintf("unrecognized terminal status %q", statusFromStream))
 		}
-		if streamTotal <= 0 || streamPassing < 0 || streamPassing > streamTotal {
-			markInvalid(fmt.Sprintf("invalid terminal counts passing_pairs=%d total_pairs=%d", streamPassing, streamTotal))
-			finalizeGateSummary(rep)
-			return rep, nil
-		}
-		if observedTotal != streamTotal || observedPassed != streamPassing {
-			rep.PairsTotal = streamTotal
-			rep.PairsPassed = observedPassed
-			markInvalid(fmt.Sprintf("incomplete or conflicting pair evidence: observed %d/%d passing pairs, terminal reported %d/%d",
-				observedPassed, observedTotal, streamPassing, streamTotal))
-			finalizeGateSummary(rep)
-			return rep, nil
-		}
+		finalizeGateSummary(rep)
+		return rep, nil
+	}
+	if !hasStreamTotal || !hasStreamPassing {
+		markInvalid(fmt.Sprintf("terminal status=%s missing passing_pairs/total_pairs counts", statusFromStream))
+		finalizeGateSummary(rep)
+		return rep, nil
+	}
+	if streamTotal <= 0 || streamPassing < 0 || streamPassing > streamTotal {
+		markInvalid(fmt.Sprintf("invalid terminal counts passing_pairs=%d total_pairs=%d", streamPassing, streamTotal))
+		finalizeGateSummary(rep)
+		return rep, nil
+	}
+	if observedTotal != streamTotal || observedPassed != streamPassing {
+		rep.PairsTotal = streamTotal
+		rep.PairsPassed = observedPassed
+		markInvalid(fmt.Sprintf("incomplete or conflicting pair evidence: observed %d/%d passing pairs, terminal reported %d/%d",
+			observedPassed, observedTotal, streamPassing, streamTotal))
+		finalizeGateSummary(rep)
+		return rep, nil
 	}
 
 	// Complete & consistent batch verified; evaluate >= ceil(2*N/3) passing-pairs threshold.
