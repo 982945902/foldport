@@ -750,7 +750,11 @@ $('ticket-cancel').addEventListener('click', () => {
   text('ticket-update-status', '');
 });
 $('ticket-refresh').addEventListener('click', refreshTickets);
-$('refresh').addEventListener('click', () => { void refresh(); refreshTickets(); });
+$('refresh').addEventListener('click', () => {
+  void refresh();
+  refreshTickets();
+  if (evalState.activeTab === 'eval') void loadEval(false);
+});
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) return;
   void refresh();
@@ -763,6 +767,335 @@ function scheduleRefresh() {
     scheduleRefresh();
   }, delay);
 }
+
+// --- Eval Tab (WAI-ARIA selection-by-activation tabs + L1 Telemetry Dashboard) ---
+const evalUsd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const evalTimeFmt = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const evalCauseMeta = new Map([
+  ['offer_notice_budget_flush', { label: '24KiB Offer清零', tone: 'error', planned: false }],
+  ['unknown_prefix_mutation', { label: '未归因前缀变动', tone: 'error', planned: false }],
+  ['proxy_restart', { label: '代理重启', tone: 'warn', planned: false }],
+  ['provider_failover', { label: '上游切换', tone: 'warn', planned: false }],
+  ['idle_ttl', { label: '空闲TTL过期', tone: 'info', planned: true }],
+  ['submitted_fold_apply', { label: '批量折叠生效', tone: 'info', planned: true }],
+  ['compaction', { label: '上下文压缩', tone: 'info', planned: true }],
+]);
+const evalState = {
+  activeTab: new URL(location.href).searchParams.get('tab') === 'eval' ? 'eval' : 'sessions',
+  window: '24h',
+  causeFilter: 'all',
+  data: null,
+  loading: false,
+};
+
+const viewTabs = [$('tab-sessions'), $('tab-eval')];
+const viewPanels = { sessions: $('panel-sessions'), eval: $('panel-eval') };
+
+function selectViewTab(name, focusTab = false) {
+  evalState.activeTab = name;
+  for (const tab of viewTabs) {
+    const isSel = tab.id === `tab-${name}`;
+    tab.setAttribute('aria-selected', String(isSel));
+    tab.tabIndex = isSel ? 0 : -1;
+    if (isSel && focusTab) tab.focus();
+  }
+  for (const [key, panel] of Object.entries(viewPanels)) {
+    panel.hidden = key !== name;
+  }
+  text('page-title', name === 'eval' ? 'Eval 评估体系' : '会话与上下文');
+  text('page-subtitle', name === 'eval'
+    ? 'L1 线上真实 ROI、缓存跌穿自动归因、保真回查与 L2/L3 回归门禁。'
+    : '实时观测会话绑定、OMP 进程状态、上下文用量与历史折叠压缩。');
+  const url = new URL(location.href);
+  if (name === 'eval') url.searchParams.set('tab', 'eval');
+  else url.searchParams.delete('tab');
+  history.replaceState(null, '', url);
+  if (name === 'eval' && !evalState.data) void loadEval(false);
+}
+
+for (const tab of viewTabs) {
+  tab.addEventListener('click', () => selectViewTab(tab.id === 'tab-eval' ? 'eval' : 'sessions'));
+  tab.addEventListener('keydown', event => {
+    const idx = viewTabs.indexOf(tab);
+    if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+      event.preventDefault();
+      const next = viewTabs[(idx + (event.key === 'ArrowRight' ? 1 : -1) + viewTabs.length) % viewTabs.length];
+      next.focus();
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      viewTabs[0].focus();
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      viewTabs[viewTabs.length - 1].focus();
+    } else if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      selectViewTab(tab.id === 'tab-eval' ? 'eval' : 'sessions');
+    }
+  });
+}
+
+function shortSession(id) {
+  if (!id) return '—';
+  const found = state.data?.sessions?.find(s => s.id === id);
+  if (found?.title) return `${found.title} (${id.slice(0, 8)})`;
+  return id.length > 14 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id;
+}
+
+function formatCompactTokens(n) {
+  if (!Number.isFinite(n)) return '—';
+  const abs = Math.abs(n);
+  if (abs >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (abs >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return numbers.format(n);
+}
+
+function cell(tag, value, label, className = '') {
+  const td = element(tag, value, className);
+  if (label) td.dataset.label = label;
+  return td;
+}
+
+async function loadEval(forceSave = false) {
+  if (evalState.loading) return;
+  evalState.loading = true;
+  $('eval-refresh').disabled = true;
+  text('eval-status', forceSave ? '正在重算并写入 eval.sqlite…' : `正在加载 ${evalState.window} 窗口评估数据…`);
+  try {
+    const endpoint = forceSave
+      ? `/api/eval/refresh?window=${encodeURIComponent(evalState.window)}`
+      : `/api/eval?window=${encodeURIComponent(evalState.window)}`;
+    const response = await fetch(endpoint, forceSave ? { method: 'POST' } : undefined);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    evalState.data = await response.json();
+    renderEval();
+    text('eval-status', `${forceSave ? '快照已归档' : '已更新'} · ${time.format(new Date(evalState.data.report.generatedAt))}`);
+  } catch (error) {
+    text('eval-status', `加载失败（${error.message}）`);
+  } finally {
+    evalState.loading = false;
+    $('eval-refresh').disabled = false;
+  }
+}
+
+function renderEval() {
+  const payload = evalState.data;
+  if (!payload?.report) return;
+  const r = payload.report;
+  const hist = payload.history || [];
+
+  // Sources
+  const srcItems = [
+    ['Foldport Metrics', r.sources.foldportMetrics],
+    ['Archive', r.sources.foldportArchive],
+    ['Log', r.sources.foldportLog],
+    ['Magpie', r.sources.magpieUsage],
+    ['OMP', r.sources.ompSessions],
+  ];
+  $('eval-sources').replaceChildren(...srcItems.map(([label, active]) => {
+    const pill = element('span', label, 'eval-source-pill');
+    pill.dataset.active = String(Boolean(active));
+    return pill;
+  }));
+
+  // Health & Alerts
+  const grade = $('eval-grade');
+  grade.textContent = r.health.grade || '—';
+  grade.dataset.grade = r.health.grade || 'A';
+  text('eval-score', `${r.health.score} / 100`);
+  text('eval-window-range', `窗口 ${r.window} · ${evalTimeFmt.format(new Date(r.since))} → ${evalTimeFmt.format(new Date(r.until))}`);
+  text('eval-snapshot-count', `历史快照 ${hist.length}`);
+
+  const alertsList = $('eval-alerts');
+  if (r.health.alerts?.length) {
+    alertsList.replaceChildren(...r.health.alerts.map(a => {
+      const li = element('li', '', 'eval-alert');
+      li.dataset.severity = a.severity;
+      li.append(
+        element('span', a.severity, 'eval-alert-badge'),
+        element('strong', a.title),
+        element('span', a.detail),
+      );
+      return li;
+    }));
+  } else {
+    const okLi = element('li', '当前窗口内未触发高/中危策略或缓存告警。', 'eval-alert');
+    alertsList.replaceChildren(okLi);
+  }
+
+  // 4 KPI Cards
+  text('eval-hit-rate', r.sources.magpieUsage ? percentages.format(r.cache.hitRate) : '未接入 Magpie');
+  text('eval-ws-rate', r.sources.magpieUsage ? `WS增量 ${percentages.format(r.cache.wsIncrementalRate)}` : '');
+  text('eval-hit-sub', `${numbers.format(r.cache.totalRequests)} 请求 · FULL ${numbers.format(r.cache.fullResends)} · 0缓存 ${numbers.format(r.cache.zeroCache)}`);
+
+  text('eval-net-roi', r.sources.magpieUsage ? evalUsd.format(r.roi.netROIUSD) : '—');
+  text('eval-gross-saved', r.sources.magpieUsage ? `缓存省 ${evalUsd.format(r.roi.estimatedGrossSavedUSD)}` : '');
+  text('eval-roi-sub', `主会话花费 ${evalUsd.format(r.roi.main.estimatedUSD)} · 辅助模型 ${evalUsd.format(r.roi.aux.estimatedUSD)}`);
+
+  text('eval-bust-waste', formatCompactTokens(r.roi.cacheBustWasteTokens));
+  text('eval-bust-count', `${numbers.format(r.cache.bustCount)} 次`);
+  text('eval-bust-sub', `估算额外支出 ${evalUsd.format(r.roi.cacheBustWasteUSD)}`);
+
+  text('eval-side-spend', evalUsd.format(r.roi.side.estimatedUSD));
+  text('eval-side-ratio', r.roi.sideToMainUncachedRatio > 0 ? `${r.roi.sideToMainUncachedRatio.toFixed(2)}x 主会话` : '');
+  text('eval-side-sub', `${numbers.format(r.roi.side.requests)} 次 · 命中 ${percentages.format(r.roi.side.cacheHitRate)} · 未缓存 ${formatCompactTokens(r.roi.side.uncachedTokens)}`);
+
+  // Time Bucket Trend Chart
+  const buckets = r.buckets || [];
+  text('eval-trend-meta', buckets.length ? `${buckets.length} 个分桶` : '暂无分桶数据');
+  $('eval-trend').replaceChildren(...buckets.map(b => {
+    const col = element('div', '', 'eval-bar-col');
+    col.setAttribute('role', 'listitem');
+    col.title = `${b.label} · 请求 ${b.mainRequests} · 命中 ${percentages.format(b.mainHitRate)} · 跌穿 ${b.bustCount}`;
+    const bustTag = element('span', b.bustCount > 0 ? `!${b.bustCount}` : '', 'eval-bar-bust');
+    const track = element('div', '', 'eval-bar-track');
+    const fill = element('div', '', 'eval-bar-fill');
+    const pct = b.mainRequests > 0 ? Math.max(4, Math.round(b.mainHitRate * 100)) : 0;
+    fill.style.height = `${pct}%`;
+    if (b.mainRequests > 0 && b.mainHitRate < 0.85) fill.dataset.bad = 'true';
+    else if (b.mainRequests > 0 && b.mainHitRate < 0.94) fill.dataset.warn = 'true';
+    track.append(fill);
+    col.append(bustTag, track, element('span', b.label, 'eval-bar-label'));
+    return col;
+  }));
+
+  // Cause Distribution
+  const causes = Object.values(r.cache.bustByCause || {}).sort((a, b) => b.wastedTokens - a.wastedTokens);
+  const maxCauseWaste = Math.max(1, ...causes.map(c => c.wastedTokens));
+  if (causes.length) {
+    $('eval-causes').replaceChildren(...causes.map(c => {
+      const meta = evalCauseMeta.get(c.cause) || { label: c.cause, tone: 'warn', planned: false };
+      const li = element('li', '', 'eval-cause-row');
+      const head = element('div', '', 'eval-cause-head');
+      head.append(
+        element('span', `${meta.label} (${c.count}次)`),
+        element('span', `${formatCompactTokens(c.wastedTokens)} tok · ${evalUsd.format(c.wastedUSD)}`, 'mono'),
+      );
+      const track = element('div', '', 'eval-cause-track');
+      const fill = element('div', '', 'eval-cause-fill');
+      fill.style.width = `${Math.max(4, Math.round((c.wastedTokens / maxCauseWaste) * 100))}%`;
+      fill.dataset.planned = String(meta.planned);
+      track.append(fill);
+      li.append(head, track);
+      return li;
+    }));
+  } else {
+    $('eval-causes').replaceChildren(element('li', '无跌穿归因记录。', 'meta'));
+  }
+
+  // Fidelity & Policy Panel
+  text('eval-cumulative-saved', `累计净省 ${formatCompactTokens(r.roi.foldportSavedTokens)}`);
+  text('eval-retrieve', `${numbers.format(r.fidelity.retrieveCalls)} / ${numbers.format(r.fidelity.earlyRetrieveCount)} (${percentages.format(r.fidelity.earlyRetrieveRate)})`);
+  text('eval-search', `${numbers.format(r.fidelity.searchCalls)} / ${numbers.format(r.fidelity.refSearchCalls)}`);
+  text('eval-jev', `${numbers.format(r.fidelity.evalTrimmedCount)} / ${numbers.format(r.fidelity.jevTrimmedCount)}`);
+  text('eval-trim-fallback', r.fidelity.toolTrimAttempts ? `${numbers.format(r.fidelity.toolTrimFallbackCount)}/${numbers.format(r.fidelity.toolTrimAttempts)} (${percentages.format(r.fidelity.toolTrimFallbackRate)})` : '0');
+  text('eval-summary-fail', r.policy.historySummaryCalls ? `${numbers.format(r.policy.historySummaryFailures)}/${numbers.format(r.policy.historySummaryCalls)} (${percentages.format(r.policy.historySummaryFailureRate)})` : '0');
+  text('eval-folds-state', `${numbers.format(r.policy.activeSummaries)} / ${numbers.format(r.policy.pendingFolds)}`);
+  text('eval-offers-issued', `${numbers.format(r.policy.offersIssuedCount)} / ${numbers.format(r.policy.submittedBatchesApplied)}`);
+  text('eval-checkpoints', `${numbers.format(r.fidelity.taskCheckpointCalls)} / ${numbers.format(r.fidelity.checkpointLoopCount)}`);
+
+  const budgetRatio = r.policy.offerBudgetBytes > 0 ? Math.min(1, r.policy.maxOfferNoticeBytes / r.policy.offerBudgetBytes) : 0;
+  text('eval-offer-budget-val', `${bytes(r.policy.maxOfferNoticeBytes)} / ${bytes(r.policy.offerBudgetBytes)} (${percentages.format(budgetRatio)})`);
+  $('eval-offer-budget-fill').style.width = `${Math.round(budgetRatio * 100)}%`;
+
+  // Cause filter options
+  const filterSelect = $('eval-cause-filter');
+  const prevFilter = evalState.causeFilter;
+  filterSelect.replaceChildren(
+    new Option(`全部根因 (${r.cache.busts.length})`, 'all'),
+    ...causes.map(c => {
+      const meta = evalCauseMeta.get(c.cause) || { label: c.cause };
+      return new Option(`${meta.label} (${c.count})`, c.cause);
+    }),
+  );
+  filterSelect.value = causes.some(c => c.cause === prevFilter) ? prevFilter : 'all';
+  evalState.causeFilter = filterSelect.value;
+
+  renderEvalBustsTable();
+  renderEvalSessionsTable(r.sessions || []);
+  renderEvalRunsTable(r.runs || []);
+}
+
+function renderEvalBustsTable() {
+  const busts = (evalState.data?.report?.cache?.busts || []).filter(
+    b => evalState.causeFilter === 'all' || b.cause === evalState.causeFilter,
+  );
+  $('eval-busts-empty').hidden = busts.length > 0;
+  $('eval-busts-body').replaceChildren(...busts.slice(0, 60).map(b => {
+    const tr = document.createElement('tr');
+    const meta = evalCauseMeta.get(b.cause) || { label: b.cause, tone: 'warn' };
+    const causeCell = cell('td', '', '根因分类');
+    const pill = element('span', meta.label, 'eval-cause-pill');
+    pill.dataset.tone = meta.tone;
+    causeCell.append(pill);
+    tr.append(
+      cell('th', evalTimeFmt.format(new Date(b.at)), '时间', 'mono'),
+      cell('td', shortSession(b.session), '会话'),
+      causeCell,
+      cell('td', savings.format(b.deltaTokens), 'Δ Tokens', 'numeric mono'),
+      cell('td', formatCompactTokens(b.wastedTokens), '浪费 Uncached', 'numeric mono'),
+      cell('td', evalUsd.format(b.wastedUSD), '估算损失', 'numeric mono'),
+      cell('td', b.evidence, '归因证据'),
+    );
+    return tr;
+  }));
+}
+
+function renderEvalSessionsTable(sessions) {
+  text('eval-sessions-count', `${sessions.length} 个会话`);
+  $('eval-sessions-empty').hidden = sessions.length > 0;
+  $('eval-sessions-body').replaceChildren(...sessions.slice(0, 30).map(s => {
+    const tr = document.createElement('tr');
+    tr.append(
+      cell('th', shortSession(s.session), '会话'),
+      cell('td', s.model || '—', '模型', 'mono'),
+      cell('td', numbers.format(s.requests), '请求', 'numeric'),
+      cell('td', s.requests ? percentages.format(s.cacheHitRate) : '—', '命中率', 'numeric'),
+      cell('td', numbers.format(s.fullResends), 'FULL', 'numeric'),
+      cell('td', s.bustCount ? `${s.bustCount} (${formatCompactTokens(s.bustWastedTokens)})` : '0', '跌穿(浪费)', 'numeric'),
+      cell('td', `${s.retrieveCalls} (${s.earlyRetrieveCount})`, '回查(早回)', 'numeric'),
+      cell('td', evalUsd.format(s.estimatedUSD), '估算费用', 'numeric mono'),
+    );
+    return tr;
+  }));
+}
+
+function renderEvalRunsTable(runs) {
+  $('eval-runs-empty').hidden = runs.length > 0;
+  $('eval-runs-body').replaceChildren(...runs.map(run => {
+    const tr = document.createElement('tr');
+    const statusCell = cell('td', '', '结果');
+    const pill = element('span', run.passed ? 'PASS' : 'FAIL', 'eval-cause-pill');
+    pill.dataset.tone = run.passed ? 'success' : 'error';
+    statusCell.append(pill);
+    tr.append(
+      cell('th', evalTimeFmt.format(new Date(run.createdAt)), '时间', 'mono'),
+      cell('td', run.kind, '层级', 'mono'),
+      cell('td', run.suite, '套件'),
+      cell('td', run.commitSha ? run.commitSha.slice(0, 8) : '—', 'Commit', 'mono'),
+      statusCell,
+      cell('td', Number.isFinite(run.score) ? run.score.toFixed(1) : '—', '得分', 'numeric mono'),
+      cell('td', run.summary || '—', '摘要'),
+    );
+    return tr;
+  }));
+}
+
+for (const btn of document.querySelectorAll('.eval-window')) {
+  btn.addEventListener('click', () => {
+    evalState.window = btn.dataset.window;
+    for (const b of document.querySelectorAll('.eval-window')) {
+      b.setAttribute('aria-pressed', String(b === btn));
+    }
+    void loadEval(false);
+  });
+}
+$('eval-refresh').addEventListener('click', () => void loadEval(true));
+$('eval-cause-filter').addEventListener('change', event => {
+  evalState.causeFilter = event.target.value;
+  renderEvalBustsTable();
+});
+if (evalState.activeTab === 'eval') selectViewTab('eval');
+
 scheduleRefresh();
 void refresh();
 refreshTickets();

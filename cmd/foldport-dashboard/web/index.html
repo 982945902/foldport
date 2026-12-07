@@ -42,10 +42,17 @@
     <section class="heading" aria-labelledby="page-title">
       <div>
         <h1 id="page-title">会话与上下文</h1>
-        <p>实时观测会话绑定、OMP 进程状态、上下文用量与历史折叠压缩。</p>
+        <p id="page-subtitle">实时观测会话绑定、OMP 进程状态、上下文用量与历史折叠压缩。</p>
       </div>
       <p id="updated" class="updated" role="status">正在读取本机状态…</p>
     </section>
+
+    <div class="view-tabs" role="tablist" aria-label="看板视图">
+      <button type="button" role="tab" id="tab-sessions" aria-selected="true" tabindex="0">会话与上下文</button>
+      <button type="button" role="tab" id="tab-eval" aria-selected="false" tabindex="-1">Eval 评估</button>
+    </div>
+
+    <div id="panel-sessions" role="tabpanel" aria-labelledby="tab-sessions">
     <p id="notice" class="notice" hidden role="status"></p>
 
     <dl class="metrics" aria-label="会话概览">
@@ -305,7 +312,179 @@
         </div>
       </section>
     </div>
-    <footer class="footnote">OMP 运行中指本机进程持有会话文件 · 字节对比来自已归档压缩块</footer>
+    </div>
+
+    <div id="panel-eval" role="tabpanel" aria-labelledby="tab-eval" hidden>
+      <div class="eval-stack">
+        <section class="panel eval-toolbar" aria-label="Eval 控制栏">
+          <div class="eval-toolbar-left">
+            <div class="switch" role="group" aria-label="统计时间窗口">
+              <button type="button" class="eval-window" data-window="3h" aria-pressed="false">3h</button>
+              <button type="button" class="eval-window" data-window="6h" aria-pressed="false">6h</button>
+              <button type="button" class="eval-window" data-window="24h" aria-pressed="true">24h</button>
+              <button type="button" class="eval-window" data-window="72h" aria-pressed="false">72h</button>
+            </div>
+            <div id="eval-sources" class="eval-sources" aria-label="已接入数据源"></div>
+          </div>
+          <div class="eval-toolbar-right">
+            <span id="eval-status" class="meta" role="status">切换到 Eval 视图后自动加载…</span>
+            <button id="eval-refresh" type="button" class="compact primary">重算并存快照</button>
+          </div>
+        </section>
+
+        <section class="panel eval-health-card" aria-labelledby="eval-health-title">
+          <div class="eval-health-head">
+            <div class="eval-grade-wrap">
+              <span id="eval-grade" class="eval-grade" data-grade="A">—</span>
+              <div>
+                <h2 id="eval-health-title">系统健康评分 <span id="eval-score" class="mono">—</span></h2>
+                <p id="eval-window-range" class="meta">L1 线上遥测 + 自动归因 + 策略健康巡检</p>
+              </div>
+            </div>
+            <span id="eval-snapshot-count" class="count-chip">快照 —</span>
+          </div>
+          <ul id="eval-alerts" class="eval-alerts" aria-label="关键告警"></ul>
+        </section>
+
+        <dl class="metrics eval-kpis" aria-label="Eval 核心指标">
+          <div class="metric-accent">
+            <div class="metric-head"><dt>主会话缓存命中率</dt><span id="eval-ws-rate" class="meta"></span></div>
+            <dd id="eval-hit-rate">—</dd>
+            <p id="eval-hit-sub" class="meta eval-kpi-sub"></p>
+          </div>
+          <div class="metric-running">
+            <div class="metric-head"><dt>窗口净 ROI（估算）</dt><span id="eval-gross-saved" class="meta"></span></div>
+            <dd id="eval-net-roi">—</dd>
+            <p id="eval-roi-sub" class="meta eval-kpi-sub"></p>
+          </div>
+          <div>
+            <div class="metric-head"><dt>缓存跌穿浪费</dt><span id="eval-bust-count" class="meta"></span></div>
+            <dd id="eval-bust-waste">—</dd>
+            <p id="eval-bust-sub" class="meta eval-kpi-sub"></p>
+          </div>
+          <div>
+            <div class="metric-head"><dt>omp-side 隔离消耗</dt><span id="eval-side-ratio" class="meta"></span></div>
+            <dd id="eval-side-spend">—</dd>
+            <p id="eval-side-sub" class="meta eval-kpi-sub"></p>
+          </div>
+        </dl>
+
+        <div class="eval-grid">
+          <section class="panel eval-panel" aria-labelledby="eval-trend-title">
+            <header class="panel-head">
+              <h2 id="eval-trend-title">缓存命中率与跌穿趋势</h2>
+              <span id="eval-trend-meta" class="meta"></span>
+            </header>
+            <div id="eval-trend" class="eval-trend" role="list" aria-label="分时段缓存命中率"></div>
+            <h3 class="eval-subhead">缓存跌穿根因归因分布</h3>
+            <ul id="eval-causes" class="eval-causes" aria-label="跌穿根因统计"></ul>
+          </section>
+
+          <section class="panel eval-panel" aria-labelledby="eval-policy-title">
+            <header class="panel-head">
+              <h2 id="eval-policy-title">信息保真与策略健康</h2>
+              <span id="eval-cumulative-saved" class="count-chip"></span>
+            </header>
+            <dl class="detail-metrics eval-mini-grid" aria-label="保真度与策略统计">
+              <div><dt>回查 / 早回查(≤3轮)</dt><dd id="eval-retrieve">—</dd></div>
+              <div><dt>检索 / Ref 内检索</dt><dd id="eval-search">—</dd></div>
+              <div><dt>eval2 裁剪 / Jev 总裁剪</dt><dd id="eval-jev">—</dd></div>
+              <div><dt>ToolTrim inline_fallback</dt><dd id="eval-trim-fallback">—</dd></div>
+              <div><dt>history_summary 失败率</dt><dd id="eval-summary-fail">—</dd></div>
+              <div><dt>活跃摘要 / 待生效折叠</dt><dd id="eval-folds-state">—</dd></div>
+              <div><dt>offer 发放 / 批次生效</dt><dd id="eval-offers-issued">—</dd></div>
+              <div><dt>checkpoint / 异常循环</dt><dd id="eval-checkpoints">—</dd></div>
+            </dl>
+            <div class="eval-budget-box">
+              <div class="window-gauge-head">
+                <span class="window-gauge-label">offer_notices 最大预算水位（24 KiB 上限）</span>
+                <span id="eval-offer-budget-val" class="window-gauge-value">—</span>
+              </div>
+              <div class="window-track" aria-hidden="true">
+                <div id="eval-offer-budget-fill" class="window-fill"></div>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <section class="panel eval-panel" aria-labelledby="eval-busts-title">
+          <header class="panel-head">
+            <h2 id="eval-busts-title">缓存跌穿归因明细</h2>
+            <select id="eval-cause-filter" aria-label="按根因筛选跌穿事件">
+              <option value="all">全部根因</option>
+            </select>
+          </header>
+          <div class="eval-table-wrap" role="region" tabindex="0" aria-labelledby="eval-busts-title">
+            <table class="eval-table eval-busts-table">
+              <thead>
+                <tr>
+                  <th scope="col">时间</th>
+                  <th scope="col">会话</th>
+                  <th scope="col">根因分类</th>
+                  <th scope="col" class="numeric">Δ Tokens</th>
+                  <th scope="col" class="numeric">浪费 Uncached</th>
+                  <th scope="col" class="numeric">估算损失</th>
+                  <th scope="col">归因证据</th>
+                </tr>
+              </thead>
+              <tbody id="eval-busts-body"></tbody>
+            </table>
+          </div>
+          <p id="eval-busts-empty" class="empty" hidden>当前窗口内未检测到显著缓存跌穿事件。</p>
+        </section>
+
+        <section class="panel eval-panel" aria-labelledby="eval-sessions-title">
+          <header class="panel-head">
+            <h2 id="eval-sessions-title">分会话 Eval 排行</h2>
+            <span id="eval-sessions-count" class="count-chip"></span>
+          </header>
+          <div class="eval-table-wrap" role="region" tabindex="0" aria-labelledby="eval-sessions-title">
+            <table class="eval-table eval-sessions-table">
+              <thead>
+                <tr>
+                  <th scope="col">会话</th>
+                  <th scope="col">模型</th>
+                  <th scope="col" class="numeric">请求</th>
+                  <th scope="col" class="numeric">命中率</th>
+                  <th scope="col" class="numeric">FULL</th>
+                  <th scope="col" class="numeric">跌穿(浪费)</th>
+                  <th scope="col" class="numeric">回查(早回)</th>
+                  <th scope="col" class="numeric">估算费用</th>
+                </tr>
+              </thead>
+              <tbody id="eval-sessions-body"></tbody>
+            </table>
+          </div>
+          <p id="eval-sessions-empty" class="empty" hidden>当前窗口内暂无会话遥测记录。</p>
+        </section>
+
+        <section class="panel eval-panel" aria-labelledby="eval-runs-title">
+          <header class="panel-head">
+            <h2 id="eval-runs-title">L2 离线回放与 L3 门禁记录（eval_runs）</h2>
+            <span class="meta">通过 foldport-eval record-run 接入 CI / 发版门禁</span>
+          </header>
+          <div class="eval-table-wrap" role="region" tabindex="0" aria-labelledby="eval-runs-title">
+            <table class="eval-table eval-runs-table">
+              <thead>
+                <tr>
+                  <th scope="col">时间</th>
+                  <th scope="col">层级</th>
+                  <th scope="col">套件</th>
+                  <th scope="col">Commit</th>
+                  <th scope="col">结果</th>
+                  <th scope="col" class="numeric">得分</th>
+                  <th scope="col">摘要</th>
+                </tr>
+              </thead>
+              <tbody id="eval-runs-body"></tbody>
+            </table>
+          </div>
+          <p id="eval-runs-empty" class="empty" hidden>尚无 L2/L3 评测运行记录。可使用 foldport-eval record-run 写入缓存门禁与离线回放结果。</p>
+        </section>
+      </div>
+    </div>
+
+    <footer class="footnote">OMP 运行中指本机进程持有会话文件 · 字节对比来自已归档压缩块 · Eval 评估基于 L1 遥测与自动归因引擎</footer>
   </main>
 </body>
 </html>

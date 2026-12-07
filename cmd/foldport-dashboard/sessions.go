@@ -26,10 +26,13 @@ import (
 
 type dashboard struct {
 	state, omp, routes, health string
+	evalLog, magpieUsage       string
 	mu                         sync.Mutex
 	refreshing                 bool
 	cached                     overview
 	bindings                   map[string]bindingShard // Owned by the refresh worker.
+	evalMu                     sync.Mutex
+	evalCache                  map[string]evalCacheEntry
 }
 
 type overview struct {

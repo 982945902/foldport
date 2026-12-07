@@ -26,6 +26,8 @@ func main() {
 	omp := flag.String("omp-agent", "", "optional OMP agent directory for titles and open sessions")
 	routes := flag.String("omp-routes", "", "optional OMP Foldport route receipt directory")
 	health := flag.String("health", "http://127.0.0.1:18643/_foldport/health", "Foldport health URL (empty disables the probe)")
+	evalLog := flag.String("foldport-log", "", "optional Foldport launch log path for Eval attribution ('none' disables)")
+	magpieUsage := flag.String("magpie-usage", "", "optional Magpie usage.jsonl path for Eval ROI & cache metrics ('none' disables)")
 	flag.Parse()
 	host, _, err := net.SplitHostPort(*listen)
 	if err != nil || !net.ParseIP(host).IsLoopback() {
@@ -41,7 +43,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	d := &dashboard{state: *state, omp: *omp, routes: *routes, health: *health}
+	d := &dashboard{state: *state, omp: *omp, routes: *routes, health: *health, evalLog: *evalLog, magpieUsage: *magpieUsage}
 	mux := http.NewServeMux()
 	mux.Handle("GET /{$}", http.FileServerFS(web))
 	for _, name := range []string{"app.js", "style.css"} {
@@ -52,6 +54,8 @@ func main() {
 	})
 	mux.HandleFunc("GET /api/sessions/{key}", d.serveDetail)
 	mux.HandleFunc("GET /api/sessions/{key}/context", d.servePromptContext)
+	mux.HandleFunc("GET /api/eval", d.serveEval)
+	mux.HandleFunc("POST /api/eval/refresh", d.serveEvalRefresh)
 	mux.HandleFunc("GET /api/profiles", d.serveProfiles)
 	mux.HandleFunc("POST /api/profiles", d.serveProfiles)
 	mux.HandleFunc("GET /api/tickets", d.serveTickets)
