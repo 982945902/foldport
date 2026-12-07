@@ -33,8 +33,8 @@ export const taskCheckpointTool = {
   },
 };
 
-export function currentTaskCheckpoint(manager, owner) {
-  for (let entry = manager.getLeafEntry(); entry; entry = entry.parentId && manager.getEntry(entry.parentId)) {
+export function currentTaskCheckpoint(manager, owner, start = manager.getLeafEntry()) {
+  for (let entry = start; entry; entry = entry.parentId && manager.getEntry(entry.parentId)) {
     if (entry.type === 'reset_boundary') break;
     if (entry.type === 'custom' && entry.customType === entryType && entry.data?.owner === owner) {
       return entry.data.snapshot;

@@ -145,15 +145,29 @@ test('a stage checkpoint survives compaction and resume, then reconciles stale p
     ]);
     assert.deepEqual(inspected.jobs, [{ id: 'qa-load', status: 'completed' }, { id: 'qa-unconfirmed', status: 'unknown' }]);
 
+    const prefix = JSON.stringify(result);
     await resumed.run('save', { ...paused, stage: 'integration', next: 'Verify the replacement script before use',
       verified: { step: 'Load test exited successfully', evidence: ['proc://qa-load'] }, paths: [join(cwd, 'replacement.sh')] });
-    const latest = (await resumed.context()).messages[1].content[0].text;
-    assert.match(latest, /Load test exited successfully/);
-    assert.match(latest, /Verify the replacement script/);
-    assert.doesNotMatch(latest, /Wait for the load test receipt/);
+    assert.equal(JSON.stringify(await resumed.context()), prefix);
+    assert.equal(JSON.stringify(await omp.install(endpoint, options).context()), prefix);
+    const live = await resumed.run('inspect');
+    assert.equal(live.snapshot.stage, 'integration');
+    assert.equal(live.snapshot.next, 'Verify the replacement script before use');
+    assert.deepEqual(live.snapshot.verified.evidence, ['proc://qa-load']);
+
+    omp.addEntry({ type: 'compaction', id: 'next-compact', timestamp });
+    const next = await resumed.context();
+    assert.match(next.messages[1].content[0].text, /Verify the replacement script before use/);
+    assert.doesNotMatch(next.messages[1].content[0].text, /Wait for the load test receipt/);
     await resumed.run('clear');
-    assert.equal(await resumed.context(), undefined);
+    assert.equal(JSON.stringify(await resumed.context()), JSON.stringify(next));
     assert.equal((await resumed.run('inspect')).status, 'no_checkpoint');
+    assert.equal(JSON.stringify(await omp.install(endpoint, options).context()), JSON.stringify(next));
+    omp.addEntry({ type: 'compaction', id: 'after-clear', timestamp });
+    assert.equal(await resumed.context(), undefined);
+    await resumed.run('save', paused);
+    assert.equal(await resumed.context(), undefined);
+    assert.equal((await resumed.run('inspect')).snapshot.stage, 'load test');
 
     omp.branch('other');
     assert.equal(await resumed.context(), undefined);

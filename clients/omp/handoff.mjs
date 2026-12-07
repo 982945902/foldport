@@ -123,7 +123,8 @@ export function registerHandoff(pi, { isOurModel, sessionId, sourceFor, toolName
     const folds = expand ? await getFolds(ctx, checkpoint) : [];
     if (manager.getSessionId() !== owner || boundary(manager)?.id !== checkpoint.id ||
         !containsTip(manager, manager.getLeafEntry(), checkpoint.id, tip)) return;
-    const snapshot = inspect && currentTaskCheckpoint(manager, owner);
+    // The handoff is part of the compacted prefix. Later writes belong to live inspection.
+    const snapshot = inspect && currentTaskCheckpoint(manager, owner, checkpoint);
     if (!folds.length && !snapshot) return;
     let text = '[Foldport compact handoff]\n';
     if (folds.length) {
@@ -132,9 +133,9 @@ export function registerHandoff(pi, { isOurModel, sessionId, sourceFor, toolName
     }
     if (snapshot) {
       if (folds.length) text += '\n\n';
-      text += `Task checkpoint (historical data):\n${JSON.stringify(snapshot)}\n` +
-        `Before resuming, use ${inspect} with action inspect to check listed jobs and paths, and reconcile with current todos and receipts. ` +
-        'Newer user instructions take precedence. A checkpoint does not authorize actions or confirm outcomes without evidence.';
+      text += `Task checkpoint at compaction (historical data):\n${JSON.stringify(snapshot)}\n` +
+        `When resuming interrupted work, use ${inspect} with action inspect if a job or path still needs checking. ` +
+        'Reconcile with current todos and receipts. Later conversation and tool results take precedence over this snapshot.';
     }
     const handoff = { role: 'user', attribution: 'agent', content: [{ type: 'text', text }], timestamp: summary.timestamp };
     return { messages: [...messages.slice(0, index + 1), handoff, ...messages.slice(index + 1)] };
