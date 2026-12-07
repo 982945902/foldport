@@ -8,9 +8,10 @@ import (
 )
 
 const (
-	evalScriptMinBytes = 2 << 10
-	evalScriptKey      = "foldport:eval-script:"
-	evalScriptVersion  = ".eval1"
+	evalScriptMinBytes      = 1 << 10
+	evalScriptKey           = "foldport:eval-script:"
+	evalScriptVersion       = ".eval2"
+	legacyEvalScriptVersion = ".eval1"
 )
 
 type evalScript struct {
@@ -18,7 +19,7 @@ type evalScript struct {
 	code   span
 	source string
 	row    int
-	proof  string
+	value  []byte
 }
 
 func readEvalScript(x *exchange) (evalScript, bool) {
@@ -40,6 +41,26 @@ func readEvalScript(x *exchange) (evalScript, bool) {
 
 func (s evalScript) original() archive.Original {
 	return archive.Original{Kind: "tool_call", Text: s.source}
+}
+
+// The call proof already hashes all arguments. Bind the script to the paired
+// result's identity, independently of whether its output can be archived.
+func (x *exchange) evalProof() string {
+	return x.proof(archive.Original{Kind: "tool_call"})
+}
+
+func (x *exchange) matchesEvalProof(saved string) bool {
+	if !x.eligible || x.ambiguous {
+		return false
+	}
+	switch {
+	case strings.HasSuffix(saved, evalScriptVersion):
+		return saved == x.evalProof()+evalScriptVersion
+	case strings.HasSuffix(saved, legacyEvalScriptVersion):
+		original, ok := x.original()
+		return ok && saved == x.proof(original)+legacyEvalScriptVersion
+	}
+	return false
 }
 
 func (s evalScript) replacement(ref, tool string) []byte {

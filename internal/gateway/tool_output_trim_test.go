@@ -95,7 +95,11 @@ func TestToolOutputTrim(t *testing.T) {
 	atLimit += strings.Repeat("x", 512-len(atLimit))
 	args, _ := json.Marshal(map[string]string{"command": "sshpass -e ssh build-box 'python -' <<'PY'\nrun_build()\nPY"})
 	js := "print(await sh('sshpass -e ssh build-box run_build'))\n" + strings.Repeat("// parameters for the synthetic benchmark α\r\n", 80) + "print('finished')"
-	jsAtLimit := strings.Repeat("x", 2048)
+	jsAtLimit := strings.Repeat("x", 1024)
+	jsSilent := "// " + strings.Repeat("configure probe; ", 80)
+	jsMedia := "// " + strings.Repeat("prepare image; ", 80)
+	jsLowGain := "//" + strings.Repeat("🐈", 257)
+	const mediaOutput = `[{"type":"input_image","image_url":"data:image/png;base64,YQ=="}]`
 	evalArgs := func(language, code string) string {
 		args, err := json.Marshal(map[string]string{"language": language, "code": code, "title": "Synthetic build"})
 		if err != nil {
@@ -125,6 +129,9 @@ func TestToolOutputTrim(t *testing.T) {
 			map[string]string{"type": "function_call", "call_id": "one", "name": "eval", "arguments": evalArgs("js", js)},
 			map[string]string{"type": "function_call", "call_id": "eval-limit", "name": "eval", "arguments": evalArgs("js", jsAtLimit)},
 			map[string]string{"type": "function_call", "call_id": "eval-py", "name": "eval", "arguments": evalArgs("py", js)},
+			map[string]string{"type": "function_call", "call_id": "eval-silent", "name": "eval", "arguments": evalArgs("js", jsSilent)},
+			map[string]string{"type": "function_call", "call_id": "eval-media", "name": "eval", "arguments": evalArgs("js", jsMedia)},
+			map[string]string{"type": "function_call", "call_id": "eval-low-gain", "name": "eval", "arguments": evalArgs("js", jsLowGain)},
 			map[string]string{"type": "function_call", "call_id": "two", "name": "bash", "arguments": string(args)},
 			map[string]string{"type": "function_call", "call_id": "limit", "name": "bash", "arguments": string(args)},
 			map[string]string{"type": "function_call", "call_id": "browser", "name": browserTool, "arguments": browserArgs},
@@ -136,6 +143,9 @@ func TestToolOutputTrim(t *testing.T) {
 			map[string]string{"type": "function_call_output", "call_id": "one", "output": log},
 			map[string]string{"type": "function_call_output", "call_id": "eval-limit", "output": "OK"},
 			map[string]string{"type": "function_call_output", "call_id": "eval-py", "output": "OK"},
+			map[string]string{"type": "function_call_output", "call_id": "eval-silent", "output": ""},
+			map[string]any{"type": "function_call_output", "call_id": "eval-media", "output": json.RawMessage(mediaOutput)},
+			map[string]string{"type": "function_call_output", "call_id": "eval-low-gain", "output": "OK"},
 			map[string]string{"type": "function_call_output", "call_id": "two", "output": schema},
 			map[string]string{"type": "function_call_output", "call_id": "limit", "output": atLimit},
 			map[string]string{"type": "function_call_output", "call_id": "browser", "output": browserReceipt},
@@ -155,7 +165,7 @@ func TestToolOutputTrim(t *testing.T) {
 	var wire struct {
 		Input []struct {
 			CallID    string `json:"call_id"`
-			Output    string
+			Output    json.RawMessage
 			Arguments string
 		}
 	}
@@ -165,8 +175,12 @@ func TestToolOutputTrim(t *testing.T) {
 	outputs := make(map[string]string)
 	scripts := make(map[string]string)
 	for _, item := range wire.Input {
-		if item.Output != "" {
-			outputs[item.CallID] = item.Output
+		if item.Output != nil {
+			var text string
+			if json.Unmarshal(item.Output, &text) != nil {
+				text = string(item.Output)
+			}
+			outputs[item.CallID] = text
 		}
 		if item.Arguments != "" {
 			scripts[item.CallID] = item.Arguments
@@ -175,7 +189,7 @@ func TestToolOutputTrim(t *testing.T) {
 	view := outputs["one"]
 	refPattern := regexp.MustCompile(`fp_[A-Za-z0-9_-]{22}`)
 	ref := refPattern.FindString(view)
-	if ref == "" || headers.Get("X-Foldport-Jev-Refs") != "5" || strings.Contains(view, "verbose progress") ||
+	if ref == "" || headers.Get("X-Foldport-Jev-Refs") != "7" || strings.Contains(view, "verbose progress") ||
 		!strings.Contains(view, "error: missing target γ\r\n") || !strings.Contains(view, "warning: target configuration differs\r\n") ||
 		!strings.Contains(view, "source lines 3–12") || !strings.HasSuffix(view, "exit code 2") || outputs["two"] != schema || outputs["limit"] != atLimit {
 		t.Fatalf("unexpected trim or fallback: %s", view)
@@ -195,6 +209,16 @@ func TestToolOutputTrim(t *testing.T) {
 		t.Fatal("script preview lost metadata, or shortened an unsupported input")
 	}
 	originals[scriptRef] = js
+	for id, original := range map[string]string{"eval-silent": jsSilent, "eval-media": jsMedia} {
+		ref := refPattern.FindString(scripts[id])
+		if ref == "" || len(scripts[id]) >= len(evalArgs("js", original)) {
+			t.Fatalf("%s was not shortened independently of its result", id)
+		}
+		originals[ref] = original
+	}
+	if output, ok := outputs["eval-silent"]; !ok || output != "" || outputs["eval-media"] != mediaOutput || scripts["eval-low-gain"] != evalArgs("js", jsLowGain) {
+		t.Fatal("non-text results or an argument with insufficient net savings changed")
+	}
 	for _, example := range []struct{ id, full, kept string }{
 		{"browser", browserReceipt, "ok" + browserTail},
 		{"shell-browser", shellBrowserReceipt, "ok" + browserTail + "\n\n[took 2.29s]"},
@@ -275,14 +299,16 @@ func TestToolOutputTrim(t *testing.T) {
 		if err := json.Unmarshal([]byte(forwarded), &wire); err != nil {
 			t.Fatal(err)
 		}
-		if strings.Contains(forwarded, ref) || strings.Contains(forwarded, scriptRef) || headers.Get("X-Foldport-Jev-Refs") != "3" || modelCalls.Load() != 1 {
+		if strings.Contains(forwarded, ref) || strings.Contains(forwarded, scriptRef) || headers.Get("X-Foldport-Jev-Refs") != "5" || modelCalls.Load() != 1 {
 			t.Fatalf("replay %d kept an expired ref, changed other refs, or called the classifier again", run+1)
 		}
 		var restoredScript, restoredLog bool
 		for _, item := range wire.Input {
 			if item.CallID == "one" {
 				restoredScript = restoredScript || item.Arguments == evalArgs("js", js)
-				restoredLog = restoredLog || item.Output == log
+				var text string
+				_ = json.Unmarshal(item.Output, &text)
+				restoredLog = restoredLog || text == log
 			}
 		}
 		if !restoredScript || !restoredLog {

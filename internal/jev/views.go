@@ -245,20 +245,15 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 		if (seen && old.Ref == "") || (!seen && !fresh) {
 			continue
 		}
-		o, ok := x.original()
-		if !ok {
-			continue
-		}
-		proof := x.proof(o)
 		if seen {
-			if old.Proof != proof+evalScriptVersion || !sameEntry(ctx, store, session, old.Ref, script.original()) {
+			if !x.matchesEvalProof(old.Proof) || !sameEntry(ctx, store, session, old.Ref, script.original()) {
 				continue
 			}
 			want[script.row] = old
+			script.value = script.replacement(old.Ref, v.tool)
 		} else {
 			newScripts = append(newScripts, script)
 		}
-		script.proof = proof
 	}
 	verified := make(map[int]archive.Original)
 	var candidates []Candidate
@@ -379,13 +374,12 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 			entries = append(entries, script.original())
 		}
 		refs, err := store.PutBatch(ctx, session, entries, ttl)
-		confirmed := err == nil && len(refs) == len(entries)
-		for j := 0; confirmed && j < len(entries); j++ {
-			confirmed = refs[j] != "" && sameEntry(ctx, store, session, refs[j], entries[j])
-		}
-		if confirmed {
+		if err == nil && len(refs) == len(entries) {
 			titles = make(map[string]string, len(entries))
 			for j, i := range selected {
+				if refs[j] == "" || !sameEntry(ctx, store, session, refs[j], entries[j]) {
+					continue
+				}
 				want[i].Proof = r.results[i].proof(verified[i]) + excerpts[i].proof
 				want[i].Ref = refs[j]
 				x := r.results[i]
@@ -396,9 +390,20 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 				titles[x.id] = title
 			}
 			for j, script := range newScripts {
+				entry := len(selected) + j
+				ref := refs[entry]
+				if ref == "" || !sameEntry(ctx, store, session, ref, entries[entry]) {
+					continue
+				}
+				value := script.replacement(ref, v.tool)
+				before := len(script.call.arguments.data)
+				if before-len(value) < max(256, before/10) {
+					continue
+				}
+				script.value = value
 				row := &want[script.row]
-				row.Proof = script.proof + evalScriptVersion
-				row.Ref = refs[len(selected)+j]
+				row.Proof = script.call.evalProof() + evalScriptVersion
+				row.Ref = ref
 				titles[row.CallID] = "eval: " + head(script.source, policy.MaxHeadChars)
 			}
 		}
@@ -432,7 +437,7 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 		if v.scripts == nil {
 			v.scripts = make(map[string]replacement)
 		}
-		v.scripts[script.call.id] = replacement{script.proof, script.replacement(row.Ref, v.tool)}
+		v.scripts[script.call.id] = replacement{row.Proof, script.value}
 	}
 	return v, nil
 }
@@ -459,7 +464,14 @@ func (v Views) Render(ctx context.Context, body []byte) ([]byte, error) {
 	trace := promptstats.From(ctx)
 	for _, x := range r.results {
 		output, script := v.byID[x.id], v.scripts[x.id]
-		if output.value == nil && script.value == nil {
+		if script.value != nil && x.matchesEvalProof(script.proof) {
+			edits = append(edits, wireEdit{x.arguments, script.value})
+			if trace != nil {
+				proof, _, _ := strings.Cut(script.proof, ".")
+				trace.RecordPointer(x.id, "arguments", proof, x.arguments.data, script.value)
+			}
+		}
+		if output.value == nil {
 			continue
 		}
 		o, ok := x.original()
@@ -467,13 +479,7 @@ func (v Views) Render(ctx context.Context, body []byte) ([]byte, error) {
 			continue
 		}
 		proof := x.proof(o)
-		if script.value != nil && script.proof == proof {
-			edits = append(edits, wireEdit{x.arguments, script.value})
-			if trace != nil {
-				trace.RecordPointer(x.id, "arguments", proof, x.arguments.data, script.value)
-			}
-		}
-		if output.value != nil && output.proof == proof {
+		if output.proof == proof {
 			edits = append(edits, wireEdit{x.output, output.value})
 			if trace != nil {
 				trace.RecordPointer(x.id, "output", proof, x.output.data, output.value)

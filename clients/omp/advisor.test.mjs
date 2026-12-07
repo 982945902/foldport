@@ -111,15 +111,22 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
     const notice = '<system-notice>\nBackground job finished.\n</system-notice>';
     const kata = { role: 'developer', attribution: 'agent', content: [{ type: 'text', text: plan }], timestamp: 1 };
     const notify = { role: 'developer', attribution: 'agent', content: notice, timestamp: 2 };
+    const aside = { role: 'user', attribution: 'agent', content: 'Kata inbox delivered a message.', timestamp: 2 };
+    const overlay = { role: 'developer', content: 'Context pre-fetched by jev-harness for this request.', timestamp: 3 };
+    const auto = { role: 'developer', attribution: 'agent', synthetic: true, content: 'Continue.', timestamp: 4 };
     const asUser = (content) => ({ role: 'user', attribution: 'user', content, timestamp: 3 });
     const mainTools = [...client.registered.values()];
     const role = await send('kata-wire', mainTools, undefined, true, {}, [asUser(plan), kata]);
     assert.deepEqual(role.body.input.slice(1).map(item => [item.role, item.content[0].text]), [['user', plan], ['developer', plan]]);
     assert.equal(role.headers.get('x-foldport-omp-agent-turn'), null);
-    const background = await send('background', mainTools, undefined, true, {}, [notify, kata]);
-    assert.equal(background.headers.get('x-foldport-omp-agent-turn'), '1');
-    const human = await send('human', mainTools, undefined, true, {}, [notify, asUser(notice), kata]);
+    for (const [label, trigger] of [['notice', notify], ['aside', aside], ['auto', auto]]) {
+      const background = await send(label, mainTools, undefined, true, {}, [trigger, overlay, kata]);
+      assert.equal(background.headers.get('x-foldport-omp-agent-turn'), '1');
+    }
+    const human = await send('human', mainTools, undefined, true, {}, [notify, aside, asUser(notice), overlay, kata]);
     assert.equal(human.headers.get('x-foldport-omp-agent-turn'), null);
+    const resumed = await send('manual-resume', mainTools, undefined, true, {}, [aside, { ...auto, userInitiated: true }, overlay]);
+    assert.equal(resumed.headers.get('x-foldport-omp-agent-turn'), null);
     assert.equal(kata.content[0].text, plan);
     assert.equal(new Set([main.owner, left.owner, right.owner, next.owner]).size, 4);
     for (const response of [left, right, next]) {

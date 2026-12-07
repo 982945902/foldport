@@ -111,9 +111,12 @@ function prepareOMPContext(context) {
     messages ??= source.slice();
     messages[i] = { ...m, content: [{ type: 'text', text: marker + text }] };
   }
-  const isNotice = m => m?.attribution === 'agent' && textOf(m)?.startsWith('<system-notice>\n');
-  const last = source.findLast(m => m.role !== 'developer' || isNotice(m));
-  const agentTurn = isNotice(last);
+  const isBackground = m => m.attribution === 'agent' && (m.role === 'user' ||
+    m.role === 'developer' && textOf(m)?.startsWith('<system-notice>\n')) || m.synthetic && !m.userInitiated;
+  // A developer overlay supplies context for a turn already in progress.
+  // OMP asides can also arrive as agent-attributed user messages.
+  const last = source.findLast(m => m.role !== 'developer' || m.userInitiated || isBackground(m));
+  const agentTurn = !!last && !last.userInitiated && isBackground(last);
   return { context: messages ? { ...context, messages } : context, marker, agentTurn };
 }
 

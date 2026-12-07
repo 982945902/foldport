@@ -39,7 +39,7 @@ index b215ccb..a456f27 100644
  		},
  		tools: {
 diff --git a/plugins/oh-my-pi/kata.ts b/plugins/oh-my-pi/kata.ts
-index e57c8f6..b77fc5c 100644
+index e57c8f6..71221b9 100644
 --- a/plugins/oh-my-pi/kata.ts
 +++ b/plugins/oh-my-pi/kata.ts
 @@ -34,6 +34,7 @@ import { describeTodoCall, describeTodoResult, todoWidget } from "./tsp";
@@ -50,7 +50,7 @@ index e57c8f6..b77fc5c 100644
  const EXECUTABLE = process.env.KATA_OMP_EXECUTABLE || "kata";
  const EXECUTABLE_VARS = ["KATA_OMP_EXECUTABLE"];
  export const kataCommands = (command: string) => parseKataCommands(nodePlatform.path, command, EXECUTABLE, EXECUTABLE_VARS);
-@@ -407,17 +408,37 @@ export default function ompKata(pi: any) {
+@@ -407,17 +408,40 @@ export default function ompKata(pi: any) {
  		// omp discards the result of a revive and nothing needs the work.
  		if (event.reason === "revive") return;
  		await enter(ctx);
@@ -58,9 +58,12 @@ index e57c8f6..b77fc5c 100644
 -		const ours = new RegExp(`^<(${Object.values(PROMPT_TAGS).join("|")})>`);
 -		const base = (Array.isArray(event.systemPrompt) ? event.systemPrompt : [event.systemPrompt || ""]).filter((s: string) => !ours.test(s));
 +		const { sections, todoReady } = await core.session.beforePrompt(ctx, { after: !main(ctx) ? nextUseOf(ctx) : undefined });
-+		const ours = new RegExp(`(?:^|\\n\\n)<(${Object.values(PROMPT_TAGS).join("|")})>\\n[\\s\\S]*?\\n</\\1>(?=\\n\\n|$)`, "g");
++		const block = `<(${Object.values(PROMPT_TAGS).join("|")})>\\r?\\n[\\s\\S]*?\\r?\\n</\\1>[\\t ]*`;
++		const leading = new RegExp(`^(?:${block}(?:\\r?\\n){1,2})+`);
++		const ours = new RegExp(`(?:^|(?:\\r?\\n){1,2})${block}(?=\\r?\\n|$)`, "g");
++		const stringPrompt = typeof event.systemPrompt === "string";
 +		const incoming = Array.isArray(event.systemPrompt) ? event.systemPrompt : [event.systemPrompt || ""];
-+		const cleaned = incoming.map((s: string) => s.replace(ours, ""));
++		const cleaned = incoming.map((s: string) => s.replace(leading, "").replace(ours, ""));
 +		const base = cleaned.filter(Boolean);
  		const out: string[] = [];
  		// Something else (an earlier injection, another installer) may already carry the contract.
@@ -90,15 +93,15 @@ index e57c8f6..b77fc5c 100644
 +				if (content !== previous) message = { customType: TODO_SNAPSHOT, content, display: false, attribution: "agent" };
 +			}
 +		}
-+		if (systemPrompt || message) return { systemPrompt, message };
++		if (systemPrompt || message) return { systemPrompt: stringPrompt ? systemPrompt?.join("\n\n") : systemPrompt, message };
  	});
  
  	async function begin(ctx: any) {
 diff --git a/tests/takeover.test.ts b/tests/takeover.test.ts
-index 6ae373b..6a8ae1e 100644
+index 6ae373b..c2c74e6 100644
 --- a/tests/takeover.test.ts
 +++ b/tests/takeover.test.ts
-@@ -199,3 +199,73 @@ test("a folder without .kata.toml gets no contract section at all", async () =>
+@@ -199,3 +199,80 @@ test("a folder without .kata.toml gets no contract section at all", async () =>
    const result = await app.event("before_agent_start", { systemPrompt: ["base"] });
    expect((result?.systemPrompt ?? ["base"]).join("\n")).not.toContain("kata_contract");
  });
@@ -123,8 +126,15 @@ index 6ae373b..6a8ae1e 100644
 +  expect(first.systemPrompt?.join("\n") ?? "base").not.toContain("<kata_todo>");
 +  expect(first.message.content).toContain("Verify continuation");
 +  expect(first.message.attribution).toBe("agent");
-+  const reloaded = await prompt("base\n\n<kata_todo>\nOld inline plan\n</kata_todo>");
-+  expect(reloaded.systemPrompt).toEqual(["base"]);
++  const old = "<kata_todo>\nOld inline plan\n</kata_todo>";
++  for (const separator of ["\n", "\n\n", "\r\n"]) {
++    const block = old.replaceAll("\n", separator === "\r\n" ? "\r\n" : "\n");
++    expect((await prompt(`base${separator}${block}`)).systemPrompt).toBe("base");
++    expect((await prompt(`${block}${separator}base`)).systemPrompt).toBe("base");
++    expect((await prompt(`base${separator}${block}${separator}footer`)).systemPrompt).toBe(`base${separator}footer`);
++  }
++  expect((await prompt(["base", old])).systemPrompt).toEqual(["base"]);
++  expect((await prompt(`Document starts with ${old} inside prose`)).systemPrompt).toBeUndefined();
 +
 +  let previous = { id: "snapshot", type: "custom_message", ...first.message };
 +  let leaf: typeof previous | { type: "compaction" | "reset_boundary"; parentId: string } = previous;
