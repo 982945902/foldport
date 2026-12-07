@@ -1,0 +1,121 @@
+package gateway_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"foldport/internal/archive"
+	"foldport/internal/gateway"
+	"foldport/internal/plugins"
+)
+
+func TestSearchByRef(t *testing.T) {
+	const session = "ref-search"
+	state := t.TempDir()
+	config := filepath.Join(state, "config.json")
+	data := `{"upstream":"http://127.0.0.1:1","default_profile":"test","storage_groups":["work"],"profiles":{"test":{
+		"plugins":[{"use":"archive","config":{"retention":"0s"}},{"use":"search"},{"use":"retrieve"},{"use":"mcp"}],
+		"routes":{"POST /mcp":{"endpoint":"mcp"}}
+	}}}`
+	if err := os.WriteFile(config, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	groups, err := archive.OpenGroups(state, []string{"work"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, _ := groups.Store("work")
+	put := func(text string, ttl time.Duration) string {
+		t.Helper()
+		refs, err := store.PutBatch(context.Background(), session, []archive.Original{{Kind: "tool_output", Text: text}}, ttl)
+		if err != nil {
+			groups.Close()
+			t.Fatal(err)
+		}
+		return refs[0]
+	}
+	const first = "Undefined Reference [foo::bar]"
+	const second = "undefined reference [foo::bar]"
+	prefix := "准备\n" + strings.Repeat("界", 24000) + "\nld: "
+	ref := put(prefix+first+" from a.o\nld: "+second+" from b.o\n", 0)
+	put("only in unrelated entry: "+second, 0)
+	expired := put("expired output: "+second, time.Nanosecond)
+	if err := groups.Close(); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := gateway.Open(config, state, plugins.Registry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	type result struct {
+		IsError bool
+		Content []struct{ Text string }
+	}
+	call := func(owner, tool, args string) result {
+		t.Helper()
+		body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, tool, args)
+		r := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", strings.NewReader(body))
+		r.RemoteAddr = "127.0.0.1:12345"
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-Foldport-Session", owner)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		var response struct{ Result result }
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &response) != nil || len(response.Result.Content) == 0 {
+			t.Fatalf("%s returned HTTP %d: %s", tool, w.Code, w.Body)
+		}
+		return response.Result
+	}
+	search := func(owner, ref, query string, limit int) result {
+		return call(owner, "foldport_search", fmt.Sprintf(`{"ref":%q,"query":%q,"limit":%d}`, ref, query, limit))
+	}
+	hitsOf := func(r result) []archive.RefHit {
+		t.Helper()
+		var hits []archive.RefHit
+		if r.IsError || json.Unmarshal([]byte(r.Content[0].Text), &hits) != nil {
+			t.Fatalf("unexpected search result: %+v", r)
+		}
+		return hits
+	}
+	hits := hitsOf(search(session, ref, `"`+second+`"`, 10))
+	if len(hits) != 2 || hits[0].Ref != ref || hits[0].Kind != "tool_output" || hits[0].Line != 3 || hits[0].Offset != len(prefix) ||
+		!strings.Contains(hits[0].Snippet, first+" from a.o") || hits[1].Line != 4 || hits[1].Offset != len(prefix+first+" from a.o\nld: ") {
+		t.Fatalf("expected two source-ordered matches with original locations, got %+v", hits)
+	}
+	if limited := hitsOf(search(session, ref, second, 1)); !slices.Equal(limited, hits[:1]) {
+		t.Fatalf("limit did not retain only the first match: %+v", limited)
+	}
+	if start := hitsOf(search(session, ref, "准备", 1)); len(start) != 1 || start[0].Line != 1 || start[0].Offset != 0 {
+		t.Fatalf("expected UTF-8 match at start of original, got %+v", start)
+	}
+	pageResult := call(session, "foldport_retrieve", fmt.Sprintf(`{"ref":%q,"offset":%d,"max_bytes":64}`, ref, hits[0].Offset))
+	var page archive.Page
+	if pageResult.IsError || json.Unmarshal([]byte(pageResult.Content[0].Text), &page) != nil || !strings.HasPrefix(page.Text, first) {
+		t.Fatalf("match offset did not locate the original bytes: %+v", pageResult)
+	}
+	miss := search(session, ref, "only in unrelated entry", 10)
+	if miss.IsError || len(miss.Content) != 2 || miss.Content[0].Text != "[]" || miss.Content[1].Text != "No match found in the specified archive entry." {
+		t.Fatalf("scoped miss should stay within the supplied ref: %+v", miss)
+	}
+	for _, tc := range []struct{ owner, ref, message string }{
+		{"different-session", ref, "reference not found in this conversation"},
+		{session, strings.ToUpper(ref), "reference not found in this conversation"},
+		{session, expired, "reference not found in this conversation"},
+		{session, "local://1.log", "OMP artifact URI"},
+	} {
+		if r := search(tc.owner, tc.ref, second, 10); !r.IsError || !strings.Contains(r.Content[0].Text, tc.message) {
+			t.Fatalf("unexpected result for %s: %+v", tc.ref, r)
+		}
+	}
+}

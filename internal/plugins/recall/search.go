@@ -2,6 +2,7 @@ package recall
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -28,7 +29,7 @@ func mountSearch(h pluginrt.Host, raw json.RawMessage) error {
 	if err := registerOperation(h, raw, a, "recall.search", "Search this session's archive. query defaults to the latest user text; limit defaults to 5 (1–20). Returns ranked hits with refs and short snippets. A retrieve node can consume hits using needs. Rerankers receive {operation, hits:[{ref,kind,snippet},...]} and can emit an ordered refs array for recall.retrieve. Empty searches omit hits.", rank.search); err != nil {
 		return err
 	}
-	tool := pluginrt.Tool{Name: "foldport_search", Description: "Search conversation archives for original evidence and matching excerpts. Enclose a phrase or path in double quotes for an exact match. To read a hit, use original_ref when present, otherwise use ref. source=summary_only means the original is unavailable. No matches returns an empty list with a separate notice.", InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["query"],"additionalProperties":false}`), Target: "archive.search.tool"}
+	tool := pluginrt.Tool{Name: "foldport_search", Description: "Search conversation archives for original evidence and matching excerpts. Enclose a phrase or path in double quotes for an exact match. Pass an exact archive ref (original_ref when present) to search only that entry for a case-insensitive literal and return snippets with 1-based lines and 0-based UTF-8 byte offsets. To read a hit, use original_ref when present, otherwise use ref. source=summary_only means the original is unavailable. No matches returns an empty list with a separate notice.", InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","minLength":1},"ref":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["query"],"additionalProperties":false}`), Target: "archive.search.tool"}
 	if err := registerTool(h, a, tool, rank.searchTool); err != nil {
 		return err
 	}
@@ -86,12 +87,25 @@ func (rank *reranker) searchGET(r *http.Request, store *archive.Store, session s
 }
 
 func (rank *reranker) searchTool(ctx context.Context, store *archive.Store, c *pluginrt.Call, args json.RawMessage) (any, error) {
-	a := queryArgs{Limit: 10}
+	a := struct {
+		queryArgs
+		Ref string `json:"ref"`
+	}{queryArgs: queryArgs{Limit: 10}}
 	if err := pluginrt.Decode(args, &a); err != nil {
 		return nil, err
 	}
 	if !validQuery(a.Query) || a.Limit < 1 || a.Limit > 100 {
 		return nil, errors.New("query must have 1–32 terms, limit 1–100")
+	}
+	if a.Ref != "" {
+		if strings.HasPrefix(a.Ref, "local://") {
+			return nil, errLocalArchiveRef
+		}
+		hits, err := store.SearchRef(ctx, c.Session, a.Ref, a.Query, a.Limit)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, errArchiveRefNotFound
+		}
+		return hits, err
 	}
 	return rank.archive(ctx, store, c.Session, a.Query, a.Limit, nil)
 }

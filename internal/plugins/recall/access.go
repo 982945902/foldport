@@ -53,6 +53,11 @@ func registerTool(h pluginrt.Host, a *scoped.Archive, t pluginrt.Tool, read read
 	return h.Tool(t)
 }
 
+var (
+	errLocalArchiveRef    = errors.New("local:// is an OMP artifact URI. Use read to open it, or pass an exact Foldport archive ref.")
+	errArchiveRefNotFound = errors.New("reference not found in this conversation. Copy the exact case-sensitive ref from a Foldport result in this conversation.")
+)
+
 const pageSchema = `{"type":"object","properties":{"ref":{"type":"string"},"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":4,"maximum":65536}},"required":["ref"],"additionalProperties":false}`
 
 func readPage(kind string) readTool {
@@ -69,12 +74,12 @@ func readPage(kind string) readTool {
 			return nil, errors.New("supply ref and max_bytes 4–65536")
 		}
 		if strings.HasPrefix(a.Ref, "local://") {
-			return nil, errors.New("local:// is an OMP artifact URI. Use read to open it, or pass an exact Foldport archive ref.")
+			return nil, errLocalArchiveRef
 		}
 		p, err := store.ReadPage(ctx, c.Session, a.Ref, a.Offset, a.Max)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
-			return nil, errors.New("reference not found in this conversation. Copy the exact case-sensitive ref from a Foldport result in this conversation.")
+			return nil, errArchiveRefNotFound
 		case errors.Is(err, archive.ErrPageRange):
 			return nil, errors.New("invalid archive page range. Use max_bytes 4–65536. Omit offset for the first page and copy next_offset verbatim for later pages. When next_offset is absent, the entry is complete.")
 		case err == nil && kind != "" && p.Kind != kind:

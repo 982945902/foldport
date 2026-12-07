@@ -1,0 +1,53 @@
+package archive
+
+import (
+	"context"
+	"regexp"
+	"strings"
+
+	"foldport/internal/textunit"
+)
+
+// RefHit locates a match in the original archived text.
+type RefHit struct {
+	Hit
+	Line   int `json:"line"`
+	Offset int `json:"offset"`
+}
+
+// searchPhrase recognizes the quoted search form used by archive tools.
+func searchPhrase(query string) (string, bool) {
+	query = strings.TrimSpace(query)
+	if len(query) > 2 && query[0] == '"' && query[len(query)-1] == '"' && !strings.Contains(query[1:len(query)-1], `"`) {
+		return query[1 : len(query)-1], true
+	}
+	return query, false
+}
+
+// SearchRef scans one live entry for literal matches in source order.
+func (s *Store) SearchRef(ctx context.Context, session, ref, query string, limit int) ([]RefHit, error) {
+	entry, err := s.Get(ctx, session, ref)
+	if err != nil {
+		return nil, err
+	}
+	phrase, _ := searchPhrase(query)
+	pattern, err := regexp.Compile("(?i)" + regexp.QuoteMeta(phrase))
+	if err != nil {
+		return nil, err
+	}
+	matches := pattern.FindAllStringIndex(entry.Text, limit)
+	hits := make([]RefHit, 0, len(matches))
+	line, previous := 1, 0
+	for _, match := range matches {
+		offset, end := match[0], match[1]
+		line += strings.Count(entry.Text[previous:offset], "\n")
+		previous = offset
+		start := textunit.Start(entry.Text, offset, min(80, contextWindow-textunit.Len(entry.Text[offset:end])))
+		snippet := entry.Text[start:textunit.End(entry.Text, start, contextWindow)]
+		hits = append(hits, RefHit{
+			Hit:  Hit{Ref: entry.Ref, Kind: entry.Kind, Snippet: strings.TrimSpace(snippet)},
+			Line: line, Offset: offset,
+		})
+	}
+	return hits, nil
+}

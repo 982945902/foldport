@@ -88,11 +88,9 @@ func (s *Store) Search(ctx context.Context, session, query string, limit int) ([
 // messages without spending a result slot on the question it just archived.
 func (s *Store) SearchOmitting(ctx context.Context, session, query string, limit int, omit []string) ([]Hit, error) {
 	terms := strings.Fields(query)
-	// A single quoted phrase requests a literal match, including punctuation and spaces.
-	trimmed := strings.TrimSpace(query)
-	exact := len(trimmed) > 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' && !strings.Contains(trimmed[1:len(trimmed)-1], `"`)
+	phrase, exact := searchPhrase(query)
 	if exact {
-		terms = []string{trimmed[1 : len(trimmed)-1]}
+		terms = []string{phrase}
 	}
 	if len(terms) == 0 || len(terms) > 32 {
 		return nil, errors.New("archive search requires 1 to 32 terms")

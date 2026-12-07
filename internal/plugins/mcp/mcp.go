@@ -157,7 +157,12 @@ func (s server) dispatch(r *http.Request, req rpcRequest) (any, *rpcError) {
 		}
 		content := []map[string]string{{"type": "text", "text": text}}
 		if err == nil && t.Target == "archive.search.tool" && text == "[]" {
-			content = append(content, map[string]string{"type": "text", "text": "No matching original or summary found in this conversation."})
+			var scope struct{ Ref string }
+			notice := "No matching original or summary found in this conversation."
+			if json.Unmarshal(p.Args, &scope) == nil && scope.Ref != "" {
+				notice = "No match found in the specified archive entry."
+			}
+			content = append(content, map[string]string{"type": "text", "text": notice})
 		}
 		return map[string]any{"content": content, "isError": err != nil}, nil
 	default:
