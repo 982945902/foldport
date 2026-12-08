@@ -118,6 +118,7 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
     for (const review of [left, right, next]) assert.ok(!review.body.tools.some(tool => tool.name === checkpoint.name));
     assert.equal(main.owner, 'parent-session');
     assert.equal(main.profile, 'primary');
+    assert.equal(main.headers.get('x-foldport-request-kind'), 'main');
     assert.equal(main.headers.get('x-foldport-history-budget-tokens'), null);
     assert.equal(main.headers.get('x-foldport-omp-lineage'), 'parent-tip');
     assert.equal('prompt_cache_key' in main.body, false);
@@ -156,6 +157,9 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
     for (const response of [left, right, next]) {
       assert.match(response.owner, /^omp-advisor-[a-f0-9]{64}$/);
       assert.equal(response.profile, 'advisor-only');
+      assert.equal(response.headers.get('x-foldport-request-kind'), 'advisor');
+      assert.equal(response.headers.get('x-session-id'), response.owner);
+      assert.equal(response.headers.get('session_id'), response.owner);
       assert.equal(response.headers.get('x-foldport-history-budget-tokens'), '24000');
       assert.equal(response.headers.get('x-foldport-context-tokens'), String(model.contextWindow));
       assert.equal(response.headers.get('x-foldport-omp-tip'), null);
@@ -197,17 +201,36 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
       send('ephemeral-other', firstTools, undefined, false, { ...sideOptions, sessionId: 'sdk-session:side:other' }),
     ]);
     const sideIdentity = side.headers.get('session_id');
-    assert.match(sideIdentity, /^omp-side-[a-f0-9]{48}$/);
+    assert.match(sideIdentity, /^omp-side-other-[a-f0-9]{48}$/);
     assert.equal(sideReplay.headers.get('session_id'), sideIdentity);
     assert.notEqual(otherSide.headers.get('session_id'), sideIdentity);
     for (const auxiliary of [side, sideReplay, otherSide]) {
       assert.equal(auxiliary.headers.get('x-session-id'), auxiliary.headers.get('session_id'));
       assert.equal(auxiliary.headers.get('x-foldport-stateless'), '1');
       assert.equal(auxiliary.owner, null);
+      assert.equal(auxiliary.headers.get('x-foldport-parent-session'), 'parent-session');
       assert.equal(auxiliary.body.biliJevHostSession, undefined);
       assert.equal(auxiliary.body.prompt_cache_key, auxiliary.headers.get('session_id'));
       assert.ok(!auxiliary.body.tools?.some(tool => tool.name === 'foldport_retrieve'));
     }
+
+    for (const [tag, purpose] of [['composer-prediction', 'composer-prediction'], ['recap', 'recap'],
+      ['progress-check', 'task-completion-probe']]) {
+      const tail = [{ role: 'user', attribution: 'agent', content: `<${tag}>\nOMP side prompt\n</${tag}>`, timestamp: 3 }];
+      // The explicit side identity takes precedence even when a wrapper passes a transform hook.
+      const tagged = await send(purpose, firstTools, undefined, true, sideOptions, tail);
+      assert.match(tagged.headers.get('session_id'), new RegExp(`^omp-side-${purpose}-[a-f0-9]{48}$`));
+      assert.equal(tagged.owner, null);
+      assert.equal(tagged.headers.get('x-foldport-parent-session'), 'parent-session');
+      const mainTurn = await send(`${purpose}-main`, mainTools, undefined, true, {}, tail);
+      assert.equal(mainTurn.owner, 'parent-session');
+      assert.equal(mainTurn.headers.get('x-foldport-request-kind'), 'main');
+    }
+    const legacy = await send('legacy-recap', firstTools, undefined, false, {
+      onPayload: payload => providerHook({ payload }, ctx),
+    }, [{ role: 'user', content: '<recap>\nOMP side prompt\n</recap>', timestamp: 3 }]);
+    assert.equal(legacy.owner, null);
+    assert.match(legacy.headers.get('session_id'), /^omp-side-recap-[a-f0-9]{48}$/);
 
     const retrieve = firstTools.find(tool => tool.name === 'foldport_retrieve');
     const args = { ref: 'fp_AAAAAAAAAAAAAAAAAAAAAA' };

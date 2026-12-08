@@ -4,9 +4,13 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 	"time"
+
+	"foldport/internal/ompwire"
 )
 
 type magpieRecord struct {
@@ -26,10 +30,14 @@ type magpieRecord struct {
 }
 
 type magpieData struct {
-	main      TrafficStats
-	side      TrafficStats
-	aux       TrafficStats
-	bySession map[string][]magpieReq
+	main                     TrafficStats
+	side                     TrafficStats
+	sideByPurpose            map[string]TrafficStats
+	trackedSide              TrafficStats
+	advisor                  TrafficStats
+	aux                      TrafficStats
+	upstreamCacheDiscountUSD float64
+	bySession                map[string][]magpieReq
 }
 
 func collectMagpieUsage(path string, since, until time.Time) (*magpieData, bool, error) {
@@ -46,7 +54,8 @@ func collectMagpieUsage(path string, since, until time.Time) (*magpieData, bool,
 	defer f.Close()
 
 	out := &magpieData{
-		bySession: make(map[string][]magpieReq),
+		sideByPurpose: make(map[string]TrafficStats),
+		bySession:     make(map[string][]magpieReq),
 	}
 	// Quick ASCII date prefix filter avoids unmarshaling weeks of older lines.
 	minDate := since.Add(-24 * time.Hour).Format("2006-01-02")
@@ -87,9 +96,11 @@ func collectMagpieUsage(path string, since, until time.Time) (*magpieData, bool,
 		isIncremental := ws && rec.PlainBytes > 0 && rec.UpBytes > 0 && rec.UpBytes*2 < rec.PlainBytes
 		isFull := !isIncremental
 
-		switch classifyMagpieChannel(rec) {
+		channel, purpose := classifyMagpieChannel(rec)
+		switch channel {
 		case "main":
 			addTraffic(&out.main, rec, model, isIncremental, isFull)
+			out.upstreamCacheDiscountUSD += estimateUncachedDeltaUSD(model, rec.CacheRead)
 			out.bySession[rec.Session] = append(out.bySession[rec.Session], magpieReq{
 				at:           ts,
 				session:      rec.Session,
@@ -104,42 +115,67 @@ func collectMagpieUsage(path string, since, until time.Time) (*magpieData, bool,
 				isFullResend: isFull,
 			})
 		case "side":
-			addTraffic(&out.side, rec, model, isIncremental, isFull)
+			side := out.sideByPurpose[purpose]
+			addTraffic(&side, rec, model, isIncremental, isFull)
+			out.sideByPurpose[purpose] = side
+		case "advisor":
+			addTraffic(&out.advisor, rec, model, isIncremental, isFull)
+			out.upstreamCacheDiscountUSD += estimateUncachedDeltaUSD(model, rec.CacheRead)
 		case "aux":
 			addTraffic(&out.aux, rec, model, isIncremental, isFull)
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return out, true, err
+	for _, purpose := range slices.Sorted(maps.Keys(out.sideByPurpose)) {
+		side := out.sideByPurpose[purpose]
+		finalizeTraffic(&side)
+		out.sideByPurpose[purpose] = side
+		mergeTraffic(&out.side, side)
+		if !acceptedSidePurpose(purpose) {
+			mergeTraffic(&out.trackedSide, side)
+		}
 	}
 	finalizeTraffic(&out.main)
 	finalizeTraffic(&out.side)
+	finalizeTraffic(&out.trackedSide)
+	finalizeTraffic(&out.advisor)
 	finalizeTraffic(&out.aux)
-	return out, true, nil
+	return out, true, scanner.Err()
 }
 
-func classifyMagpieChannel(rec magpieRecord) string {
-	reqLower := strings.ToLower(rec.Req)
-	if rec.Agent == "Go-http-client" {
-		if strings.Contains(reqLower, "foldport") || strings.Contains(reqLower, "jev") {
-			return "aux"
+func classifyMagpieChannel(rec magpieRecord) (channel, purpose string) {
+	switch rec.Agent {
+	case "omp":
+		if purpose := ompwire.SidePurpose(rec.Session); purpose != "" {
+			return "side", purpose
 		}
-		return ""
-	}
-	if rec.Agent == "omp" {
-		if strings.HasPrefix(rec.Session, "omp-side") {
-			return "side"
+		if strings.HasPrefix(rec.Session, "omp-advisor-") {
+			return "advisor", ""
 		}
 		if rec.Session != "" {
-			return "main"
+			return "main", ""
 		}
-		// OMP side/background requests without session on auxiliary models.
-		if strings.Contains(reqLower, "jev") || strings.Contains(reqLower, "foldport") {
-			return "aux"
-		}
-		return "side"
+	case "Go-http-client":
+	default:
+		return "", ""
 	}
-	return ""
+	reqLower := strings.ToLower(rec.Req)
+	if strings.Contains(reqLower, "foldport") || strings.Contains(reqLower, "jev") {
+		return "aux", ""
+	}
+	if rec.Agent == "omp" {
+		// Older OMP background requests can arrive without a routing identity.
+		return "side", "unknown"
+	}
+	return "", ""
+}
+
+func acceptedSidePurpose(purpose string) bool {
+	switch purpose {
+	case "composer-prediction", "recap", "task-completion-probe":
+		return true
+	default:
+		return false
+	}
 }
 
 func addTraffic(s *TrafficStats, rec magpieRecord, model string, isIncremental, isFull bool) {
@@ -157,6 +193,17 @@ func addTraffic(s *TrafficStats, rec magpieRecord, model string, isIncremental, 
 	s.CachedTokens += rec.CacheRead
 	s.OutputTokens += rec.Out
 	s.EstimatedUSD += estimateCostUSD(model, rec.In, rec.CacheRead, rec.Out)
+}
+
+func mergeTraffic(s *TrafficStats, from TrafficStats) {
+	s.Requests += from.Requests
+	s.FullResends += from.FullResends
+	s.IncrementalWS += from.IncrementalWS
+	s.ZeroCache += from.ZeroCache
+	s.UncachedTokens += from.UncachedTokens
+	s.CachedTokens += from.CachedTokens
+	s.OutputTokens += from.OutputTokens
+	s.EstimatedUSD += from.EstimatedUSD
 }
 
 func finalizeTraffic(s *TrafficStats) {

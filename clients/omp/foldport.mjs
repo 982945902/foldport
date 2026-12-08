@@ -24,6 +24,18 @@ const advisorToolNames = new Set([
 ]);
 const extensionPath = fileURLToPath(import.meta.url);
 
+// OMP's provider options carry an ephemeral session ID but omit its usage purpose.
+function sidePromptPurpose(messages) {
+  const last = messages.at(-1);
+  if (last?.role !== 'user') return;
+  const text = typeof last.content === 'string' ? last.content : last.content?.[0]?.text;
+  if (typeof text !== 'string') return;
+  for (const [tag, purpose] of [['composer-prediction', 'composer-prediction'], ['recap', 'recap'],
+    ['progress-check', 'task-completion-probe']]) {
+    if (text.startsWith(`<${tag}>\n`) && text.trimEnd().endsWith(`</${tag}>`)) return purpose;
+  }
+}
+
 // OMP joins an upgraded extension before suspending the preceding one. During
 // that session_start its catalog still includes the preceding release's tools.
 function ownedTool(info) {
@@ -297,7 +309,10 @@ export function registerFoldport(pi, {
         registered, selection, advisor: true };
       return filterTools(payload, registered, selection);
     }
-    if (binding.sideSession) return filterTools(payload, registered);
+    if (binding.sideSession) {
+      binding.sideParent = sessionId(ctx);
+      return filterTools(payload, registered);
+    }
     const id = sessionId(ctx);
     const selected = selection?.owner === id ? selection : undefined;
     const turn = summaryTurn;
@@ -322,16 +337,19 @@ export function registerFoldport(pi, {
         throw new Error('Foldport provider endpoint mismatch');
       }
       const wireModel = buildModel({ ...model, api: 'openai-responses', compat: model.compatConfig });
-      // The OMP agent loop passes its transform hook through to the stream.
-      // Side requests omit it. Cache refreshes reuse that same context object.
-      const main = typeof options.transformContext === 'function' && !options.prewarm &&
+      const childIdentity = options.parentSessionId && options.sessionId && options.sessionId !== options.parentSessionId;
+      const ephemeral = childIdentity && options.sessionId.startsWith(`${options.parentSessionId}:side:`);
+      // Ordinary agent turns, including subagents, carry the transform hook.
+      // Cache refreshes reuse the same context object.
+      const main = !ephemeral && typeof options.transformContext === 'function' && !options.prewarm &&
         !(options.maxTokens === 1 && dispatched.has(context));
       if (main) dispatched.add(context);
-      // Magpie's continuation can also follow a shared cache key, so isolate both identities.
-      const sideSession = !main && options.parentSessionId && options.sessionId && options.sessionId !== options.parentSessionId
-        ? `omp-side-${createHash('sha256').update(options.sessionId).digest('hex').slice(0, 48)}`
+      const purpose = !main && sidePromptPurpose(context.messages);
+      // An isolated routing identity also prevents Magpie from following the main cache key.
+      const sideSession = !main && (childIdentity || purpose)
+        ? `omp-side-${purpose || 'other'}-${createHash('sha256').update(childIdentity ? options.sessionId : randomUUID()).digest('hex').slice(0, 48)}`
         : undefined;
-      const binding = { model, main, sideSession };
+      const binding = { model, main, sideSession, sideParent: options.parentSessionId ?? options.sessionId };
       const omp = main ? prepareOMPContext(context) : undefined;
       return streamSimple(wireModel, omp?.context ?? context, {
         ...options,
@@ -380,9 +398,19 @@ export function registerFoldport(pi, {
           }
           const owner = binding.owner;
           const headers = headersFor(owner?.id, init.headers, owner?.profile);
+          headers.delete('X-Foldport-Request-Kind');
+          headers.delete('X-Foldport-Parent-Session');
           if (!owner && sideSession) {
             headers.set('X-Session-Id', sideSession);
             headers.set('session_id', sideSession);
+            if (binding.sideParent) headers.set('X-Foldport-Parent-Session', binding.sideParent);
+          }
+          if (owner?.advisor) {
+            headers.set('X-Foldport-Request-Kind', 'advisor');
+            headers.set('X-Session-Id', owner.id);
+            headers.set('session_id', owner.id);
+          } else if (owner && binding.main) {
+            headers.set('X-Foldport-Request-Kind', 'main');
           }
           const branch = owner?.branch;
           headers.delete('X-Foldport-Omp-Tip');

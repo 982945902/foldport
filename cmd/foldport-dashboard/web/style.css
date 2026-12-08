@@ -1544,39 +1544,40 @@ table { inline-size: 100%; border-collapse: separate; border-spacing: 0; text-al
   margin-block-start: .65rem;
 }
 
-.eval-table {
+:is(.eval-table, .usage-table) {
   width: 100%;
   border-collapse: separate;
   border-spacing: 0;
   font-size: .82rem;
 }
 
-.eval-table thead {
+:is(.eval-table, .usage-table) thead {
   position: sticky;
   inset-block-start: 0;
   z-index: 1;
   background: var(--soft);
 }
 
-.eval-table th,
-.eval-table td {
+:is(.eval-table, .usage-table) :is(th, td) {
   padding: .55rem .7rem;
   border-block-end: 1px solid var(--line);
   text-align: left;
   vertical-align: top;
 }
 
-.eval-table tbody th {
+:is(.eval-table, .usage-table) tbody th {
   font-weight: 560;
   white-space: nowrap;
   background: var(--surface);
 }
 
-.eval-table .numeric {
+:is(.eval-table, .usage-table) .numeric {
   text-align: right;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+
+.usage-table th, .usage-table time { white-space: nowrap; }
 
 .eval-cause-pill {
   display: inline-block;

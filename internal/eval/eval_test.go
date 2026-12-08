@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -88,9 +89,18 @@ func TestEvaluateEndToEndAttributionAndStore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 4. Seed Magpie usage.jsonl covering every major bust cause + omp-side + aux
+	// 4. Seed Magpie usage.jsonl covering bust attribution and every traffic category.
 	usagePath := filepath.Join(tmp, "usage.jsonl")
 	wsTrue := true
+	const sideHash = "0123456789abcdef0123456789abcdef0123456789abcdef"
+	advisorSession := "omp-advisor-" + strings.Repeat("a", 64)
+	ompTraffic := func(session string, uncached, cached int64) map[string]any {
+		return map[string]any{
+			"t": base.Add(40 * time.Minute).Format(time.RFC3339), "agent": "omp", "provider": "codex",
+			"req": "group/auto-gpt-6-2-sol", "served": "gpt-6.2-sol", "session": session,
+			"in": uncached, "cache_read": cached, "out": 30,
+		}
+	}
 	recs := []map[string]any{
 		// Warm baseline
 		{"t": base.Add(9 * time.Minute).Format(time.RFC3339), "agent": "omp", "provider": "codex", "req": "group/auto-gpt-6-2-sol", "served": "gpt-6.2-sol", "in": 2000, "out": 200, "cache_read": 350000, "up_bytes": 45000, "plain_bytes": 2400000, "ws": wsTrue, "session": "sess-alpha"},
@@ -114,10 +124,16 @@ func TestEvaluateEndToEndAttributionAndStore(t *testing.T) {
 		{"t": base.Add(34 * time.Minute).Format(time.RFC3339), "agent": "omp", "provider": "chatgpt-api", "req": "group/auto-gpt-6-2-sol", "served": "gpt-6.2-sol", "in": 86000, "out": 200, "cache_read": 0, "up_bytes": 610000, "plain_bytes": 610000, "ws": wsTrue, "session": "sess-alpha"},
 		// Cause 7: unknown_prefix_mutation (30s later, same provider, FULL resend, cr=0)
 		{"t": base.Add(34*time.Minute + 30*time.Second).Format(time.RFC3339), "agent": "omp", "provider": "chatgpt-api", "req": "group/auto-gpt-6-2-sol", "served": "gpt-6.2-sol", "in": 87000, "out": 200, "cache_read": 0, "up_bytes": 620000, "plain_bytes": 620000, "ws": wsTrue, "session": "sess-alpha"},
-		// omp-side request (large uncached spend)
-		{"t": base.Add(40 * time.Minute).Format(time.RFC3339), "agent": "omp", "provider": "codex", "req": "group/auto-gpt-6-2-sol", "served": "gpt-6.2-sol", "in": 250000, "out": 30, "cache_read": 0, "up_bytes": 1800000, "plain_bytes": 1800000, "ws": wsTrue, "session": "omp-side-123"},
+		ompTraffic("omp-side-"+sideHash, 250000, 0),
+		ompTraffic("omp-side-composer-prediction-"+sideHash, 900000, 900000),
+		ompTraffic("omp-side-recap-"+sideHash, 900000, 0),
+		ompTraffic("omp-side-task-completion-probe-"+sideHash, 900000, 0),
+		ompTraffic("omp-side-other-"+sideHash, 600000, 140000),
+		ompTraffic("", 10000, 0),
+		ompTraffic(advisorSession, 900000, 250000),
 		// Foldport aux call
 		{"t": base.Add(41 * time.Minute).Format(time.RFC3339), "agent": "Go-http-client", "provider": "dongcc", "req": "group/foldport-summary", "served": "OxygenLLM-4B", "in": 4000, "out": 400, "cache_read": 0, "up_bytes": 12000, "plain_bytes": 12000, "session": ""},
+		{"t": base.Add(41 * time.Minute).Format(time.RFC3339), "agent": "omp", "provider": "dongcc", "req": "group/jev", "served": "OxygenLLM-4B", "in": 3000, "out": 200},
 	}
 	var usageBuf strings.Builder
 	for _, r := range recs {
@@ -170,12 +186,15 @@ func TestEvaluateEndToEndAttributionAndStore(t *testing.T) {
 	if report.ROI.WindowROIDataAvailable {
 		t.Fatalf("expected WindowROIDataAvailable=false without same-window Foldport attributable delta")
 	}
-	if report.ROI.UpstreamCacheDiscountUSD <= 0 {
-		t.Fatalf("expected positive UpstreamCacheDiscountUSD from Magpie cached reads, got %.4f", report.ROI.UpstreamCacheDiscountUSD)
+	if math.Abs(report.ROI.UpstreamCacheDiscountUSD-3.0390048) > 1e-9 {
+		t.Fatalf("expected upstream cache discount from main and Advisor reads, got %.6f", report.ROI.UpstreamCacheDiscountUSD)
 	}
 	for _, s := range report.Sessions {
 		if s.Session == "sess-stale" {
 			t.Fatalf("stale out-of-window session should not appear in report.Sessions")
+		}
+		if s.Session == advisorSession {
+			t.Fatalf("Advisor should not appear as a main session: %+v", s)
 		}
 	}
 
@@ -195,10 +214,63 @@ func TestEvaluateEndToEndAttributionAndStore(t *testing.T) {
 		}
 	}
 
-	if report.ROI.Side.Requests != 1 || report.ROI.Side.UncachedTokens != 250000 {
-		t.Errorf("unexpected side traffic: %+v", report.ROI.Side)
+	roi := report.ROI
+	if roi.Main.Requests != 11 || roi.Main.UncachedTokens != 1520332 || report.Cache.TotalRequests != 11 {
+		t.Errorf("unexpected main traffic: %+v, cache requests=%d", roi.Main, report.Cache.TotalRequests)
 	}
-	if report.ROI.Aux.Requests != 1 {
+	if roi.Advisor.Requests != 1 || roi.Advisor.UncachedTokens != 900000 || roi.Advisor.CachedTokens != 250000 || roi.Advisor.EstimatedUSD <= 0 {
+		t.Errorf("unexpected Advisor traffic: %+v", roi.Advisor)
+	}
+	if roi.Side.Requests != 6 || roi.Side.UncachedTokens != 3560000 || roi.Side.CachedTokens != 1040000 {
+		t.Errorf("unexpected side traffic: %+v", roi.Side)
+	}
+	wantSide := map[string]struct {
+		requests int
+		uncached int64
+	}{
+		"composer-prediction":   {1, 900000},
+		"recap":                 {1, 900000},
+		"task-completion-probe": {1, 900000},
+		"other":                 {1, 600000},
+		"unknown":               {2, 260000},
+	}
+	if len(roi.SideByPurpose) != len(wantSide) {
+		t.Errorf("unexpected traffic purposes: %+v", roi.SideByPurpose)
+	}
+	var sideCost float64
+	for purpose, want := range wantSide {
+		got := roi.SideByPurpose[purpose]
+		if got.Requests != want.requests || got.UncachedTokens != want.uncached || got.EstimatedUSD <= 0 {
+			t.Errorf("unexpected %s traffic: %+v", purpose, got)
+		}
+		sideCost += got.EstimatedUSD
+	}
+	if math.Abs(roi.Side.EstimatedUSD-sideCost) > 1e-9 {
+		t.Errorf("side spend %f should include all purpose costs totaling %f", roi.Side.EstimatedUSD, sideCost)
+	}
+	tracked := roi.TrackedSide
+	if tracked == nil || tracked.Requests != 3 || tracked.UncachedTokens != 860000 || tracked.CachedTokens != 140000 || tracked.CacheHitRate != 0.14 {
+		t.Errorf("unexpected tracked side traffic: %+v", tracked)
+	} else if want := roi.SideByPurpose["other"].EstimatedUSD + roi.SideByPurpose["unknown"].EstimatedUSD; math.Abs(tracked.EstimatedUSD-want) > 1e-9 {
+		t.Errorf("tracked side spend %f should equal other and unknown costs totaling %f", tracked.EstimatedUSD, want)
+	}
+	if roi.SideToMainUncachedRatio != 3560000.0/1520332 || roi.TrackedSideToMainUncachedRatio != 860000.0/1520332 {
+		t.Errorf("unexpected overall and tracked ratios: %f and %f", roi.SideToMainUncachedRatio, roi.TrackedSideToMainUncachedRatio)
+	}
+	var sideAlert Alert
+	for _, alert := range report.Health.Alerts {
+		if alert.Code == "OMP_SIDE_SPEND_HIGH" {
+			sideAlert = alert
+		}
+	}
+	if sideAlert.Severity != "medium" || !strings.Contains(sideAlert.Title, "0.57x") || !strings.Contains(sideAlert.Detail, "860,000") {
+		t.Errorf("side alert should use tracked traffic: %+v", sideAlert)
+	}
+	// The cache, unknown bust, and checkpoint penalties total 49 points before tracked spend.
+	if report.Health.Score != 48 {
+		t.Errorf("expected tracked side spend to reduce the health score to 48, got %d", report.Health.Score)
+	}
+	if roi.Aux.Requests != 2 || roi.Aux.UncachedTokens != 7000 {
 		t.Errorf("unexpected aux traffic: %+v", report.ROI.Aux)
 	}
 	if report.Fidelity.EvalTrimmedCount != 1 || report.Fidelity.EvalLegacyCount != 1 || report.Fidelity.JevFullPinnedCount != 1 {
@@ -213,8 +285,10 @@ func TestEvaluateEndToEndAttributionAndStore(t *testing.T) {
 
 	// Verify Markdown rendering contains key sections
 	md := RenderMarkdown(report)
-	if !strings.Contains(md, "offer_notice_budget_flush") || !strings.Contains(md, "omp-side") {
-		t.Errorf("markdown missing expected diagnostics:\n%s", md)
+	for _, want := range []string{"offer_notice_budget_flush", "omp-side（合计）", "输入预测（已接受）", "会话回顾（已接受）", "任务完成探测（已接受）", "| 其他 |", "用途未知", "计入评分的侧通道", "| Advisor |"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("markdown missing %q:\n%s", want, md)
+		}
 	}
 
 	// Verify Store persistence (snapshots + eval_runs)
@@ -234,6 +308,9 @@ func TestEvaluateEndToEndAttributionAndStore(t *testing.T) {
 	}
 	if loaded.Cache.BustCount != report.Cache.BustCount || loaded.Health.Score != report.Health.Score {
 		t.Errorf("loaded snapshot mismatch: got %+v vs %+v", loaded.Health, report.Health)
+	}
+	if loaded.ROI.TrackedSide == nil || loaded.ROI.TrackedSide.Requests != 3 || loaded.ROI.SideByPurpose["unknown"].Requests != 2 || loaded.ROI.Advisor.Requests != 1 {
+		t.Errorf("stored snapshot lost classified traffic: %+v", loaded.ROI)
 	}
 
 	runID, err := store.RecordRun(context.Background(), EvalRun{
@@ -317,8 +394,9 @@ func TestEvaluateMagpieOnlyDoesNotAttributeCacheDiscountToFoldportROI(t *testing
 	tmp := t.TempDir()
 	now := time.Date(2026, 12, 7, 13, 0, 0, 0, time.UTC)
 	usagePath := filepath.Join(tmp, "magpie-only.jsonl")
-	line := `{"t":"2026-12-07T12:40:46Z","agent":"omp","provider":"codex","req":"group/auto-gpt-6-2-sol","served":"gpt-6.2-sol","in":2000,"out":200,"cache_read":350000,"session":"ordinary-cache-fixture","status":200,"ep":"/v1/responses"}` + "\n"
-	if err := os.WriteFile(usagePath, []byte(line), 0o644); err != nil {
+	lines := `{"t":"2026-12-07T12:40:46Z","agent":"omp","provider":"codex","req":"group/auto-gpt-6-2-sol","served":"gpt-6.2-sol","in":2000,"out":200,"cache_read":350000,"session":"ordinary-cache-fixture","status":200,"ep":"/v1/responses"}` + "\n" +
+		`{"t":"2026-12-07T12:41:00Z","agent":"omp","provider":"codex","req":"group/auto-gpt-6-2-sol","in":500000,"session":"omp-side-recap-0123456789abcdef0123456789abcdef0123456789abcdef"}` + "\n"
+	if err := os.WriteFile(usagePath, []byte(lines), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -340,9 +418,30 @@ func TestEvaluateMagpieOnlyDoesNotAttributeCacheDiscountToFoldportROI(t *testing
 	if rep.ROI.WindowROIDataAvailable || rep.ROI.NetROIUSD != 0 {
 		t.Fatalf("ordinary Magpie cache hit must NOT set WindowROIDataAvailable=true or NetROIUSD=$0.63: %+v", rep.ROI)
 	}
+	if rep.ROI.SideToMainUncachedRatio != 250 || rep.ROI.TrackedSideToMainUncachedRatio != 0 || rep.ROI.TrackedSide == nil || rep.ROI.TrackedSide.Requests != 0 {
+		t.Errorf("accepted-only traffic should remain visible and carry no tracked spend: %+v", rep.ROI)
+	}
+	if rep.Health.Score != 100 || len(rep.Health.Alerts) != 0 {
+		t.Errorf("accepted-only traffic should carry no health penalty or alert: %+v", rep.Health)
+	}
 	md := RenderMarkdown(rep)
 	if !strings.Contains(md, "Upstream Cache Discount") || !strings.Contains(md, "Foldport Window Net ROI**: **数据不足**") {
 		t.Errorf("markdown should separate upstream discount and mark Foldport Window Net ROI insufficient:\n%s", md)
+	}
+}
+
+func TestRenderMarkdownLegacySideTraffic(t *testing.T) {
+	var report Report
+	const legacy = `{"roi":{"side":{"requests":2,"estimatedUSD":1.25},"sideToMainUncachedRatio":0.65}}`
+	if err := json.Unmarshal([]byte(legacy), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.ROI.TrackedSide != nil || report.ROI.SideToMainUncachedRatio != 0.65 {
+		t.Fatalf("legacy traffic should preserve its overall ratio: %+v", report.ROI)
+	}
+	md := RenderMarkdown(&report)
+	if !strings.Contains(md, "| omp-side（合计） | 2 | 0 | 0 | 0 | 0 | 0.0% | $1.25 |") || strings.Contains(md, "计入评分的侧通道") {
+		t.Errorf("legacy report should display the historical side total:\n%s", md)
 	}
 }
 

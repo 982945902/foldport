@@ -56,10 +56,37 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 	})
 }
 
+func (h *handler) serveStateless(w http.ResponseWriter, r *http.Request) {
+	parent := r.Header.Get("X-Foldport-Parent-Session")
+	purpose := ompwire.SidePurpose(r.Header.Get("X-Session-Id"))
+	if h.metrics == nil || !ompwire.ValidEntryID(parent) || purpose == "" {
+		h.route.Relay.ServeHTTP(w, r)
+		return
+	}
+	at := time.Now().UTC()
+	ctx, completion := promptstats.WithCompletion(r.Context(), nil)
+	defer func() {
+		var input, cached *int64
+		if completion.Successful() {
+			input, cached = completion.ProviderUsage()
+		}
+		storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		if err := h.metrics.RecordSide(storeCtx, parent, purpose, at, input, cached); err != nil {
+			log.Printf("record OMP side metrics (%s): %v", purpose, err)
+		}
+	}()
+	h.route.Relay.ServeHTTP(w, r.WithContext(ctx))
+}
+
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	stateless := r.Header.Get("X-Foldport-Stateless") == "1"
 	if (stateless || h.route.Workflow == "") && !ompwire.Native(r.Header) {
-		h.route.Relay.ServeHTTP(w, r)
+		if stateless {
+			h.serveStateless(w, r)
+		} else {
+			h.route.Relay.ServeHTTP(w, r)
+		}
 		return
 	}
 	body, ok := readRequest(w, r, h.maxBodyBytes)
@@ -152,6 +179,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	snapshot, folds := snapshotPrompt(original, body, window, trace, captureFolds)
+	switch kind := r.Header.Get("X-Foldport-Request-Kind"); kind {
+	case "main", "advisor":
+		snapshot.RequestKind = kind
+	}
 	trace.Finish()
 	var onSuccess func()
 	if captureFolds {

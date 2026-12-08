@@ -3,6 +3,7 @@ package eval
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -32,6 +33,9 @@ func Evaluate(ctx context.Context, cfg Config) (*Report, error) {
 		WindowSeconds: int64(window.Seconds()),
 		Since:         since,
 		Until:         now,
+		ROI: ROIMetrics{
+			TrackedSide: &TrafficStats{},
+		},
 		Cache: CacheMetrics{
 			BustByCause: make(map[string]CauseSummary),
 			Busts:       []CacheBust{},
@@ -187,10 +191,14 @@ func Evaluate(ctx context.Context, cfg Config) (*Report, error) {
 	if magpie != nil {
 		report.ROI.Main = magpie.main
 		report.ROI.Side = magpie.side
+		report.ROI.SideByPurpose = magpie.sideByPurpose
+		report.ROI.Advisor = magpie.advisor
+		*report.ROI.TrackedSide = magpie.trackedSide
 		report.ROI.Aux = magpie.aux
-		report.ROI.UpstreamTrafficAvailable = magpie.main.Requests > 0 || magpie.side.Requests > 0 || magpie.aux.Requests > 0
+		report.ROI.UpstreamTrafficAvailable = magpie.main.Requests > 0 || magpie.side.Requests > 0 || magpie.advisor.Requests > 0 || magpie.aux.Requests > 0
 		if magpie.main.UncachedTokens > 0 {
 			report.ROI.SideToMainUncachedRatio = float64(magpie.side.UncachedTokens) / float64(magpie.main.UncachedTokens)
+			report.ROI.TrackedSideToMainUncachedRatio = float64(magpie.trackedSide.UncachedTokens) / float64(magpie.main.UncachedTokens)
 		}
 
 		report.Cache.HitRate = magpie.main.CacheHitRate
@@ -223,8 +231,7 @@ func Evaluate(ctx context.Context, cfg Config) (*Report, error) {
 		report.ROI.CacheBustWasteTokens = totalWasteTokens
 		report.ROI.CacheBustWasteUSD = totalWasteUSD
 
-		// Window-scoped upstream prompt-cache read discount (kept separate from Foldport-attributable net ROI).
-		upstreamDiscountUSD := 0.0
+		report.ROI.UpstreamCacheDiscountUSD = magpie.upstreamCacheDiscountUSD
 		for id, reqs := range magpie.bySession {
 			sm := ensureSession(id)
 			for _, r := range reqs {
@@ -238,7 +245,6 @@ func Evaluate(ctx context.Context, cfg Config) (*Report, error) {
 				sm.UncachedTokens += r.uncachedIn
 				sm.CachedTokens += r.cachedRead
 				sm.EstimatedUSD += estimateCostUSD(r.model, r.uncachedIn, r.cachedRead, r.output)
-				upstreamDiscountUSD += estimateUncachedDeltaUSD(r.model, r.cachedRead)
 				if r.model != "" {
 					sm.Model = r.model
 				}
@@ -248,7 +254,6 @@ func Evaluate(ctx context.Context, cfg Config) (*Report, error) {
 				sm.CacheHitRate = float64(sm.CachedTokens) / float64(tot)
 			}
 		}
-		report.ROI.UpstreamCacheDiscountUSD = upstreamDiscountUSD
 		// Foldport-attributable window net ROI requires same-window Foldport savings delta or
 		// control comparison; ordinary upstream cache discount alone must not be attributed to Foldport.
 		report.ROI.WindowROIDataAvailable = false
@@ -359,7 +364,7 @@ func buildTimeBuckets(since, until time.Time, window time.Duration, bySession ma
 
 func scoreAndAlert(r *Report) {
 	hasAnySource := r.Sources.FoldportMetrics || r.Sources.FoldportArchive || r.Sources.FoldportLog || r.Sources.MagpieUsage || r.Sources.OMPSessions
-	hasAnyObservation := r.ROI.Main.Requests > 0 || r.ROI.Side.Requests > 0 || r.ROI.Aux.Requests > 0 ||
+	hasAnyObservation := r.ROI.UpstreamTrafficAvailable ||
 		r.Policy.ActiveSummaries > 0 || r.Policy.OffersIssuedCount > 0 || r.Policy.HistorySummaryCalls > 0 ||
 		r.Fidelity.JevTrimmedCount > 0 || r.Fidelity.RetrieveCalls > 0 || r.Fidelity.SearchCalls > 0 ||
 		len(r.Sessions) > 0
@@ -420,17 +425,19 @@ func scoreAndAlert(r *Report) {
 	}
 
 	// 3. omp-side spend discipline (up to -15 pts)
-	if r.Sources.MagpieUsage && r.ROI.Side.Requests > 0 && r.ROI.SideToMainUncachedRatio >= 0.50 {
-		score -= min(15.0, r.ROI.SideToMainUncachedRatio*6.0)
+	trackedSide := r.ROI.TrackedSide
+	trackedRatio := r.ROI.TrackedSideToMainUncachedRatio
+	if r.Sources.MagpieUsage && trackedSide != nil && trackedSide.Requests > 0 && trackedRatio >= 0.50 {
+		score -= min(15.0, trackedRatio*6.0)
 		sev := "medium"
-		if r.ROI.SideToMainUncachedRatio >= 1.0 {
+		if trackedRatio >= 1.0 {
 			sev = "high"
 		}
 		r.Health.Alerts = append(r.Health.Alerts, Alert{
 			Severity: sev,
 			Code:     "OMP_SIDE_SPEND_HIGH",
-			Title:    fmt.Sprintf("omp-side 未缓存消耗是主会话的 %.2fx", r.ROI.SideToMainUncachedRatio),
-			Detail:   fmt.Sprintf("共 %d 次孤立侧请求（缓存命中 %.1f%%），消耗 %s uncached tokens（约 $%.2f）。", r.ROI.Side.Requests, r.ROI.Side.CacheHitRate*100, formatInt64(r.ROI.Side.UncachedTokens), r.ROI.Side.EstimatedUSD),
+			Title:    fmt.Sprintf("计入评分的 omp-side 未缓存消耗是主会话的 %.2fx", trackedRatio),
+			Detail:   fmt.Sprintf("共 %d 次侧请求（缓存命中 %.1f%%），消耗 %s uncached tokens（约 $%.2f）。", trackedSide.Requests, trackedSide.CacheHitRate*100, formatInt64(trackedSide.UncachedTokens), trackedSide.EstimatedUSD),
 		})
 	}
 
@@ -513,11 +520,25 @@ func RenderMarkdown(r *Report) string {
 	fmt.Fprintf(&b, "| Channel | Requests | FULL | ZeroCR | Uncached In | Cache Read | Hit Rate | Est. USD |\n")
 	fmt.Fprintf(&b, "|---|---:|---:|---:|---:|---:|---:|---:|\n")
 	writeTrafficRow(&b, "Main Sessions", r.ROI.Main)
-	writeTrafficRow(&b, "omp-side", r.ROI.Side)
+	writeTrafficRow(&b, "omp-side（合计）", r.ROI.Side)
+	for _, purpose := range slices.Sorted(maps.Keys(r.ROI.SideByPurpose)) {
+		label := sidePurposeLabel(purpose)
+		if acceptedSidePurpose(purpose) {
+			label += "（已接受）"
+		}
+		writeTrafficRow(&b, label, r.ROI.SideByPurpose[purpose])
+	}
+	if r.ROI.TrackedSide != nil {
+		writeTrafficRow(&b, "计入评分的侧通道", *r.ROI.TrackedSide)
+		writeTrafficRow(&b, "Advisor", r.ROI.Advisor)
+	}
 	writeTrafficRow(&b, "Foldport Aux", r.ROI.Aux)
 	if r.ROI.UpstreamTrafficAvailable {
 		fmt.Fprintf(&b, "\n- Upstream Cache Discount (window, non-Foldport-attributed): **$%.2f** | Cache Bust Waste: **$%.2f** (%s tok) | Aux Cost: **$%.2f**\n",
 			r.ROI.UpstreamCacheDiscountUSD, r.ROI.CacheBustWasteUSD, formatInt64(r.ROI.CacheBustWasteTokens), r.ROI.Aux.EstimatedUSD)
+		if r.ROI.TrackedSide != nil && r.ROI.Main.UncachedTokens > 0 {
+			fmt.Fprintf(&b, "- 计入评分的侧通道 / 主会话未缓存 Token **%.2fx**\n", r.ROI.TrackedSideToMainUncachedRatio)
+		}
 	}
 	if r.ROI.WindowROIDataAvailable {
 		fmt.Fprintf(&b, "- **Foldport Window Net ROI**: **$%.2f**\n", r.ROI.NetROIUSD)
@@ -563,6 +584,23 @@ func RenderMarkdown(r *Report) string {
 		r.Policy.ActiveSummaries, r.Policy.PendingFolds, r.Policy.OffersIssuedCount, r.Policy.SubmittedBatchesApplied,
 		r.Policy.HistorySummaryFailures, r.Policy.HistorySummaryCalls, r.Policy.HistorySummaryFailureRate*100)
 	return b.String()
+}
+
+func sidePurposeLabel(purpose string) string {
+	switch purpose {
+	case "composer-prediction":
+		return "输入预测"
+	case "recap":
+		return "会话回顾"
+	case "task-completion-probe":
+		return "任务完成探测"
+	case "other":
+		return "其他"
+	case "unknown":
+		return "用途未知"
+	default:
+		return purpose
+	}
 }
 
 func writeTrafficRow(b *strings.Builder, name string, t TrafficStats) {

@@ -265,7 +265,7 @@
               </dl>
               <p class="meta">首条记录的转发时间 <span id="context-first-at"></span></p>
               <h4>最近一次已完成的 Responses 请求</h4>
-              <p class="meta">转发于 <span id="context-at"></span> · 模型 <span id="context-model"></span></p>
+              <p class="meta"><span id="context-request-kind"></span> · 转发于 <span id="context-at"></span> · 模型 <span id="context-model"></span></p>
               <div id="window-gauge" class="window-gauge" hidden>
                 <div class="window-gauge-head">
                   <span class="window-gauge-label">上下文窗口占用</span>
@@ -290,6 +290,24 @@
                 <div id="context-bar" class="context-bar" aria-hidden="true"></div>
                 <dl id="context-parts" class="context-parts" aria-label="按类别统计的 Token 数和占比"></dl>
               </figure>
+            </div>
+            <div id="context-side" hidden>
+              <h4 id="context-side-title">侧通道分用途用量</h4>
+              <div class="table-scroll eval-table-wrap" role="region" tabindex="0" aria-labelledby="context-side-title">
+                <table class="usage-table" aria-labelledby="context-side-title">
+                  <thead>
+                    <tr>
+                      <th scope="col">用途</th>
+                      <th scope="col" class="numeric">请求次数</th>
+                      <th scope="col" class="numeric">已计量请求</th>
+                      <th scope="col" class="numeric">输入 Token</th>
+                      <th scope="col" class="numeric">缓存 Token</th>
+                      <th scope="col">最近记录</th>
+                    </tr>
+                  </thead>
+                  <tbody id="context-side-body"></tbody>
+                </table>
+              </div>
             </div>
           </section>
           <p id="archive-status" class="empty" role="status" hidden></p>
@@ -368,6 +386,34 @@
             <p id="eval-side-sub" class="meta eval-kpi-sub"></p>
           </div>
         </dl>
+
+        <section id="eval-request-usage" class="panel eval-panel" aria-labelledby="eval-request-usage-title" hidden>
+          <header class="panel-head">
+            <h2 id="eval-request-usage-title">OMP 请求用量</h2>
+          </header>
+          <div id="eval-side-purposes" hidden>
+            <h3 id="eval-side-purposes-title" class="eval-subhead">侧通道分用途用量</h3>
+            <div class="table-scroll eval-table-wrap" role="region" tabindex="0" aria-labelledby="eval-side-purposes-title">
+              <table class="usage-table" aria-labelledby="eval-side-purposes-title">
+                <thead>
+                  <tr>
+                    <th scope="col">用途</th>
+                    <th scope="col" class="numeric">请求</th>
+                    <th scope="col" class="numeric">未缓存 Token</th>
+                    <th scope="col" class="numeric">缓存 Token</th>
+                    <th scope="col" class="numeric">命中率</th>
+                    <th scope="col" class="numeric">估算费用</th>
+                  </tr>
+                </thead>
+                <tbody id="eval-side-purposes-body"></tbody>
+              </table>
+            </div>
+          </div>
+          <div id="eval-advisor" hidden>
+            <h3 class="eval-subhead">Advisor 用量</h3>
+            <p id="eval-advisor-usage" class="meta"></p>
+          </div>
+        </section>
 
         <div class="eval-grid">
           <section class="panel eval-panel" aria-labelledby="eval-trend-title">

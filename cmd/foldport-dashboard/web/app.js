@@ -8,6 +8,11 @@ const contextParts = [
   ['instructions', '指令'], ['tools', '工具定义'], ['dialogue', '对话'], ['toolResults', '工具结果'],
   ['summaries', '历史摘要'], ['pointers', '归档指针'], ['other', '其他'],
 ];
+const contextRequestKinds = new Map([['main', '主对话'], ['advisor', 'Advisor']]);
+const sidePurposeLabels = new Map([
+  ['composer-prediction', '输入框预测'], ['recap', '空闲小结'], ['task-completion-probe', '子代理进度探针'],
+  ['unknown', '用途未知'], ['other', '其他'],
+]);
 const pageSize = 18;
 const profileLabels = new Map([
   ['migrated', 'migrated · 模型调用 compress'], ['summary', 'summary · 后台自动摘要'],
@@ -496,26 +501,48 @@ function selectSession(key) {
   void loadDetail();
 }
 
-function renderContextTime(id, value) {
-  const date = value ? new Date(value) : null;
-  if (!date || Number.isNaN(date.valueOf())) {
-    text(id, '未记录');
-    return;
-  }
+function contextTime(value) {
+  if (!value || value === '0001-01-01T00:00:00Z') return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.valueOf())) return null;
   const stamp = element('time', contextDate.format(date));
   stamp.dateTime = value;
-  $(id).replaceChildren(stamp);
+  return stamp;
+}
+
+function renderContextSideRequests(requests) {
+  $('context-side').hidden = !requests.length;
+  $('context-side-body').replaceChildren(...requests.map(usage => {
+    const row = document.createElement('tr');
+    const purpose = element('th', sidePurposeLabels.get(usage.purpose) || usage.purpose);
+    purpose.scope = 'row';
+    const latest = element('td');
+    latest.append(contextTime(usage.latestAt) || '未记录');
+    row.append(
+      purpose,
+      element('td', contextTokens(usage.requests), 'numeric'),
+      element('td', contextTokens(usage.measuredRequests), 'numeric'),
+      element('td', contextTokens(usage.measuredRequests ? usage.inputTokens : null), 'numeric'),
+      element('td', contextTokens(usage.measuredRequests ? usage.cachedTokens : null), 'numeric'),
+      latest,
+    );
+    return row;
+  }));
 }
 
 function renderContext(context, message = '暂无已完成的 Responses 请求用量记录。') {
+  const at = contextTime(context?.at);
+  const sideRequests = context?.sideRequests || [];
+  renderContextSideRequests(sideRequests);
   text('context-empty', message);
-  $('context-empty').hidden = Boolean(context);
-  $('context-stats').hidden = !context;
-  if (!context) return;
+  $('context-empty').hidden = Boolean(at) || sideRequests.length > 0;
+  $('context-stats').hidden = !at;
+  if (!at) return;
   text('context-total-saved', contextTokens(context.totalSavedTokens, true));
   text('context-requests', contextTokens(context.requests));
-  renderContextTime('context-first-at', context.firstAt);
-  renderContextTime('context-at', context.at);
+  $('context-first-at').replaceChildren(contextTime(context.firstAt) || '未记录');
+  $('context-at').replaceChildren(at);
+  text('context-request-kind', contextRequestKinds.get(context.requestKind) || '类型未知');
   text('context-model', context.model || '未记录');
   text('context-input', contextTokens(context.inputTokens));
   text('context-sent', contextTokens(context.sentTokens));
@@ -945,10 +972,13 @@ function renderEval() {
   text('eval-bust-sub', hasUpstream ? `估算额外支出 ${evalUsd.format(r.roi.cacheBustWasteUSD)}` : '需接入同窗口缓存读指标');
 
   text('eval-side-spend', hasUpstream ? evalUsd.format(r.roi.side.estimatedUSD) : '数据不足');
-  text('eval-side-ratio', hasUpstream && r.roi.sideToMainUncachedRatio > 0 ? `${r.roi.sideToMainUncachedRatio.toFixed(2)}x 主会话` : '');
+  const sideRatio = r.roi.trackedSide ? (r.roi.trackedSideToMainUncachedRatio ?? 0) : r.roi.sideToMainUncachedRatio;
+  text('eval-side-ratio', hasUpstream && r.roi.main.uncachedTokens > 0 && Number.isFinite(sideRatio)
+    ? `评分用未缓存量 ${sideRatio.toFixed(2)}× 主会话` : '');
   text('eval-side-sub', hasUpstream
     ? `${numbers.format(r.roi.side.requests)} 次 · 命中 ${percentages.format(r.roi.side.cacheHitRate)} · 未缓存 ${formatCompactTokens(r.roi.side.uncachedTokens)}`
     : '缺少同窗口侧通道流量');
+  renderEvalRequestUsage(r.roi, hasUpstream);
 
   // Time Bucket Trend Chart
   const buckets = r.buckets || [];
@@ -1024,6 +1054,39 @@ function renderEval() {
   renderEvalBustsTable();
   renderEvalSessionsTable(r.sessions || []);
   renderEvalRunsTable(r.runs || []);
+}
+
+function renderEvalRequestUsage(roi, hasUpstream) {
+  const side = hasUpstream ? Object.entries(roi.sideByPurpose || {}) : [];
+  const advisor = hasUpstream && roi.advisor?.requests > 0 ? roi.advisor : null;
+  $('eval-request-usage').hidden = !side.length && !advisor;
+  $('eval-side-purposes').hidden = !side.length;
+  $('eval-advisor').hidden = !advisor;
+
+  $('eval-side-purposes-body').replaceChildren(...side.map(([key, usage]) => {
+    const row = document.createElement('tr');
+    const purpose = element('th', sidePurposeLabels.get(key) || key);
+    purpose.scope = 'row';
+    row.append(
+      purpose,
+      element('td', numbers.format(usage.requests), 'numeric'),
+      element('td', formatCompactTokens(usage.uncachedTokens), 'numeric'),
+      element('td', formatCompactTokens(usage.cachedTokens), 'numeric'),
+      element('td', percentages.format(usage.cacheHitRate), 'numeric'),
+      element('td', evalUsd.format(usage.estimatedUSD), 'numeric mono'),
+    );
+    return row;
+  }));
+
+  if (advisor) {
+    text('eval-advisor-usage', [
+      `${numbers.format(advisor.requests)} 次`,
+      `未缓存 ${formatCompactTokens(advisor.uncachedTokens)} Token`,
+      `缓存 ${formatCompactTokens(advisor.cachedTokens)} Token`,
+      `命中 ${percentages.format(advisor.cacheHitRate)}`,
+      `估算费用 ${evalUsd.format(advisor.estimatedUSD)}`,
+    ].join(' · '));
+  }
 }
 
 function renderEvalBustsTable() {

@@ -23,6 +23,7 @@ const Resource = "promptstats"
 type Snapshot struct {
 	At                       time.Time           `json:"at"`
 	Model                    string              `json:"model"`
+	RequestKind              string              `json:"requestKind,omitempty"`
 	Window                   int                 `json:"window"`
 	InputTokens              int                 `json:"inputTokens"`
 	SentTokens               int                 `json:"sentTokens"`
@@ -49,7 +50,7 @@ const schema = `CREATE TABLE IF NOT EXISTS prompt_metrics (
 	total_saved_tokens INTEGER NOT NULL,
 	snapshot BLOB NOT NULL,
 	PRIMARY KEY (storage_group, session)
-) WITHOUT ROWID;` + ompHandoffSchema + savingsSchema
+) WITHOUT ROWID;` + ompHandoffSchema + savingsSchema + ompSideSchema
 
 func Open(path string) (*Store, error) {
 	if strings.TrimSpace(path) == "" {

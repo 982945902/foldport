@@ -34,6 +34,9 @@ func TestPromptMetricsCompletedStreams(t *testing.T) {
 	}
 	deltaParts := []string{"event: response.output_text.delta\ndata: {}\n\n"}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Foldport-Parent-Session") != "" || r.Header.Get("X-Foldport-Request-Kind") != "" {
+			t.Error("Foldport telemetry headers reached the upstream provider")
+		}
 		if r.Header.Get("X-Test-Case") == "http error" {
 			http.Error(w, "provider error", http.StatusBadGateway)
 			return
@@ -45,6 +48,9 @@ func TestPromptMetricsCompletedStreams(t *testing.T) {
 			<-release
 		case "missing completion":
 			fmt.Fprint(w, `event: response.output_text.delta`+"\n"+`data: {"delta":"response.completed"}`+"\n\n")
+			return
+		case "tagged side":
+			fmt.Fprint(w, `data: {"type":"response.completed","response":{"usage":{"input_tokens":1800,"input_tokens_details":{"cached_tokens":600}}}}`+"\n\n")
 			return
 		case "failed":
 			fmt.Fprint(w, "event: response.failed\r\ndata: {}\r\n\r\n")
@@ -84,6 +90,8 @@ func TestPromptMetricsCompletedStreams(t *testing.T) {
 		r.Header.Set("X-Test-Case", label)
 		if stateless {
 			r.Header.Set("X-Foldport-Stateless", "1")
+		} else {
+			r.Header.Set("X-Foldport-Request-Kind", "main")
 		}
 		w := httptest.NewRecorder()
 		srv.ServeHTTP(w, r)
@@ -101,11 +109,24 @@ func TestPromptMetricsCompletedStreams(t *testing.T) {
 		request(label, false)
 	}
 	request("stateless", true)
+	for _, label := range []string{"tagged side", "http error"} {
+		r := httptest.NewRequest(http.MethodPost, "http://localhost/v1/responses", strings.NewReader(`{"model":"side","input":"test"}`))
+		r.Header.Set("X-Foldport-Stateless", "1")
+		r.Header.Set("X-Foldport-Parent-Session", "streams")
+		r.Header.Set("X-Session-Id", "omp-side-recap-"+strings.Repeat("a", 48))
+		r.Header.Set("X-Test-Case", label)
+		srv.ServeHTTP(httptest.NewRecorder(), r)
+	}
 	db, err := sql.Open("sqlite3", filepath.Join(state, promptstats.Filename)+"?mode=ro")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	sides, err := promptstats.ReadSideMetrics(context.Background(), db, "streams")
+	if err != nil || len(sides) != 1 || sides[0].Purpose != "recap" || sides[0].Requests != 2 ||
+		sides[0].MeasuredRequests != 1 || sides[0].InputTokens != 1800 || sides[0].CachedTokens != 600 || sides[0].LatestAt.IsZero() {
+		t.Fatalf("unexpected side metrics: %+v, %v", sides, err)
+	}
 	var requests, total int
 	var firstAt, latestAt int64
 	var raw []byte
@@ -114,7 +135,7 @@ func TestPromptMetricsCompletedStreams(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := assertProviderUsage(t, raw, "", "42")
-	if requests != 2 || total != 0 || s.Model != "fast" || firstAt >= latestAt || s.Parts["dialogue"] <= 0 {
+	if requests != 2 || total != 0 || s.Model != "fast" || s.RequestKind != "main" || firstAt >= latestAt || s.Parts["dialogue"] <= 0 {
 		t.Fatalf("incorrect completion accounting: requests=%d total=%d first=%d latest=%d snapshot=%+v", requests, total, firstAt, latestAt, s)
 	}
 

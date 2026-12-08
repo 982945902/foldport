@@ -38,9 +38,10 @@ type detail struct {
 
 type promptContext struct {
 	promptstats.Snapshot
-	FirstAt          time.Time `json:"firstAt"`
-	Requests         int64     `json:"requests"`
-	TotalSavedTokens int64     `json:"totalSavedTokens"`
+	FirstAt          time.Time                `json:"firstAt"`
+	Requests         int64                    `json:"requests"`
+	TotalSavedTokens int64                    `json:"totalSavedTokens"`
+	SideRequests     []promptstats.SideMetric `json:"sideRequests"`
 }
 
 var storageGroup = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
@@ -90,13 +91,23 @@ func (d *dashboard) readPromptContext(ctx context.Context, group, id string) (*p
 	err = db.QueryRowContext(ctx, `SELECT first_at, requests, total_saved_tokens, snapshot
 		FROM prompt_metrics WHERE storage_group=? AND session=?`, group, id).
 		Scan(&firstAt, &out.Requests, &out.TotalSavedTokens, &body)
-	if err != nil {
+	switch {
+	case err == nil:
+		if err := json.Unmarshal(body, &out.Snapshot); err != nil {
+			return nil, err
+		}
+		out.FirstAt = time.Unix(0, firstAt).UTC()
+	case !errors.Is(err, sql.ErrNoRows):
 		return nil, err
 	}
-	if err := json.Unmarshal(body, &out.Snapshot); err != nil {
+	sideRequests, sideErr := promptstats.ReadSideMetrics(ctx, db, id)
+	if sideErr != nil {
+		return nil, sideErr
+	}
+	if errors.Is(err, sql.ErrNoRows) && len(sideRequests) == 0 {
 		return nil, err
 	}
-	out.FirstAt = time.Unix(0, firstAt).UTC()
+	out.SideRequests = sideRequests
 	return &out, nil
 }
 
