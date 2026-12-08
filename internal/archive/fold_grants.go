@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash"
 	"log/slog"
 	"strconv"
@@ -296,8 +297,9 @@ func coverFoldGrants(ctx context.Context, tx *sql.Tx, session string, first, pas
 }
 
 func saveFold(ctx context.Context, tx *sql.Tx, session string, ttl time.Duration, now time.Time, f FoldSubmission, body string, deadline sql.NullInt64, h hash.Hash, scratch []byte) (string, sql.NullInt64, error) {
-	if f.MessageBytes >= len(body)-2 {
-		return "", sql.NullInt64{}, errors.New("fold summary must be smaller than the selected original items")
+	// The brackets wrap the stored source and are not part of the replaced items.
+	if maxBytes := len(body) - 3; f.MessageBytes > maxBytes {
+		return "", sql.NullInt64{}, fmt.Errorf("fold summary must be smaller than the selected original items: encoded fold is %d bytes, maximum %d; shorten the summary or topic and retry the same range", f.MessageBytes, maxBytes)
 	}
 	if ttl > 0 {
 		limit := now.Add(ttl).UnixMicro()

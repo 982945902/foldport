@@ -133,6 +133,11 @@ func TestSummaryOfferProtocol(t *testing.T) {
 	if cross := submit("other", id0)[0]; cross.Ref != "" || !strings.Contains(cross.Error, "no longer active") {
 		t.Fatalf("cross-session offer accepted: %+v", cross)
 	}
+	tooLarge := map[string]any{"summaries": []map[string]string{{"offer_id": id0, "summary": strings.Repeat("内容", 3600)}}}
+	if text, failed := call(session, "foldport_submit_summary", tooLarge); failed || !strings.Contains(text, "encoded fold is ") ||
+		!strings.Contains(text, "maximum ") || !strings.Contains(text, "retry the same range") || strings.Contains(text, `"ref":`) {
+		t.Fatalf("oversized offer should return the encoded size and limit: %s", text)
+	}
 	mixed := submit(session, "fp_not_an_offer", id0)
 	if mixed[0].Error == "" || mixed[0].TicketID == 0 || mixed[1].OfferID != id0 || !strings.HasPrefix(mixed[1].Ref, "fp_") || mixed[1].Error != "" {
 		t.Fatalf("invalid item affected the valid summary: %+v", mixed)

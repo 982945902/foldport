@@ -217,6 +217,17 @@ export function registerFoldport(pi, {
   pi.on('turn_start', clearSummaryStatus);
   pi.on('session_switch', clearSummaryStatus);
 
+  pi.on('tool_call', ({ toolName, input }, ctx) => {
+    if (!isOurModel(ctx.model)) return;
+    const prefix = toolName === 'eval' ? '//' : toolName === 'bash' ? '#' : undefined;
+    if (!prefix) return;
+    const source = toolName === 'eval' ? input.code : input.command;
+    const label = toolName === 'eval' ? 'eval script' : 'bash command';
+    if (typeof source !== 'string' || !source.trimStart().startsWith(`${prefix} [Foldport archived ${label}: fp_`)) return;
+    if (!source.split('\n').every(line => !line.trim() || line.trimStart().startsWith(prefix))) return;
+    return { block: true, reason: 'Foldport archive previews are comments. This tool call did not run. For new work, submit the actual source. To read earlier code, retrieve the exact ref from the original Foldport result.' };
+  });
+
   function headersFor(id, initial, requestProfile = profile) {
     const headers = new Headers(initial);
     if (id) headers.set('X-Foldport-Session', id);

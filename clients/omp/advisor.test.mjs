@@ -66,6 +66,18 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
     const sessionManager = { getSessionId: () => 'parent-session', getLeafEntry: () => ({ id: 'parent-tip' }), getChildren: () => [] };
     const ctx = { model, sessionManager, agent: { kind: 'main' } };
     for (const callback of events.get('session_start')) await callback({}, ctx);
+    const [guard] = events.get('tool_call');
+    for (const [toolName, key, prefix, label, executable] of [
+      ['eval', 'code', '//', 'eval script', 'print(42);'],
+      ['bash', 'command', '#', 'bash command', 'printf 42'],
+    ]) {
+      const preview = `${prefix} [Foldport archived ${label}: fp_AAAAAAAAAAAAAAAAAAAAAA]\n${prefix} Source preview: ${executable}`;
+      const check = source => guard({ toolName, input: { [key]: source } }, ctx);
+      assert.match(check(preview).reason, /This tool call did not run/);
+      assert.equal(check(preview).block, true);
+      assert.equal(check(`${preview}\n${executable}`), undefined);
+      assert.equal(check(`${prefix} ordinary comment`), undefined);
+    }
     const checkpoint = client.registered.get('foldport_task_checkpoint');
     const snapshot = { goal: 'Continue QA', stage: 'verify', next: 'Check the report' };
     await checkpoint.execute('save-checkpoint', { action: 'save', snapshot }, undefined, undefined, ctx);
