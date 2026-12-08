@@ -18,6 +18,16 @@ func (s *Store) LoadOfferNotices(ctx context.Context, session, profile string) (
 	return body, err
 }
 
+// DiscardOfferNotices removes an obsolete journal if it has not been replaced.
+func (s *Store) DiscardOfferNotices(ctx context.Context, session, profile string, previous []byte) (bool, error) {
+	result, err := s.db.ExecContext(ctx, `DELETE FROM history_offer_notices WHERE session=? AND profile=? AND body=?`, session, profile, previous)
+	if err != nil {
+		return false, err
+	}
+	deleted, err := result.RowsAffected()
+	return deleted > 0, err
+}
+
 // SaveOfferNotices records the exact developer messages issued by history projection.
 func (s *Store) SaveOfferNotices(ctx context.Context, session, profile string, body []byte, ttl time.Duration) error {
 	var expires any

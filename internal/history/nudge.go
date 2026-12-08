@@ -44,13 +44,13 @@ func projectTokenNudge(ctx context.Context, store *archive.Store, session string
 		if err != nil {
 			return nil, err
 		}
+		if replay.historyChanged {
+			p.nudges.Reset(store, session)
+		}
 	}
 	proof := grantProof(ctx, session, body, items, eligibility)
 	tool, structured := compressionTool(body)
 	if tool != "" && !(structured && replay.full) && !(p.QuietReceipts && quietResultBatch(items)) {
-		if replay.historyChanged {
-			p.nudges.Reset(store, session)
-		}
 		available, pending := nudgeCandidates(body, items, selectUnfolded(units, committed), p.QuietReceipts)
 		if p.nudges.offer(summaryOwner{store, session}, p.window, tokensForView(body, items, views), pending) {
 			_, offers, err := syncAuthoredOffers(ctx, store, session, ttl, available, true, 0, structured, proof, p)

@@ -139,7 +139,7 @@ func TestMigratedOffersKeepTheForwardedPrefix(t *testing.T) {
 	if got := project("other", "initial", "none", input); len(got.Input) != len(input) {
 		t.Fatal("different session received the candidate notice")
 	}
-	if got := project(owner, "compacted", "none", input); len(got.Input) != len(input) {
+	if got := project(forkOwner, "compacted", "none", input); len(got.Input) != len(input) {
 		t.Fatal("new compaction boundary reused the previous notice")
 	}
 

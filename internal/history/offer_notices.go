@@ -60,8 +60,8 @@ func loadOfferNotices(ctx context.Context, store *archive.Store, session string,
 		return replay, err
 	}
 	if saved.Boundary != replay.log.Boundary || !slices.Equal(saved.Folds, replay.log.Folds) {
-		replay.historyChanged = true
-		return replay, nil
+		replay.historyChanged, err = store.DiscardOfferNotices(ctx, session, replay.profile, raw)
+		return replay, err
 	}
 	last := 0
 	for _, notice := range saved.Notices {

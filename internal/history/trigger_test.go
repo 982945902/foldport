@@ -181,6 +181,61 @@ func TestPendingSubmittedFoldDoesNotReduceNudgePressure(t *testing.T) {
 	}
 }
 
+func TestOfferCadenceAfterReplayInvalidation(t *testing.T) {
+	const summary = "The earlier response records the original evidence and the follow-up left for the next turn."
+	const notice = "Use foldport_submit_summary to summarize consumed history."
+	pattern := regexp.MustCompile(`o_[A-Za-z0-9_-]{11} \(items`)
+	for _, transition := range []string{"omp compaction", "committed fold"} {
+		t.Run(transition, func(t *testing.T) {
+			store := triggerStore(t)
+			ctx := context.Background()
+			const session = "history"
+			p := DefaultPolicy().WithWindow(500_000, &Nudges{}).WithCompactionBoundary("before")
+			p.Author, p.TokenTrigger, p.ReplayOfferNotices, p.KeepRecent = "model", true, true, 3
+			message := func(role, text string) string {
+				return fmt.Sprintf(`{"role":%q,"content":%q}`, role, text)
+			}
+			input := []string{
+				message("user", "first task"), message("assistant", strings.Repeat("old ", 170_000)),
+				message("user", "second task"), message("assistant", strings.Repeat("kept", 60_000)),
+				message("user", strings.Repeat("tail", 6_000)), message("assistant", "working"), message("user", "continue"),
+			}
+			project := func(choice string, wantOffer bool) []byte {
+				t.Helper()
+				body := fmt.Appendf(nil, `{"tools":[{"type":"function","name":"foldport_submit_summary","description":"Foldport history"}],"tool_choice":%q,"input":[%s]}`, choice, strings.Join(input, ","))
+				out, offered, err := ProjectWithOffers(ctx, store, session, 0, body, p)
+				visible := bytes.Contains(out, []byte(notice))
+				if err != nil || offered != wantOffer || visible != wantOffer {
+					t.Fatalf("tool_choice=%s: new offer=%v, visible notice=%v, want %v (error: %v)", choice, offered, visible, wantOffer, err)
+				}
+				return out
+			}
+			initial := project("auto", true)
+			if transition == "omp compaction" {
+				p = p.WithCompactionBoundary("after")
+				input = input[2:]
+				project("none", false)
+			} else {
+				id := strings.TrimSuffix(string(pattern.Find(initial)), " (items")
+				if _, err := SubmitSummary(ctx, store, session, 0, p, id, "", summary); err != nil {
+					t.Fatal(err)
+				}
+			}
+			baseline := project("auto", false)
+			if transition == "committed fold" && !bytes.Contains(baseline, []byte(summary)) {
+				t.Fatal("expected the committed summary to replace the offered range")
+			}
+			input = append(input, message("user", strings.Repeat("more", nudgeCadence/2)))
+			project("auto", false)
+			input = append(input, message("user", strings.Repeat("more", nudgeCadence/2)))
+			next := project("auto", true)
+			if tokens := textTokens(next); tokens >= p.window*45/100 {
+				t.Fatalf("offer returned at %d tokens, want below the first-offer threshold", tokens)
+			}
+		})
+	}
+}
+
 func TestNudgeCadenceAndColdHistory(t *testing.T) {
 	var n Nudges
 	owner := summaryOwner{session: "growth"}
