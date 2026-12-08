@@ -37,7 +37,7 @@ func mountSearch(h pluginrt.Host, raw json.RawMessage) error {
 		Name: "foldport_search_batch", Target: "archive.search.batch",
 		Description: "Search this conversation for up to 8 independent queries in one call. Each item accepts query, optional exact archive ref, and limit. Use original_ref when available. Results follow item order and contain hits or an item error. max_bytes caps combined hit arrays, default 16 KiB. truncated indicates omitted hits.",
 		InputSchema: batchSchema(archiveQuerySchema),
-	}, rank.searchBatch(searchArchiveBatchItem)); err != nil {
+	}, rank.searchArchiveBatch); err != nil {
 		return err
 	}
 	if err := registerFoldInventory(h, a); err != nil {
@@ -62,7 +62,7 @@ func mountSearch(h pluginrt.Host, raw json.RawMessage) error {
 		Name: "search_context_batch", Target: "archive.search.context.batch",
 		Description: "Search this conversation's original evidence, folds, and summaries for up to 8 independent queries. Each item accepts query and limit. Use original_ref when available. Results follow item order and contain hits or an item error. max_bytes caps combined hit arrays, default 16 KiB. truncated indicates omitted hits.",
 		InputSchema: batchSchema(contextQuerySchema),
-	}, rank.searchBatch(searchContextBatchItem(native)))
+	}, rank.searchContextBatch(native))
 }
 
 type queryArgs struct {
@@ -104,31 +104,45 @@ func (rank *reranker) searchGET(r *http.Request, store *archive.Store, session s
 	return rank.archive(r.Context(), store, session, query, limit, nil)
 }
 
-func (rank *reranker) searchTool(ctx context.Context, store *archive.Store, c *pluginrt.Call, args json.RawMessage) (any, error) {
-	a := struct {
-		queryArgs
-		Ref string `json:"ref"`
-	}{queryArgs: queryArgs{Limit: 10}}
-	if err := pluginrt.Decode(args, &a); err != nil {
-		return nil, err
+type archiveSearchArgs struct {
+	queryArgs
+	Ref string `json:"ref"`
+}
+
+func archiveQuery(raw json.RawMessage) (archiveSearchArgs, error) {
+	a := archiveSearchArgs{queryArgs: queryArgs{Limit: 10}}
+	if err := pluginrt.Decode(raw, &a); err != nil {
+		return a, err
 	}
 	if a.Limit < 1 || a.Limit > 100 {
-		return nil, errors.New("limit must be 1–100")
+		return a, errors.New("limit must be 1–100")
+	}
+	if a.Ref == "" && !validQuery(a.Query) {
+		return a, errors.New("query must have 1–32 terms, limit 1–100")
+	}
+	return a, nil
+}
+
+func (rank *reranker) searchTool(ctx context.Context, store *archive.Store, c *pluginrt.Call, raw json.RawMessage) (any, error) {
+	a, err := archiveQuery(raw)
+	if err != nil {
+		return nil, err
 	}
 	if a.Ref != "" {
-		if strings.HasPrefix(a.Ref, "local://") {
-			return nil, errLocalArchiveRef
-		}
-		hits, err := store.SearchRef(ctx, c.Session, a.Ref, a.Query, a.Limit)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, errArchiveRefNotFound
-		}
-		return hits, err
-	}
-	if !validQuery(a.Query) {
-		return nil, errors.New("query must have 1–32 terms, limit 1–100")
+		return searchRef(ctx, store, c.Session, a)
 	}
 	return rank.archive(ctx, store, c.Session, a.Query, a.Limit, nil)
+}
+
+func searchRef(ctx context.Context, store *archive.Store, session string, a archiveSearchArgs) ([]archive.RefHit, error) {
+	if strings.HasPrefix(a.Ref, "local://") {
+		return nil, errLocalArchiveRef
+	}
+	hits, err := store.SearchRef(ctx, session, a.Ref, a.Query, a.Limit)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, errArchiveRefNotFound
+	}
+	return hits, err
 }
 
 func (rank *reranker) search(ctx context.Context, store *archive.Store, session string, t *projection.Turn, raw json.RawMessage, _ workflow.Inputs) (json.RawMessage, error) {

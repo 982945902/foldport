@@ -177,6 +177,12 @@ func TestSearchByRef(t *testing.T) {
 			!strings.Contains(found[1].Error, "reference not found in this conversation") || string(found[2].Hits) != "[]" || found[2].Truncated {
 			t.Fatalf("expected source offsets, isolated foreign error, and a separate empty match: %+v", found)
 		}
+		mixed := batch("foldport_search_batch", fmt.Sprintf(`{"items":[{"query":"diagnostic","limit":2},{"ref":%q,"query":%q,"limit":1},{"query":"zznomatchzz"},{"query":"   "}]}`, ref, second))
+		var diagnostic []archive.Hit
+		if len(mixed) != 4 || json.Unmarshal(mixed[0].Hits, &diagnostic) != nil || len(diagnostic) != 1 || diagnostic[0].Ref != frequentRef ||
+			string(mixed[1].Hits) != string(found[0].Hits) || string(mixed[2].Hits) != "[]" || !strings.Contains(mixed[3].Error, "1–32 terms") {
+			t.Fatalf("shared scan changed mixed query results: %+v", mixed)
+		}
 		bounded := batch("foldport_search_batch", fmt.Sprintf(`{"max_bytes":1024,"items":[{"ref":%q,"query":"diagnostic","limit":20},{"ref":%q,"query":%q,"limit":1}]}`, frequentRef, ref, second))
 		if len(bounded) != 2 || !bounded[0].Truncated || bounded[1].Truncated || len(bounded[0].Hits)+len(bounded[1].Hits) > 1024 || string(bounded[1].Hits) == "[]" {
 			t.Fatalf("expected bounded hits with room for both queries: %+v", bounded)

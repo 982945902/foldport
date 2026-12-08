@@ -3,7 +3,6 @@ package recall
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 
 	"foldport/internal/archive"
@@ -11,7 +10,7 @@ import (
 )
 
 const (
-	maxBatchItems     = 8
+	maxBatchItems     = archive.MaxSearchBatchItems
 	defaultBatchBytes = 16 << 10
 	minBatchBytes     = 1 << 10
 	maxBatchBytes     = 64 << 10
@@ -33,24 +32,30 @@ type batchItem struct {
 	Error     string          `json:"error,omitempty"`
 }
 
-func runBatch(ctx context.Context, raw json.RawMessage, read func(json.RawMessage, int) (batchItem, int, error)) (any, error) {
-	a := struct {
-		Items    []json.RawMessage `json:"items"`
-		MaxBytes int               `json:"max_bytes"`
-	}{MaxBytes: defaultBatchBytes}
+type batchArgs struct {
+	Items    []json.RawMessage `json:"items"`
+	MaxBytes int               `json:"max_bytes"`
+}
+
+func parseBatch(raw json.RawMessage) (batchArgs, error) {
+	a := batchArgs{MaxBytes: defaultBatchBytes}
 	if err := pluginrt.Decode(raw, &a); err != nil {
-		return nil, err
+		return a, err
 	}
 	if len(a.Items) < 1 || len(a.Items) > maxBatchItems || a.MaxBytes < minBatchBytes || a.MaxBytes > maxBatchBytes {
-		return nil, fmt.Errorf("supply 1–%d items and max_bytes %d–%d", maxBatchItems, minBatchBytes, maxBatchBytes)
+		return a, fmt.Errorf("supply 1–%d items and max_bytes %d–%d", maxBatchItems, minBatchBytes, maxBatchBytes)
 	}
+	return a, nil
+}
+
+func runBatch(ctx context.Context, a batchArgs, read func(int, int) (batchItem, int, error)) (any, error) {
 	out := struct {
 		Results []batchItem `json:"results"`
 	}{Results: make([]batchItem, len(a.Items))}
 	remaining := a.MaxBytes
-	for i, item := range a.Items {
+	for i := range a.Items {
 		// Give each pending item a share of the budget and carry forward unused bytes.
-		result, used, err := read(item, remaining/(len(a.Items)-i))
+		result, used, err := read(i, remaining/(len(a.Items)-i))
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -64,43 +69,85 @@ func runBatch(ctx context.Context, raw json.RawMessage, read func(json.RawMessag
 	return out, nil
 }
 
-type batchSearchItem func(context.Context, *reranker, *archive.Store, *pluginrt.Call, json.RawMessage, int) (batchItem, int, error)
-
-func (rank *reranker) searchBatch(search batchSearchItem) readTool {
-	return func(ctx context.Context, store *archive.Store, c *pluginrt.Call, raw json.RawMessage) (any, error) {
-		limited := rank
-		if rank != nil {
-			budget := maxBatchReranks
-			limited = &reranker{model: rank.model, remaining: &budget}
-		}
-		return runBatch(ctx, raw, func(item json.RawMessage, budget int) (batchItem, int, error) {
-			return search(ctx, limited, store, c, item, budget)
-		})
+func (rank *reranker) forBatch() *reranker {
+	if rank == nil {
+		return nil
 	}
+	budget := maxBatchReranks
+	return &reranker{model: rank.model, remaining: &budget}
 }
 
-func searchArchiveBatchItem(ctx context.Context, rank *reranker, store *archive.Store, c *pluginrt.Call, raw json.RawMessage, budget int) (batchItem, int, error) {
-	hits, err := rank.searchTool(ctx, store, c, raw)
+func (rank *reranker) searchArchiveBatch(ctx context.Context, store *archive.Store, c *pluginrt.Call, raw json.RawMessage) (any, error) {
+	a, err := parseBatch(raw)
 	if err != nil {
-		return batchItem{}, 0, err
+		return nil, err
 	}
-	switch hits := hits.(type) {
-	case []archive.Hit:
-		return encodeBatchHits(hits, budget)
-	case []archive.RefHit:
-		return encodeBatchHits(hits, budget)
-	default:
-		return batchItem{}, 0, errors.New("unexpected archive search result")
+	var queries [maxBatchItems]archive.SearchQuery
+	var items [maxBatchItems]struct {
+		args  archiveSearchArgs
+		index int
+		err   error
 	}
-}
-
-func searchContextBatchItem(native bool) batchSearchItem {
-	return func(ctx context.Context, rank *reranker, store *archive.Store, c *pluginrt.Call, raw json.RawMessage, budget int) (batchItem, int, error) {
-		hits, err := rank.searchContext(ctx, store, c, raw, native)
+	n := 0
+	for i, item := range a.Items {
+		args, err := archiveQuery(item)
+		items[i].args, items[i].index, items[i].err = args, n, err
+		if err == nil && args.Ref == "" {
+			pool := args.Limit
+			if rank.enabled(args.Query) {
+				pool = max(pool, rankPool)
+			}
+			queries[n] = archive.SearchQuery{Text: args.Query, Limit: pool}
+			n++
+		}
+	}
+	var results []archive.SearchResult
+	var searchErr error
+	if n != 0 {
+		results, searchErr = store.SearchBatch(ctx, c.Session, queries[:n])
+	}
+	limited := rank.forBatch()
+	return runBatch(ctx, a, func(i, budget int) (batchItem, int, error) {
+		item := items[i]
+		if item.err != nil {
+			return batchItem{}, 0, item.err
+		}
+		if item.args.Ref != "" {
+			hits, err := searchRef(ctx, store, c.Session, item.args)
+			if err != nil {
+				return batchItem{}, 0, err
+			}
+			return encodeBatchHits(hits, budget)
+		}
+		if searchErr != nil {
+			return batchItem{}, 0, searchErr
+		}
+		result := results[item.index]
+		if result.Err != nil {
+			return batchItem{}, 0, result.Err
+		}
+		hits, err := rerankHits(ctx, limited, item.args.Query, result.Hits, func(hit archive.Hit) string { return hit.Snippet })
 		if err != nil {
 			return batchItem{}, 0, err
 		}
-		return encodeBatchHits(hits, budget)
+		return encodeBatchHits(hits[:min(len(hits), item.args.Limit)], budget)
+	})
+}
+
+func (rank *reranker) searchContextBatch(native bool) readTool {
+	return func(ctx context.Context, store *archive.Store, c *pluginrt.Call, raw json.RawMessage) (any, error) {
+		a, err := parseBatch(raw)
+		if err != nil {
+			return nil, err
+		}
+		limited := rank.forBatch()
+		return runBatch(ctx, a, func(i, budget int) (batchItem, int, error) {
+			hits, err := limited.searchContext(ctx, store, c, a.Items[i], native)
+			if err != nil {
+				return batchItem{}, 0, err
+			}
+			return encodeBatchHits(hits, budget)
+		})
 	}
 }
 
@@ -126,15 +173,19 @@ func encodeBatchHits[T any](hits []T, budget int) (batchItem, int, error) {
 }
 
 func retrieveBatch(ctx context.Context, store *archive.Store, c *pluginrt.Call, raw json.RawMessage) (any, error) {
-	return runBatch(ctx, raw, func(item json.RawMessage, budget int) (batchItem, int, error) {
-		a := pageArgs{Max: 8192}
-		if err := pluginrt.Decode(item, &a); err != nil {
+	a, err := parseBatch(raw)
+	if err != nil {
+		return nil, err
+	}
+	return runBatch(ctx, a, func(i, budget int) (batchItem, int, error) {
+		page := pageArgs{Max: 8192}
+		if err := pluginrt.Decode(a.Items[i], &page); err != nil {
 			return batchItem{}, 0, err
 		}
-		page, err := readArchivePage(ctx, store, c.Session, "", a, budget)
+		value, err := readArchivePage(ctx, store, c.Session, "", page, budget)
 		if err != nil {
 			return batchItem{}, 0, err
 		}
-		return batchItem{Page: &page}, len(page.Text), nil
+		return batchItem{Page: &value}, len(value.Text), nil
 	})
 }

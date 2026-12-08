@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -100,6 +101,23 @@ func TestSearchReturnsSourceReceiptsAndSummaryAvailability(t *testing.T) {
 	summaries, err := store.Search(ctx, session, "available snapshot", 1)
 	if err != nil || len(summaries) != 1 || summaries[0].Ref != "b13" || summaries[0].OriginalRef != "b13:full" {
 		t.Fatalf("foldport_search summary lost its original ref: %+v, %v", summaries, err)
+	}
+	requests := []SearchQuery{
+		{Text: query, Limit: 10},
+		{Text: "available snapshot", Limit: 1},
+		{Text: `"original available"`, Limit: 2},
+		{Text: "nomatch987", Limit: 1},
+		{Text: " "},
+	}
+	batch, err := store.SearchBatch(ctx, session, requests)
+	if err != nil || len(batch) != len(requests) {
+		t.Fatalf("batch search failed: %+v, %v", batch, err)
+	}
+	for i, req := range requests {
+		want, err := store.Search(ctx, session, req.Text, req.Limit)
+		if (err == nil) != (batch[i].Err == nil) || !slices.Equal(batch[i].Hits, want) {
+			t.Errorf("batch item %q = %+v, want %+v, %v", req.Text, batch[i], want, err)
+		}
 	}
 }
 

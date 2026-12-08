@@ -173,110 +173,141 @@ func evidenceOrder(a, b evidenceHit) int {
 		cmp.Compare(b.body, a.body), cmp.Compare(b.windowTerms, a.windowTerms), cmp.Compare(a.span, b.span))
 }
 
-// An imported tool result can have no query words of its own: a command's JSON
-// receipt or error still answers a query phrased using the adjacent explanation.
-// Use the linked call and immediately following interpretation as search context,
-// but always show a contiguous excerpt of the original result itself.
+type evidenceQuery struct {
+	terms []string
+	hits  map[[sha256.Size]byte]evidenceHit
+}
+
+type evidenceRow struct{ ref, kind, body, title string }
+
+func (q evidenceQuery) add(r evidenceRow, key [sha256.Size]byte, lower string, call, interpretation uint32, jev bool) {
+	body := evidenceCoverage(lower, q.terms)
+	coverage := bits.OnesCount32(body | call | interpretation)
+	// A loose call match cannot by itself make unrelated output evidence.
+	if coverage < max(1, len(q.terms)-1) || body == 0 && bits.OnesCount32(interpretation) < len(q.terms) {
+		return
+	}
+	match := matchEvidence(lower, q.terms, body)
+	contextTerms := bits.OnesCount32(interpretation)
+	contextMatch := len(q.terms) >= 3 && contextTerms >= len(q.terms)-1 && interpretation&^(body|call) != 0
+	hit := evidenceHit{Hit: Hit{Ref: r.ref, Kind: r.kind, Snippet: evidenceSnippet(r.body, lower, match), ContextMatch: contextMatch},
+		title: r.title, coverage: coverage, context: contextTerms, body: bits.OnesCount32(body),
+		windowTerms: match.windowTerms, span: match.end - match.start, jev: jev}
+	if previous, ok := q.hits[key]; !ok || evidenceOrder(hit, previous) < 0 {
+		q.hits[key] = hit
+	}
+}
+
 func searchEvidence(ctx context.Context, reader searchReader, session, query string, now int64, includeJev bool, omit []string) (evidenceIndex, error) {
 	terms := evidenceTerms(query)
-	index := evidenceIndex{keys: make(map[string][sha256.Size]byte)}
 	if len(terms) == 0 {
-		return index, nil
+		return evidenceIndex{}, nil
 	}
-	byContent := make(map[[sha256.Size]byte]evidenceHit)
-	type result struct{ ref, kind, body, title string }
-	add := func(r result, call, interpretation uint32, jev, projection bool) {
-		if r.body == "" {
-			return
-		}
+	var querySet = [...]evidenceQuery{{terms: terms}}
+	var indexes [1]evidenceIndex
+	err := scanEvidence(ctx, reader, session, now, includeJev, omit, querySet[:], indexes[:])
+	return indexes[0], err
+}
+
+// scanEvidence reads each source once and shares normalized text and content keys.
+// Imported receipts can match their linked call and adjacent interpretation,
+// while each query ranks and excerpts the original tool results independently.
+func scanEvidence(ctx context.Context, reader searchReader, session string, now int64, includeJev bool, omit []string, queries []evidenceQuery, indexes []evidenceIndex) error {
+	for i := range queries {
+		queries[i].hits = make(map[[sha256.Size]byte]evidenceHit)
+	}
+	keys := make(map[string][sha256.Size]byte)
+	remember := func(r evidenceRow) [sha256.Size]byte {
 		key := sha256.Sum256([]byte(r.body))
-		index.keys[r.ref] = key
-		if projection {
-			if hit, ok := byContent[key]; ok && (!hit.projection || jev && !hit.jev) {
-				hit.Ref, hit.Kind, hit.title, hit.jev, hit.projection = r.ref, r.kind, r.title, jev, true
-				byContent[key] = hit
-			}
+		keys[r.ref] = key
+		return key
+	}
+	var pending evidenceRow
+	var pendingWire sql.NullInt64
+	var call [MaxSearchBatchItems]uint32
+	addPending := func(interpretation string) {
+		if pending.body == "" {
 			return
 		}
-		lower := contextLower(r.body)
-		body := evidenceCoverage(lower, terms)
-		coverage := bits.OnesCount32(body | call | interpretation)
-		// A loose call match cannot by itself make unrelated output evidence.
-		if coverage < max(1, len(terms)-1) || body == 0 && bits.OnesCount32(interpretation) < len(terms) {
-			return
-		}
-		match := matchEvidence(lower, terms, body)
-		contextTerms := bits.OnesCount32(interpretation)
-		contextMatch := len(terms) >= 3 && contextTerms >= len(terms)-1 && interpretation&^(body|call) != 0
-		hit := evidenceHit{Hit: Hit{Ref: r.ref, Kind: r.kind, Snippet: evidenceSnippet(r.body, lower, match), ContextMatch: contextMatch},
-			title: r.title, coverage: coverage, context: contextTerms, body: bits.OnesCount32(body),
-			windowTerms: match.windowTerms, span: match.end - match.start, jev: jev}
-		if previous, ok := byContent[key]; !ok || evidenceOrder(hit, previous) < 0 {
-			byContent[key] = hit
+		key := remember(pending)
+		lower := contextLower(pending.body)
+		interpretation = contextLower(interpretation)
+		for i, q := range queries {
+			q.add(pending, key, lower, call[i], evidenceCoverage(interpretation, q.terms), false)
 		}
 	}
 
 	rows, err := reader.QueryContext(ctx, importedEvidence, session, now)
 	if err != nil {
-		return index, err
+		return err
 	}
-	var pending result
-	var pendingWire sql.NullInt64
-	var call uint32
-	calls := make(map[string]uint32)
+	calls := make(map[string][MaxSearchBatchItems]uint32)
 	for rows.Next() {
 		var ref, kind, role, name, id, body string
 		var wire sql.NullInt64
 		if err := rows.Scan(&ref, &kind, &role, &wire, &name, &id, &body); err != nil {
 			rows.Close()
-			return index, err
+			return err
 		}
 		if pending.ref != "" {
-			var interpretation uint32
+			var interpretation string
 			adjacent := !pendingWire.Valid || !wire.Valid || wire.Int64 == pendingWire.Int64+1
 			if adjacent && role == "assistant" && (kind == "text" || kind == "reasoning") {
-				interpretation = evidenceCoverage(contextLower(body), terms)
+				interpretation = body
 			}
-			add(pending, call, interpretation, false, false)
-			pending = result{}
+			addPending(interpretation)
+			pending = evidenceRow{}
 		}
 		switch kind {
 		case "tool-call":
 			if id != "" {
-				calls[id] = evidenceCoverage(contextLower(body), terms)
+				lower := contextLower(body)
+				var coverage [MaxSearchBatchItems]uint32
+				for i, q := range queries {
+					coverage[i] = evidenceCoverage(lower, q.terms)
+				}
+				calls[id] = coverage
 			}
 		case "tool-result":
 			call = calls[id]
 			delete(calls, id)
 			if role == "tool" && !archiveReadback(name) {
-				pending = result{ref, "bili-message-record", body, name}
+				pending = evidenceRow{ref, "bili-message-record", body, name}
 				pendingWire = wire
 			} else {
-				index.keys[ref] = sha256.Sum256([]byte(body))
+				keys[ref] = sha256.Sum256([]byte(body))
 			}
 		}
 	}
-	add(pending, call, 0, false, false)
+	addPending("")
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return index, err
+		return err
 	}
 
 	rows, err = reader.QueryContext(ctx, standaloneEvidence, session, now)
 	if err != nil {
-		return index, err
+		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var r result
+		var r evidenceRow
 		var jev bool
 		if err := rows.Scan(&r.ref, &r.kind, &r.body, &r.title, &jev); err != nil {
-			return index, err
+			return err
 		}
 		switch r.kind {
 		case "bili-message", "bili-ccr":
-			if r.kind == "bili-message" || includeJev {
-				add(r, 0, 0, r.kind == "bili-ccr", true)
+			if r.body == "" || r.kind == "bili-ccr" && !includeJev {
+				continue
+			}
+			key := remember(r)
+			jev := r.kind == "bili-ccr"
+			for _, q := range queries {
+				if hit, ok := q.hits[key]; ok && (!hit.projection || jev && !hit.jev) {
+					hit.Ref, hit.Kind, hit.title, hit.jev, hit.projection = r.ref, r.kind, r.title, jev, true
+					q.hits[key] = hit
+				}
 			}
 		case "tool_parts":
 			r.body, err = evidenceToolText(r.body)
@@ -285,29 +316,49 @@ func searchEvidence(ctx context.Context, reader searchReader, session, query str
 			}
 			fallthrough
 		default:
-			if includeJev || !jev {
-				key := sha256.Sum256([]byte(r.body))
-				if _, hasContext := byContent[key]; hasContext || archiveReadback(r.title) || searchResultJSON(r.body) {
-					index.keys[r.ref] = key
+			if !includeJev && jev {
+				continue
+			}
+			key := sha256.Sum256([]byte(r.body))
+			readback := archiveReadback(r.title) || searchResultJSON(r.body)
+			if r.body != "" || readback {
+				keys[r.ref] = key
+			}
+			if r.body == "" || readback {
+				continue
+			}
+			var lower, title string
+			for _, q := range queries {
+				if _, hasContext := q.hits[key]; hasContext {
 					continue
 				}
-				add(r, evidenceCoverage(contextLower(r.title), terms), 0, jev, false)
+				if lower == "" {
+					lower, title = contextLower(r.body), contextLower(r.title)
+				}
+				q.add(r, key, lower, evidenceCoverage(title, q.terms), 0, jev)
 			}
 		}
 	}
-	seen := newEvidenceSeen(index)
-	for _, ref := range omit {
-		seen.add(ref, "")
+	if err := rows.Err(); err != nil {
+		return err
 	}
-	for key, hit := range byContent {
-		if !seen.content[key] && !seen.refs[hit.Ref] {
-			index.hits = append(index.hits, hit)
+	for i, q := range queries {
+		index := evidenceIndex{keys: keys}
+		seen := newEvidenceSeen(index)
+		for _, ref := range omit {
+			seen.add(ref, "")
 		}
+		for key, hit := range q.hits {
+			if !seen.content[key] && !seen.refs[hit.Ref] {
+				index.hits = append(index.hits, hit)
+			}
+		}
+		slices.SortFunc(index.hits, func(a, b evidenceHit) int {
+			return cmp.Or(evidenceOrder(a, b), cmp.Compare(a.Ref, b.Ref))
+		})
+		indexes[i] = index
 	}
-	slices.SortFunc(index.hits, func(a, b evidenceHit) int {
-		return cmp.Or(evidenceOrder(a, b), cmp.Compare(a.Ref, b.Ref))
-	})
-	return index, rows.Err()
+	return nil
 }
 
 func archiveReadback(tool string) bool {

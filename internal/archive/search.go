@@ -84,9 +84,93 @@ func (s *Store) Search(ctx context.Context, session, query string, limit int) ([
 	return s.SearchOmitting(ctx, session, query, limit, nil)
 }
 
+const MaxSearchBatchItems = 8
+
+type SearchQuery struct {
+	Text  string
+	Limit int
+}
+
+type SearchResult struct {
+	Hits []Hit
+	Err  error
+}
+
+// SearchBatch shares one read snapshot and evidence scan across its queries.
+// Exact phrases and any needed FTS backfill are still ranked independently.
+func (s *Store) SearchBatch(ctx context.Context, session string, queries []SearchQuery) ([]SearchResult, error) {
+	if len(queries) == 0 || len(queries) > MaxSearchBatchItems {
+		return nil, errors.New("archive search batch requires 1 to 8 queries")
+	}
+	if len(queries) == 1 {
+		q := queries[0]
+		hits, err := s.Search(ctx, session, q.Text, q.Limit)
+		return []SearchResult{{Hits: hits, Err: err}}, ctx.Err()
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "BEGIN DEFERRED"); err != nil {
+		return nil, err
+	}
+	defer conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+	now := time.Now().UnixMicro()
+	var shared [MaxSearchBatchItems]evidenceQuery
+	var ordinals [MaxSearchBatchItems]int
+	var evidence [MaxSearchBatchItems]evidenceIndex
+	var evidenceFor [MaxSearchBatchItems]*evidenceIndex
+	n := 0
+	for i, q := range queries {
+		if _, exact := searchPhrase(q.Text); exact {
+			continue
+		}
+		terms := evidenceTerms(q.Text)
+		if len(terms) == 0 || len(strings.Fields(q.Text)) > 32 {
+			continue
+		}
+		shared[n].terms, ordinals[n] = terms, i
+		evidenceFor[i] = &evidence[n]
+		n++
+	}
+	if n != 0 {
+		err = scanEvidence(ctx, conn, session, now, true, nil, shared[:n], evidence[:n])
+	}
+	results := make([]SearchResult, len(queries))
+	if err != nil {
+		for _, i := range ordinals[:n] {
+			results[i].Err = err
+		}
+	}
+	for i, q := range queries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if results[i].Err == nil {
+			results[i].Hits, results[i].Err = searchArchive(ctx, conn, session, q.Text, q.Limit, nil, now, evidenceFor[i])
+		}
+	}
+	return results, ctx.Err()
+}
+
 // SearchOmitting excludes refs before ranking, so a caller can search earlier
 // messages without spending a result slot on the question it just archived.
 func (s *Store) SearchOmitting(ctx context.Context, session, query string, limit int, omit []string) ([]Hit, error) {
+	now := time.Now().UnixMicro()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	if _, err = conn.ExecContext(ctx, "BEGIN DEFERRED"); err != nil {
+		return nil, err
+	}
+	defer conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+	return searchArchive(ctx, conn, session, query, limit, omit, now, nil)
+}
+
+func searchArchive(ctx context.Context, reader searchReader, session, query string, limit int, omit []string, now int64, shared *evidenceIndex) ([]Hit, error) {
 	terms := strings.Fields(query)
 	phrase, exact := searchPhrase(query)
 	if exact {
@@ -104,19 +188,12 @@ func (s *Store) SearchOmitting(ctx context.Context, session, query string, limit
 	for _, term := range terms {
 		args = append(args, term, searchAnchor(term))
 	}
-	now := time.Now().UnixMicro()
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-	if _, err = conn.ExecContext(ctx, "BEGIN DEFERRED"); err != nil {
-		return nil, err
-	}
-	defer conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
 	var evidence evidenceIndex
-	if !exact {
-		evidence, err = searchEvidence(ctx, conn, session, query, now, true, omit)
+	if shared != nil {
+		evidence = *shared
+	} else if !exact {
+		var err error
+		evidence, err = searchEvidence(ctx, reader, session, query, now, true, omit)
 		if err != nil {
 			return nil, err
 		}
@@ -182,7 +259,7 @@ FROM candidates ORDER BY ` + priority + `coverage DESC, (phrase_pos>0) DESC, rar
 	if len(hits) == limit {
 		return hits, nil
 	}
-	rows, err := conn.QueryContext(ctx, q, args...)
+	rows, err := reader.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
