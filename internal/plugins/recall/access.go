@@ -60,33 +60,39 @@ var (
 
 const pageSchema = `{"type":"object","properties":{"ref":{"type":"string"},"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":4,"maximum":65536}},"required":["ref"],"additionalProperties":false}`
 
+type pageArgs struct {
+	Ref    string `json:"ref"`
+	Offset int    `json:"offset"`
+	Max    int    `json:"max_bytes"`
+}
+
 func readPage(kind string) readTool {
 	return func(ctx context.Context, store *archive.Store, c *pluginrt.Call, args json.RawMessage) (any, error) {
-		a := struct {
-			Ref    string `json:"ref"`
-			Offset int    `json:"offset"`
-			Max    int    `json:"max_bytes"`
-		}{Max: 8192}
+		a := pageArgs{Max: 8192}
 		if err := pluginrt.Decode(args, &a); err != nil {
 			return nil, err
 		}
-		if a.Ref == "" || a.Max > 65536 {
-			return nil, errors.New("supply ref and max_bytes 4–65536")
-		}
-		if strings.HasPrefix(a.Ref, "local://") {
-			return nil, errLocalArchiveRef
-		}
-		p, err := store.ReadPage(ctx, c.Session, a.Ref, a.Offset, a.Max)
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
-			return nil, errArchiveRefNotFound
-		case errors.Is(err, archive.ErrPageRange):
-			return nil, errors.New("invalid archive page range. Use max_bytes 4–65536. Omit offset for the first page and copy next_offset verbatim for later pages. When next_offset is absent, the entry is complete.")
-		case err == nil && kind != "" && p.Kind != kind:
-			return nil, errors.New("reference is not a folded history block. Use foldport_retrieve for this archive ref.")
-		}
-		return p, err
+		return readArchivePage(ctx, store, c.Session, kind, a, a.Max)
 	}
+}
+
+func readArchivePage(ctx context.Context, store *archive.Store, session, kind string, a pageArgs, budget int) (archive.Page, error) {
+	if a.Ref == "" || a.Max > 65536 {
+		return archive.Page{}, errors.New("supply ref and max_bytes 4–65536")
+	}
+	if strings.HasPrefix(a.Ref, "local://") {
+		return archive.Page{}, errLocalArchiveRef
+	}
+	p, err := store.ReadPage(ctx, session, a.Ref, a.Offset, min(a.Max, budget))
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return archive.Page{}, errArchiveRefNotFound
+	case errors.Is(err, archive.ErrPageRange):
+		return archive.Page{}, errors.New("invalid archive page range. Use max_bytes 4–65536. Omit offset for the first page and copy next_offset verbatim for later pages. When next_offset is absent, the entry is complete.")
+	case err == nil && kind != "" && p.Kind != kind:
+		return archive.Page{}, errors.New("reference is not a folded history block. Use foldport_retrieve for this archive ref.")
+	}
+	return p, err
 }
 
 type getRead func(*http.Request, *archive.Store, string) (any, error)

@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { registerFoldport } from './foldport.mjs';
 
-const names = ['foldport_retrieve', 'foldport_expand', 'foldport_submit_summary', 'foldport_search', 'foldport_submit_ticket'];
+const advisorNames = ['foldport_retrieve', 'foldport_expand', 'foldport_submit_summary', 'foldport_search',
+  'foldport_search_batch', 'search_context_batch', 'foldport_retrieve_batch'];
+const names = [...advisorNames, 'foldport_submit_ticket'];
 const tools = names.map(name => ({ name, description: name, inputSchema: { type: 'object' }, 'x-foldport-approval': 'read' }));
 
 function extension() {
@@ -95,7 +97,7 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
       return responses.get(label);
     }
     const [firstTools, siblingTools, rebuiltTools] = await Promise.all([first, sibling, rebuilt].map(prepare));
-    assert.deepEqual(firstTools.map(tool => tool.name), names.slice(0, 4));
+    assert.deepEqual(firstTools.map(tool => tool.name), advisorNames);
     const [main, left, right, next] = await Promise.all([
       send('main', [...client.registered.values()]), send('left', firstTools, first),
       send('right', siblingTools, sibling), send('next', rebuiltTools, rebuilt),
@@ -202,7 +204,14 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
     for (const other of [undefined, sibling, rebuilt]) {
       await assert.rejects(async () => retrieve.execute('foreign', args, undefined, undefined, { ...ctx, advisor: other }), /inactive/);
     }
-    assert.deepEqual(calls, [{ owner: left.owner, profile: 'advisor-only', name: 'foldport_retrieve', arguments: args }]);
+    const batch = firstTools.find(tool => tool.name === 'foldport_retrieve_batch');
+    const batchArgs = { items: [args, { ...args, offset: 40 }] };
+    const batchReceipt = await batch.execute('batch', batchArgs, undefined, undefined, { ...ctx, advisor: first });
+    assert.equal(batchReceipt.content[0].text, `original from ${left.owner}`);
+    assert.deepEqual(calls, [
+      { owner: left.owner, profile: 'advisor-only', name: 'foldport_retrieve', arguments: args },
+      { owner: left.owner, profile: 'advisor-only', name: 'foldport_retrieve_batch', arguments: batchArgs },
+    ]);
   } finally {
     server.stop(true);
   }

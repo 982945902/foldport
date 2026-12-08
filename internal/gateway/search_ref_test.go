@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"foldport/internal/archive"
 	"foldport/internal/gateway"
@@ -52,6 +53,10 @@ func TestSearchByRef(t *testing.T) {
 	longPhrase := strings.Repeat("stage completed ", 40) + "ld: [foo::bar]"
 	longRef := put("build log\n"+longPhrase+"\n", 0)
 	frequentRef := put(strings.Repeat("diagnostic\n", 120), 0)
+	foreign, err := store.PutBatch(context.Background(), "foreign", []archive.Original{{Kind: "tool_output", Text: "private evidence"}}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct{ limit, want int }{{-1, 10}, {0, 10}, {101, 100}} {
 		actual, err := store.SearchRef(context.Background(), session, frequentRef, "diagnostic", tc.limit)
 		if err != nil || len(actual) != tc.want {
@@ -149,4 +154,50 @@ func TestSearchByRef(t *testing.T) {
 			t.Fatalf("unexpected result for %s: %+v", tc.ref, r)
 		}
 	}
+
+	t.Run("batch lookup budgets and isolation", func(t *testing.T) {
+		type item struct {
+			Hits      json.RawMessage
+			Page      *archive.Page
+			Truncated bool
+			Error     string
+		}
+		batch := func(tool, args string) []item {
+			t.Helper()
+			r := call(session, tool, args)
+			var response struct{ Results []item }
+			if r.IsError || json.Unmarshal([]byte(r.Content[0].Text), &response) != nil {
+				t.Fatalf("unexpected %s response: %+v", tool, r)
+			}
+			return response.Results
+		}
+		found := batch("foldport_search_batch", fmt.Sprintf(`{"items":[{"ref":%q,"query":%q,"limit":1},{"ref":%q,"query":"private evidence"},{"query":"zznomatchzz"}]}`, ref, second, foreign[0]))
+		var locations []archive.RefHit
+		if len(found) != 3 || found[0].Error != "" || json.Unmarshal(found[0].Hits, &locations) != nil || !slices.Equal(locations, hits[:1]) ||
+			!strings.Contains(found[1].Error, "reference not found in this conversation") || string(found[2].Hits) != "[]" || found[2].Truncated {
+			t.Fatalf("expected source offsets, isolated foreign error, and a separate empty match: %+v", found)
+		}
+		bounded := batch("foldport_search_batch", fmt.Sprintf(`{"max_bytes":1024,"items":[{"ref":%q,"query":"diagnostic","limit":20},{"ref":%q,"query":%q,"limit":1}]}`, frequentRef, ref, second))
+		if len(bounded) != 2 || !bounded[0].Truncated || bounded[1].Truncated || len(bounded[0].Hits)+len(bounded[1].Hits) > 1024 || string(bounded[1].Hits) == "[]" {
+			t.Fatalf("expected bounded hits with room for both queries: %+v", bounded)
+		}
+		pages := batch("foldport_retrieve_batch", fmt.Sprintf(`{"max_bytes":1024,"items":[{"ref":%q,"offset":%d},{"ref":%q},{"ref":%q,"offset":1},{"ref":%q,"offset":%d,"max_bytes":64}]}`,
+			ref, len("准备\n"), foreign[0], ref, ref, hits[0].Offset))
+		if len(pages) != 4 || pages[0].Page == nil || pages[3].Page == nil ||
+			!strings.Contains(pages[1].Error, "reference not found in this conversation") || !strings.Contains(pages[2].Error, "invalid archive page range") {
+			t.Fatalf("expected working pages alongside isolated item errors: %+v", pages)
+		}
+		p, match := pages[0].Page, pages[3].Page
+		if !utf8.ValidString(p.Text) || p.Next <= p.Offset || p.Next != p.Offset+len(p.Text) || len(p.Text)+len(match.Text) > 1024 || match.Text != page.Text {
+			t.Fatalf("expected UTF-8 cursor before the next byte and unchanged match excerpt: %+v, %+v", p, match)
+		}
+		follow := batch("foldport_retrieve_batch", fmt.Sprintf(`{"items":[{"ref":%q,"offset":%d,"max_bytes":64}]}`, ref, p.Next))
+		if len(follow) != 1 || follow[0].Page == nil || follow[0].Page.Offset != p.Next || follow[0].Page.Text != strings.Repeat("界", 21) {
+			t.Fatalf("batch cursor did not resume on the next complete rune: %+v", follow)
+		}
+		tooMany := `{"items":[` + strings.Repeat(`{"query":"diagnostic"},`, 8) + `{"query":"diagnostic"}]}`
+		if result := call(session, "foldport_search_batch", tooMany); !result.IsError {
+			t.Fatal("accepted a batch of more than eight queries")
+		}
+	})
 }

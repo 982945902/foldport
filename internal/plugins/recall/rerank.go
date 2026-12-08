@@ -21,7 +21,10 @@ const (
 	rankPool      = 12
 )
 
-type reranker struct{ model provider.Model }
+type reranker struct {
+	model     provider.Model
+	remaining *int // set only on the copy used for a sequential batch
+}
 
 var Rerank = pluginrt.Plugin{
 	ID: "search_rerank", API: pluginrt.APIVersion, Provides: []string{rerankService},
@@ -36,13 +39,13 @@ var Rerank = pluginrt.Plugin{
 		if err != nil {
 			return err
 		}
-		return h.Provide(rerankService, &reranker{model})
+		return h.Provide(rerankService, &reranker{model: model})
 	},
 }
 
 // Single ASCII terms cover common exact searches such as symbols and paths.
 func (rank *reranker) enabled(query string) bool {
-	if rank == nil {
+	if rank == nil || rank.remaining != nil && *rank.remaining == 0 {
 		return false
 	}
 	for _, r := range strings.TrimSpace(query) {
@@ -89,6 +92,9 @@ func rerankHits[T archive.Hit | archive.ContextHit](ctx context.Context, rank *r
 	n := len(candidates)
 	if n < 2 {
 		return hits, nil
+	}
+	if rank.remaining != nil {
+		*rank.remaining -= 1
 	}
 	passages := make([]string, n)
 	for i := range passages {

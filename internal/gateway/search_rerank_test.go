@@ -23,6 +23,7 @@ func TestSearchRerankCanary(t *testing.T) {
 	var calls atomic.Int32
 	var invalid atomic.Bool
 	var stall atomic.Bool
+	var stallNext atomic.Bool
 	judge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		var req struct {
@@ -39,7 +40,7 @@ func TestSearchRerankCanary(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if stall.Load() {
+		if stall.Load() || stallNext.Swap(false) {
 			<-r.Context().Done()
 			return
 		}
@@ -195,4 +196,34 @@ func TestSearchRerankCanary(t *testing.T) {
 	if hits := tool("pilot", "foldport_search", "why trim", 1); !slices.Equal(hits, before) || calls.Load() != 6 {
 		t.Fatalf("missing credentials should preserve local ranking without another request: hits %+v, calls %d", hits, calls.Load())
 	}
+
+	t.Run("context batch rerank budget and fallback", func(t *testing.T) {
+		t.Setenv("FOLDPORT_TEST_JEV_KEY", "test-key")
+		if err := srv.Reload(); err != nil {
+			t.Fatal(err)
+		}
+		selectProfile("")
+		local := tool("pilot", "search_context", "folding rationale", 2)
+		selectProfile("pilot")
+		start := calls.Load()
+		stallNext.Store(true)
+		w := request(http.MethodPost, "/mcp", "pilot", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_context_batch","arguments":{"items":[{"query":"folding rationale","limit":2},{"query":"folding rationale","limit":2},{"query":"folding rationale","limit":2}]}}}`)
+		var receipt struct {
+			Result struct {
+				IsError bool
+				Content []struct{ Text string }
+			}
+		}
+		var result struct {
+			Results []struct{ Hits []archive.Hit }
+		}
+		if json.Unmarshal(w.Body.Bytes(), &receipt) != nil || receipt.Result.IsError || len(receipt.Result.Content) != 1 ||
+			json.Unmarshal([]byte(receipt.Result.Content[0].Text), &result) != nil || len(result.Results) != 3 {
+			t.Fatalf("invalid batch response: %s", w.Body)
+		}
+		if calls.Load()-start != 2 || !slices.Equal(result.Results[0].Hits, local) ||
+			!slices.Equal(result.Results[1].Hits, contextHits) || !slices.Equal(result.Results[2].Hits, local) {
+			t.Fatalf("expected timeout fallback, scored hits, then budget fallback: %+v (%d calls)", result.Results, calls.Load()-start)
+		}
+	})
 }

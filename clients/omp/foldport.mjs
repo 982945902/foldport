@@ -18,7 +18,10 @@ const api = 'foldport-openai-responses'; // A custom stream must not replace the
 const requestKey = Symbol.for('foldport.omp.responses.request.v1');
 const request = globalThis[requestKey] ??= new AsyncLocalStorage();
 const toolPrefix = '[Foldport] ';
-const advisorToolNames = new Set(['foldport_submit_summary', 'foldport_expand', 'foldport_retrieve', 'foldport_search']);
+const advisorToolNames = new Set([
+  'foldport_submit_summary', 'foldport_expand', 'foldport_retrieve', 'foldport_search',
+  'foldport_search_batch', 'search_context_batch', 'foldport_retrieve_batch',
+]);
 const extensionPath = fileURLToPath(import.meta.url);
 
 // OMP joins an upgraded extension before suspending the preceding one. During

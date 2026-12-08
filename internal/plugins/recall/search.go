@@ -33,6 +33,13 @@ func mountSearch(h pluginrt.Host, raw json.RawMessage) error {
 	if err := registerTool(h, a, tool, rank.searchTool); err != nil {
 		return err
 	}
+	if err := registerTool(h, a, pluginrt.Tool{
+		Name: "foldport_search_batch", Target: "archive.search.batch",
+		Description: "Search this conversation for up to 8 independent queries in one call. Each item accepts query, optional exact archive ref, and limit. Use original_ref when available. Results follow item order and contain hits or an item error. max_bytes caps combined hit arrays, default 16 KiB. truncated indicates omitted hits.",
+		InputSchema: batchSchema(archiveQuerySchema),
+	}, rank.searchBatch(searchArchiveBatchItem)); err != nil {
+		return err
+	}
 	if err := registerFoldInventory(h, a); err != nil {
 		return err
 	}
@@ -46,22 +53,33 @@ func mountSearch(h pluginrt.Host, raw json.RawMessage) error {
 		return err
 	}
 	native := h.Service("jev.native") != nil
-	return registerTool(h, a, pluginrt.Tool{Name: "search_context", Description: "Search conversation archives for original evidence, folds, and summaries. To read a hit, use original_ref when present, otherwise use ref. source=summary_only means the original is unavailable.", InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1}},"required":["query"],"additionalProperties":false}`), Target: "archive.search.context"}, func(ctx context.Context, store *archive.Store, c *pluginrt.Call, args json.RawMessage) (any, error) {
-		a := queryArgs{Limit: 5}
-		if err := pluginrt.Decode(args, &a); err != nil {
-			return nil, err
-		}
-		hits, err := store.SearchContext(ctx, c.Session, a.Query, a.Limit, native && c.Header.Get("X-Foldport-Jev-Ccr") == "1")
-		if err != nil {
-			return nil, err
-		}
-		return rerankHits(ctx, rank, a.Query, hits, func(hit archive.ContextHit) string { return hit.Snippet })
-	})
+	if err := registerTool(h, a, pluginrt.Tool{Name: "search_context", Description: "Search conversation archives for original evidence, folds, and summaries. To read a hit, use original_ref when present, otherwise use ref. source=summary_only means the original is unavailable.", InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1}},"required":["query"],"additionalProperties":false}`), Target: "archive.search.context"}, func(ctx context.Context, store *archive.Store, c *pluginrt.Call, args json.RawMessage) (any, error) {
+		return rank.searchContext(ctx, store, c, args, native)
+	}); err != nil {
+		return err
+	}
+	return registerTool(h, a, pluginrt.Tool{
+		Name: "search_context_batch", Target: "archive.search.context.batch",
+		Description: "Search this conversation's original evidence, folds, and summaries for up to 8 independent queries. Each item accepts query and limit. Use original_ref when available. Results follow item order and contain hits or an item error. max_bytes caps combined hit arrays, default 16 KiB. truncated indicates omitted hits.",
+		InputSchema: batchSchema(contextQuerySchema),
+	}, rank.searchBatch(searchContextBatchItem(native)))
 }
 
 type queryArgs struct {
 	Query string `json:"query"`
 	Limit int    `json:"limit"`
+}
+
+func (rank *reranker) searchContext(ctx context.Context, store *archive.Store, c *pluginrt.Call, args json.RawMessage, native bool) ([]archive.ContextHit, error) {
+	a := queryArgs{Limit: 5}
+	if err := pluginrt.Decode(args, &a); err != nil {
+		return nil, err
+	}
+	hits, err := store.SearchContext(ctx, c.Session, a.Query, a.Limit, native && c.Header.Get("X-Foldport-Jev-Ccr") == "1")
+	if err != nil {
+		return nil, err
+	}
+	return rerankHits(ctx, rank, a.Query, hits, func(hit archive.ContextHit) string { return hit.Snippet })
 }
 
 func validQuery(query string) bool {

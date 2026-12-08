@@ -59,7 +59,7 @@ func IsCompression(name string) bool { return foldportTool(name, "compress") }
 
 // IsRecovery identifies calls that deliberately read original archive data.
 func IsRecovery(name string) bool {
-	if foldportTool(name, "foldport_retrieve") || foldportTool(name, "foldport_expand") {
+	if isFoldportRecovery(name) {
 		return true
 	}
 	switch strings.TrimPrefix(name, "functions.") {
@@ -67,6 +67,10 @@ func IsRecovery(name string) bool {
 		return true
 	}
 	return false
+}
+
+func isFoldportRecovery(name string) bool {
+	return foldportTool(name, "foldport_retrieve") || foldportTool(name, "foldport_retrieve_batch") || foldportTool(name, "foldport_expand")
 }
 
 func archiveRef(s string) bool {

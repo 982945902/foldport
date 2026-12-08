@@ -30,6 +30,13 @@ var Retrieve = pluginrt.Plugin{ID: "retrieve", API: pluginrt.APIVersion, Require
 	if err := registerTool(h, a, pluginrt.Tool{Name: "foldport_retrieve", Description: "Read an original using its exact case-sensitive Foldport ref from this conversation. Use read for local:// artifacts. Omit offset for the first page, copy next_offset verbatim for later pages, and stop when it is absent.", InputSchema: json.RawMessage(pageSchema), Target: "archive.retrieve.page"}, readPage("")); err != nil {
 		return err
 	}
+	if err := registerTool(h, a, pluginrt.Tool{
+		Name: "foldport_retrieve_batch", Target: "archive.retrieve.batch",
+		Description: "Read one page from each of up to 8 exact archive refs in this conversation. Each item accepts ref, offset, and max_bytes. Results follow item order and contain a page or an item error. The outer max_bytes caps all page text, default 16 KiB. Copy each page's next_offset to continue that ref.",
+		InputSchema: batchSchema(pageSchema),
+	}, retrieveBatch); err != nil {
+		return err
+	}
 	return endpoint(h, a, "archive.get", byRef(func(ctx context.Context, store *archive.Store, session, ref string) (any, error) {
 		return store.Get(ctx, session, ref)
 	}))
