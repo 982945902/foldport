@@ -43,15 +43,17 @@ func (n *Nudges) offer(owner summaryOwner, window, tokens, pending int) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	state := n.byOwner[owner]
-	fresh := state.window != window || tokens < state.baseline
+	fresh := state.window != window
 	if fresh {
 		state = nudgeState{window: window, baseline: tokens}
+	} else {
+		state.baseline = min(state.baseline, tokens)
+		state.shown = min(state.shown, tokens)
 	}
 	pressure := tokens >= window*75/100
 	grown := tokens-max(state.baseline, state.shown) >= nudgeCadence
-	first := fresh && tokens >= window*45/100
 	show := pressure && pending >= max(5000, (window+50)/100) && (!state.pressureShown || grown) ||
-		!pressure && pending >= nudgeGrowth && (grown || first)
+		!pressure && pending >= nudgeGrowth && (grown || fresh)
 	state.pressureShown = pressure && (state.pressureShown || show)
 	if show {
 		state.shown = tokens

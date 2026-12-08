@@ -255,10 +255,11 @@ curl --fail -X PUT "$backup" -H "X-Foldport-Session: $session" \
 
 #### 1. Folding Thresholds & `foldport_submit_summary`
 - **`migrated` thresholds** (estimated locally from text tokens; prefers OMP-reported model window, otherwise `context_tokens` defaulting to `131,072`; image/file payloads are excluded):
-  - Standard prompt: `>= 22,500` tokens grown since baseline **and** `>= 50,000` foldable tokens.
-  - First contact with long history: `>= 45%` window utilization **and** `>= 50,000` foldable tokens.
+  - Standard prompt grows by at least 22,500 tokens from the latest low point of the current offer interval and has at least 50,000 foldable tokens.
+  - First eligible request with at least 50,000 foldable tokens can receive an offer at any window utilization.
   - High-water mark (`>= 75%` window): triggers once foldable tokens reach `max(5,000, 1% of window)`.
   - Always preserves user messages, the last 3 input items, and ~5,000 trailing tokens.
+- The `migrated` profile applies a submitted summary on the next request that matches its original range. It also applies previously queued summaries when their ranges match. Custom profiles can opt in to delayed application with `batch_apply_submitted`.
 - **Short Offer-ID Protocol**: Clients declaring `foldport_submit_summary` receive up to 64 short `offer_id`s per turn (valid for 10 minutes by default, bounded by shorter raw retention) with byte budgets for summaries and optional topics. Submitting `{"summaries":[{"offer_id":"o_…","summary":"…","topic":"optional"}]}` returns ordered `ref`s or per-item errors; duplicate valid submissions return the original ref. Clients declaring only legacy `compress` still receive hash-delimited ranges and submit `{"content":"…"}` (`min_summary_chars` defaults to 50 UTF-16 units per batch; `max_summary_chars` defaults to 20,000 per segment). Logs correlate `request_id` (`X-Foldport-Request-ID`), `batch_id`, and `offer_id`.
 - For profiles with offer replay, the first eligible high-pressure request can issue a notice. Further notices under sustained pressure follow the token-growth cadence. At the 24 KiB replay budget, existing notices stay in the forwarded prefix and new ones wait for a history fold or compaction.
 

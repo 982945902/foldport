@@ -179,6 +179,14 @@ func TestPendingSubmittedFoldDoesNotReduceNudgePressure(t *testing.T) {
 	if err != nil || !offered || !bytes.Contains(projected, []byte(old)) || bytes.Contains(projected, []byte(summary)) {
 		t.Fatalf("the live prompt should still trigger offers while the first summary is pending: offered=%t, %v", offered, err)
 	}
+
+	p.BatchApplySubmitted = false
+	for range 2 {
+		projected, err := Project(ctx, store, session, 0, body, p)
+		if err != nil || bytes.Contains(projected, []byte(old)) || !bytes.Contains(projected, []byte(active)) || bytes.Count(projected, []byte(summary)) != 1 {
+			t.Fatalf("disabling batching should apply the saved summary and keep the active input: %v", err)
+		}
+	}
 }
 
 func TestOfferCadenceAfterReplayInvalidation(t *testing.T) {
@@ -205,7 +213,7 @@ func TestOfferCadenceAfterReplayInvalidation(t *testing.T) {
 				body := fmt.Appendf(nil, `{"tools":[{"type":"function","name":"foldport_submit_summary","description":"Foldport history"}],"tool_choice":%q,"input":[%s]}`, choice, strings.Join(input, ","))
 				out, offered, err := ProjectWithOffers(ctx, store, session, 0, body, p)
 				visible := bytes.Contains(out, []byte(notice))
-				if err != nil || offered != wantOffer || visible != wantOffer {
+				if err != nil || offered != wantOffer || (wantOffer && !visible) {
 					t.Fatalf("tool_choice=%s: new offer=%v, visible notice=%v, want %v (error: %v)", choice, offered, visible, wantOffer, err)
 				}
 				return out
@@ -214,14 +222,16 @@ func TestOfferCadenceAfterReplayInvalidation(t *testing.T) {
 			if transition == "omp compaction" {
 				p = p.WithCompactionBoundary("after")
 				input = input[2:]
-				project("none", false)
+				if bytes.Contains(project("none", false), []byte(notice)) {
+					t.Fatal("compaction should clear the old notice")
+				}
 			} else {
 				id := strings.TrimSuffix(string(pattern.Find(initial)), " (items")
 				if _, err := SubmitSummary(ctx, store, session, 0, p, id, "", summary); err != nil {
 					t.Fatal(err)
 				}
 			}
-			baseline := project("auto", false)
+			baseline := project("auto", true)
 			if transition == "committed fold" && !bytes.Contains(baseline, []byte(summary)) {
 				t.Fatal("expected the committed summary to replace the offered range")
 			}
@@ -230,7 +240,7 @@ func TestOfferCadenceAfterReplayInvalidation(t *testing.T) {
 			input = append(input, message("user", strings.Repeat("more", nudgeCadence/2)))
 			next := project("auto", true)
 			if tokens := textTokens(next); tokens >= p.window*45/100 {
-				t.Fatalf("offer returned at %d tokens, want below the first-offer threshold", tokens)
+				t.Fatalf("offer returned at %d tokens, want below 45%% of the window", tokens)
 			}
 		})
 	}
@@ -249,12 +259,15 @@ func TestNudgeCadenceAndColdHistory(t *testing.T) {
 		{72500, 50000, true},
 		{85000, 65000, false},
 		{95000, 65000, true},
+		{85000, 65000, false},
+		{107499, 65000, false},
+		{107500, 65000, true},
 	} {
 		if got := n.offer(owner, 250000, c.tokens, c.pending); got != c.want {
 			t.Fatalf("tokens=%d pending=%d: nudge=%v, want %v", c.tokens, c.pending, got, c.want)
 		}
 	}
-	if !n.offer(summaryOwner{session: "recovered"}, 200000, 90000, 50000) {
+	if !n.offer(summaryOwner{session: "recovered"}, 1000000, 90000, 50000) {
 		t.Fatal("a restored session with enough eligible history should get an offer")
 	}
 }

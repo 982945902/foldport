@@ -71,6 +71,17 @@ func projectTokenNudge(ctx context.Context, store *archive.Store, session string
 }
 
 func applySubmittedFolds(ctx context.Context, store *archive.Store, session string, body []byte, items []item, views []archive.FoldView, p Policy, now time.Time) ([]archive.FoldView, error) {
+	if !p.BatchApplySubmitted {
+		for _, view := range views {
+			if !view.SubmittedAt.IsZero() {
+				if err := store.ApplySubmittedFolds(ctx, session, views); err != nil {
+					return nil, err
+				}
+				break
+			}
+		}
+		return views, nil
+	}
 	var oldest time.Time
 	count := 0
 	savings := 0
