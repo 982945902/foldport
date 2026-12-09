@@ -94,7 +94,7 @@ func TestToolOutputTrim(t *testing.T) {
 	atLimit := strings.Repeat("exact-limit progress\n", 20)
 	atLimit += strings.Repeat("x", 512-len(atLimit))
 	args, _ := json.Marshal(map[string]string{"command": "sshpass -e ssh build-box 'python -' <<'PY'\nrun_build()\nPY"})
-	js := "print(await sh('sshpass -e ssh build-box run_build'))\n" + strings.Repeat("// parameters for the synthetic benchmark α\r\n", 80) + "print('finished')"
+	js := "print(await sh('sshpass -e ssh build-box run_build'))\r\nprint('second line')\u2028print('third line')\n" + strings.Repeat("// parameters for the synthetic benchmark α\r\n", 80) + "print('finished')"
 	jsAtLimit := strings.Repeat("x", 1024)
 	jsSilent := "// " + strings.Repeat("configure probe; ", 80)
 	jsMedia := "// " + strings.Repeat("prepare image; ", 80)
@@ -207,6 +207,18 @@ func TestToolOutputTrim(t *testing.T) {
 		scriptView.Title != "Synthetic build" || !strings.Contains(scriptView.Code, "run_build") || len(scriptView.Code) >= len(js)/2 ||
 		scripts["eval-limit"] != evalArgs("js", jsAtLimit) || scripts["eval-py"] != evalArgs("py", js) {
 		t.Fatal("script preview lost metadata, or shortened an unsupported input")
+	}
+	for _, line := range strings.FieldsFunc(scriptView.Code, func(r rune) bool {
+		return r == '\n' || r == '\r' || r == '\u2028' || r == '\u2029'
+	}) {
+		if !strings.HasPrefix(line, "// ") {
+			t.Fatalf("historical script preview exposes executable source: %q", line)
+		}
+	}
+	if !strings.Contains(scriptView.Code, "Historical preview only.") ||
+		!strings.Contains(scriptView.Code, `// Source excerpt: "print(`) ||
+		!strings.Contains(scriptView.Code, "print('second line') print('third line')") {
+		t.Fatal("historical script preview lost its reuse guidance or quoted source excerpt")
 	}
 	originals[scriptRef] = js
 	for id, original := range map[string]string{"eval-silent": jsSilent, "eval-media": jsMedia} {

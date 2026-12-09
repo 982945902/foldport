@@ -2,6 +2,7 @@ package jev
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 
 	"foldport/internal/archive"
@@ -65,8 +66,8 @@ func (x *exchange) matchesEvalProof(saved string) bool {
 
 func (s evalScript) replacement(ref, tool string) []byte {
 	preview := "// [Foldport archived eval script: " + ref + "]\n" +
-		"// Read the original with " + tool + `({"ref":"` + ref + `"}).` + "\n" +
-		"// Source preview: " + head(s.source, 256)
+		"// Historical preview only. Before reusing this script, retrieve the complete original with " + tool + `({"ref":"` + ref + `"}).` + "\n" +
+		"// Source excerpt: " + strconv.Quote(head(s.source, 256))
 	code, _ := json.Marshal(preview)
 	var args strings.Builder
 	args.Grow(len(s.call.args) - len(s.code.data) + len(code))
