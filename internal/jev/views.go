@@ -20,6 +20,7 @@ import (
 
 type replacement struct {
 	proof string
+	ref   string
 	value []byte // JSON string containing the recoverable pointer
 }
 
@@ -28,6 +29,8 @@ type Views struct {
 	tool    string
 	byID    map[string]replacement
 	scripts map[string]replacement
+	store   *archive.Store
+	session string
 }
 
 func (v Views) Armed() bool { return v.armed }
@@ -428,7 +431,7 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 		}
 		value, _ := json.Marshal(text)
 		wireProof, _, _ := strings.Cut(row.Proof, ".")
-		v.byID[row.CallID] = replacement{wireProof, value}
+		v.byID[row.CallID] = replacement{proof: wireProof, ref: row.Ref, value: value}
 	}
 	for _, script := range scripts {
 		row := want[script.row]
@@ -438,8 +441,9 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 		if v.scripts == nil {
 			v.scripts = make(map[string]replacement)
 		}
-		v.scripts[script.call.id] = replacement{row.Proof, script.value}
+		v.scripts[script.call.id] = replacement{proof: row.Proof, ref: row.Ref, value: script.value}
 	}
+	v.store, v.session = store, session
 	return v, nil
 }
 
@@ -462,11 +466,13 @@ func (v Views) Render(ctx context.Context, body []byte) ([]byte, error) {
 	}
 	var batch [8]wireEdit
 	edits := batch[:0]
+	var refs []string
 	trace := promptstats.From(ctx)
 	for _, x := range r.results {
 		output, script := v.byID[x.id], v.scripts[x.id]
 		if script.value != nil && x.matchesEvalProof(script.proof) {
 			edits = append(edits, wireEdit{x.arguments, script.value})
+			refs = append(refs, script.ref)
 			if trace != nil {
 				proof, _, _ := strings.Cut(script.proof, ".")
 				trace.RecordPointer(x.id, "arguments", proof, x.arguments.data, script.value)
@@ -482,6 +488,7 @@ func (v Views) Render(ctx context.Context, body []byte) ([]byte, error) {
 		proof := x.proof(o)
 		if output.proof == proof {
 			edits = append(edits, wireEdit{x.output, output.value})
+			refs = append(refs, output.ref)
 			if trace != nil {
 				trace.RecordPointer(x.id, "output", proof, x.output.data, output.value)
 			}
@@ -501,5 +508,6 @@ func (v Views) Render(ctx context.Context, body []byte) ([]byte, error) {
 		last = edit.original.at + len(edit.original.data)
 	}
 	out.Write(body[last:])
+	v.store.RememberArchiveRefs(ctx, v.session, refs)
 	return out.Bytes(), nil
 }

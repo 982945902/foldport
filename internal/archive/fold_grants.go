@@ -244,6 +244,9 @@ func (s *Store) CommitHistoryOffer(ctx context.Context, session string, ttl time
 	err = tx.QueryRowContext(ctx, `SELECT first,past,start_ref,end_ref,batch,expires,source_expiry,reason FROM history_fold_grants WHERE session=? AND id=?`,
 		session, id).Scan(&first, &past, &submission.StartRef, &submission.EndRef, &batch, &expires, &sourceExpiry, &reason)
 	if errors.Is(err, sql.ErrNoRows) {
+		if s.issued.live(issuedKey{session: session, ref: id, offer: true}) {
+			return "", &FoldOfferRejection{Reason: "issued_offer_missing"}
+		}
 		return "", &FoldOfferRejection{Reason: "unknown_offer"}
 	}
 	if err != nil {

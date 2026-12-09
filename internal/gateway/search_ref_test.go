@@ -161,6 +161,8 @@ func TestSearchByRef(t *testing.T) {
 			Page      *archive.Page
 			Truncated bool
 			Error     string
+			Code      string
+			TicketID  int64 `json:"ticket_id"`
 		}
 		batch := func(tool, args string) []item {
 			t.Helper()
@@ -190,7 +192,7 @@ func TestSearchByRef(t *testing.T) {
 		pages := batch("foldport_retrieve_batch", fmt.Sprintf(`{"max_bytes":1024,"items":[{"ref":%q,"offset":%d},{"ref":%q},{"ref":%q,"offset":1},{"ref":%q,"offset":%d,"max_bytes":64}]}`,
 			ref, len("准备\n"), foreign[0], ref, ref, hits[0].Offset))
 		if len(pages) != 4 || pages[0].Page == nil || pages[3].Page == nil ||
-			!strings.Contains(pages[1].Error, "reference not found in this conversation") || !strings.Contains(pages[2].Error, "invalid archive page range") {
+			pages[1].Code != "archive_ref_not_found" || pages[1].TicketID != 0 || pages[2].Code != "invalid_page_range" || pages[2].TicketID != 0 {
 			t.Fatalf("expected working pages alongside isolated item errors: %+v", pages)
 		}
 		p, match := pages[0].Page, pages[3].Page

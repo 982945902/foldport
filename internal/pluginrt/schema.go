@@ -46,7 +46,8 @@ func (p *Profile) InvokeTool(ctx context.Context, call *Call, t Tool, args json.
 		return nil, fmt.Errorf("unknown tool %q", t.Name)
 	}
 	if err := validateJSON(schema, args); err != nil {
-		return nil, fmt.Errorf("invalid arguments for %s: %w", t.Name, err)
+		return nil, &ToolInputError{Code: "invalid_arguments", Message: fmt.Sprintf("invalid arguments for %s: %v", t.Name, err),
+			Recovery: &ToolRecovery{Action: "check_tool_schema", Tool: t.Name}}
 	}
 	return p.Invoke(ctx, call, t.Target, args, nil)
 }

@@ -116,6 +116,7 @@ func TestSummaryOfferProtocol(t *testing.T) {
 		Ref      string `json:"ref"`
 		Error    string `json:"error"`
 		TicketID int64  `json:"ticket_id"`
+		Code     string `json:"code"`
 	}
 	submit := func(owner string, ids ...string) []result {
 		t.Helper()
@@ -130,7 +131,7 @@ func TestSummaryOfferProtocol(t *testing.T) {
 		}
 		return receipt.Results
 	}
-	if cross := submit("other", id0)[0]; cross.Ref != "" || !strings.Contains(cross.Error, "no longer active") {
+	if cross := submit("other", id0)[0]; cross.Ref != "" || cross.TicketID != 0 || cross.Code != "unknown_offer" || !strings.Contains(cross.Error, "no longer active") {
 		t.Fatalf("cross-session offer accepted: %+v", cross)
 	}
 	tooLarge := map[string]any{"summaries": []map[string]string{{"offer_id": id0, "summary": strings.Repeat("内容", 3600)}}}
@@ -139,7 +140,7 @@ func TestSummaryOfferProtocol(t *testing.T) {
 		t.Fatalf("oversized offer should return the encoded size and limit: %s", text)
 	}
 	mixed := submit(session, "fp_not_an_offer", id0)
-	if mixed[0].Error == "" || mixed[0].TicketID == 0 || mixed[1].OfferID != id0 || !strings.HasPrefix(mixed[1].Ref, "fp_") || mixed[1].Error != "" {
+	if mixed[0].Error == "" || mixed[0].TicketID != 0 || mixed[0].Code != "invalid_id" || mixed[1].OfferID != id0 || !strings.HasPrefix(mixed[1].Ref, "fp_") || mixed[1].Error != "" {
 		t.Fatalf("invalid item affected the valid summary: %+v", mixed)
 	}
 	// A fork changing only the later range leaves the earlier prefix valid.
@@ -151,7 +152,7 @@ func TestSummaryOfferProtocol(t *testing.T) {
 		t.Fatalf("non-idempotent retry: %+v", retry)
 	}
 	changed := map[string]any{"summaries": []map[string]string{{"offer_id": id0, "summary": summary + " Updated wording."}}}
-	if text, failed := call(session, "foldport_submit_summary", changed); failed || !strings.Contains(text, "already summarized. Skip this ID") || strings.Contains(text, `"ref":`) {
+	if text, failed := call(session, "foldport_submit_summary", changed); failed || !strings.Contains(text, "already summarized. Skip this ID") || !strings.Contains(text, `"status":"covered"`) || strings.Contains(text, `"ref":`) || strings.Contains(text, `"ticket_id":`) {
 		t.Fatalf("covered offer should direct the caller to skip it: %s", text)
 	}
 	if text, failed := call(session, "foldport_retrieve", map[string]any{"ref": mixed[1].Ref, "max_bytes": 256}); failed || !strings.Contains(text, "source left") {
@@ -223,6 +224,18 @@ func TestSummaryOfferProtocol(t *testing.T) {
 	}
 	if recovered := submit(delayed, delayedID)[0]; !strings.HasPrefix(recovered.Ref, "fp_") || recovered.Error != "" {
 		t.Fatalf("same payload did not recover: %+v", recovered)
+	}
+
+	const missing = "missing-structured-offer"
+	issued := offerPattern.FindStringSubmatch(request("/v1/responses", missing, input))
+	if len(issued) != 2 {
+		t.Fatal("missing candidate for the live-grant regression")
+	}
+	if _, err := archiveDB.Exec(`DELETE FROM history_fold_grants WHERE session=? AND id=?`, missing, issued[1]); err != nil {
+		t.Fatal(err)
+	}
+	if got := submit(missing, issued[1])[0]; got.Code != "issued_offer_missing" || got.TicketID == 0 || got.Ref != "" {
+		t.Fatalf("known live grant did not raise an incident: %+v", got)
 	}
 
 	// A subminimum candidate precedes more valid ranges than one call can carry.

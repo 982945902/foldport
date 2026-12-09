@@ -153,7 +153,9 @@ func (s server) dispatch(r *http.Request, req rpcRequest) (any, *rpcError) {
 		value, err := s.profile.InvokeTool(r.Context(), call, t, p.Args)
 		text := string(value)
 		if err != nil {
-			text = ticketToolError(r.Context(), call, t, err.Error())
+			text = ticketToolError(r.Context(), call, t, err)
+		} else if trackToolRecovery(t.Target) {
+			call.RecordToolRecovery(r.Context(), t.Name)
 		}
 		content := []map[string]string{{"type": "text", "text": text}}
 		if err == nil && t.Target == "archive.search.tool" && text == "[]" {

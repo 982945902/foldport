@@ -126,7 +126,7 @@ func archiveQuery(raw json.RawMessage) (archiveSearchArgs, error) {
 func (rank *reranker) searchTool(ctx context.Context, store *archive.Store, c *pluginrt.Call, raw json.RawMessage) (any, error) {
 	a, err := archiveQuery(raw)
 	if err != nil {
-		return nil, err
+		return nil, archiveQueryError(err)
 	}
 	if a.Ref != "" {
 		return searchRef(ctx, store, c.Session, a)
@@ -134,13 +134,21 @@ func (rank *reranker) searchTool(ctx context.Context, store *archive.Store, c *p
 	return rank.archive(ctx, store, c.Session, a.Query, a.Limit, nil)
 }
 
+func archiveQueryError(err error) error {
+	return &pluginrt.ToolInputError{Code: "invalid_search_query", Message: err.Error(),
+		Recovery: &pluginrt.ToolRecovery{Action: "check_tool_schema", Tool: "foldport_search"}}
+}
+
 func searchRef(ctx context.Context, store *archive.Store, session string, a archiveSearchArgs) ([]archive.RefHit, error) {
 	if strings.HasPrefix(a.Ref, "local://") {
-		return nil, errLocalArchiveRef
+		return nil, localArchiveRef(a.Ref)
 	}
 	hits, err := store.SearchRef(ctx, session, a.Ref, a.Query, a.Limit)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, errArchiveRefNotFound
+		return nil, archiveRefNotFound(store, session, a.Ref)
+	}
+	if err != nil && (len(a.Query) > 8192 || strings.TrimSpace(a.Query) == "" || strings.TrimSpace(a.Query) == `""`) {
+		return nil, archiveQueryError(err)
 	}
 	return hits, err
 }

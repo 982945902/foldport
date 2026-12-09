@@ -2,6 +2,7 @@ package gateway_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -101,28 +102,73 @@ func TestTicketFlow(t *testing.T) {
 	const badFold = `{"name":"compress","arguments":{"content":"m00001_aaaaaaaaaaaaaaaaaaaaaaaa–m00002_bbbbbbbbbbbbbbbbbbbbbbb\nprivate summary body"}}`
 	for range 2 {
 		w := mcp("tools/call", badFold)
-		if !strings.Contains(w.Body.String(), `"isError":true`) || !strings.Contains(w.Body.String(), "invalid range header on line 1") || !strings.Contains(w.Body.String(), "Foldport ticket #") {
-			t.Fatalf("compression failure lost its receipt: %d %s", w.Code, w.Body)
+		if !strings.Contains(w.Body.String(), `"isError":true`) || !strings.Contains(w.Body.String(), "invalid range header on line 1") ||
+			!strings.Contains(w.Body.String(), `\"code\":\"invalid_compression_range\"`) || strings.Contains(w.Body.String(), "Foldport ticket #") {
+			t.Fatalf("compression misuse did not return recovery without a ticket: %d %s", w.Code, w.Body)
 		}
 	}
-	for _, tc := range []struct{ tool, ref, options, hint string }{
-		{"foldport_expand", refs[0], "", "Use foldport_retrieve"},
-		{"foldport_retrieve", "local://private-artifact.log", "", "Use read to open it"},
-		{"foldport_retrieve", strings.ToUpper(refs[0]), "", "Copy the exact case-sensitive ref"},
-		{"foldport_retrieve", refs[0], `,"offset":4000`, "copy next_offset verbatim"},
+	for _, tc := range []struct{ tool, ref, options, hint, action string }{
+		{"foldport_expand", refs[0], "", "Use foldport_retrieve", "retry"},
+		{"foldport_retrieve", "local://private-artifact.log", "", "Use read to open it", "retry"},
+		{"foldport_retrieve", strings.ToUpper(refs[0]), "", "Copy the exact case-sensitive ref", "search_again"},
+		{"foldport_retrieve", refs[0], `,"offset":3`, "copy next_offset verbatim", "restart_pagination"},
 	} {
 		args := fmt.Sprintf(`{"name":%q,"arguments":{"ref":%q%s}}`, tc.tool, tc.ref, tc.options)
-		if w := mcp("tools/call", args); !strings.Contains(w.Body.String(), `"isError":true`) || !strings.Contains(w.Body.String(), tc.hint) || !strings.Contains(w.Body.String(), "Foldport ticket #") {
+		if w := mcp("tools/call", args); !strings.Contains(w.Body.String(), `"isError":true`) || !strings.Contains(w.Body.String(), tc.hint) ||
+			!strings.Contains(w.Body.String(), `\"action\":\"`+tc.action+`\"`) || strings.Contains(w.Body.String(), "Foldport ticket #") {
 			t.Fatalf("expected actionable %s receipt: %s", tc.tool, w.Body)
 		}
 	}
 	page := mcp("tools/call", fmt.Sprintf(`{"name":"foldport_retrieve","arguments":{"ref":%q,"max_bytes":4}}`, refs[0]))
-	if !strings.Contains(page.Body.String(), `\"next_offset\":2`) || !strings.Contains(page.Body.String(), `\"text\":\"ab\"`) {
-		t.Fatalf("first page does not give the next UTF-8 boundary: %s", page.Body)
+	var pageReceipt struct {
+		Result struct{ Content []struct{ Text string } }
 	}
-	page = mcp("tools/call", fmt.Sprintf(`{"name":"foldport_retrieve","arguments":{"ref":%q,"offset":2}}`, refs[0]))
-	if strings.Contains(page.Body.String(), `\"next_offset\"`) || !strings.Contains(page.Body.String(), `\"text\":\"中def\"`) {
-		t.Fatalf("continuation does not end at the original text boundary: %s", page.Body)
+	type pageResult struct {
+		Text   string `json:"text"`
+		Offset int    `json:"offset"`
+		Next   int    `json:"next_offset"`
+		Call   struct {
+			Tool      string          `json:"tool"`
+			Arguments json.RawMessage `json:"arguments"`
+		} `json:"next_call"`
+	}
+	text := ""
+	for index, want := range []struct {
+		offset, next int
+		text         string
+	}{{0, 2, "ab"}, {2, 6, "中d"}, {6, 0, "ef"}} {
+		var continuation pageResult
+		if json.Unmarshal(page.Body.Bytes(), &pageReceipt) != nil || len(pageReceipt.Result.Content) != 1 ||
+			json.Unmarshal([]byte(pageReceipt.Result.Content[0].Text), &continuation) != nil ||
+			continuation.Offset != want.offset || continuation.Next != want.next || continuation.Text != want.text {
+			t.Fatalf("page %d has incorrect UTF-8 range: %s", index, page.Body)
+		}
+		text += continuation.Text
+		if want.next == 0 {
+			if continuation.Call.Tool != "" || text != "ab中def" {
+				t.Fatalf("incorrect terminal page: %s", page.Body)
+			}
+			break
+		}
+		if continuation.Call.Tool != "foldport_retrieve" {
+			t.Fatalf("page %d has no continuation: %s", index, page.Body)
+		}
+		page = mcp("tools/call", fmt.Sprintf(`{"name":%q,"arguments":%s}`, continuation.Call.Tool, continuation.Call.Arguments))
+	}
+	archiveDB, err := sql.Open("sqlite3", filepath.Join(state, "groups", "default", "archive.sqlite")+"?_busy_timeout=5000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archiveDB.Close()
+	if _, err := archiveDB.Exec(`DELETE FROM archive_entries WHERE session=? AND ref=?`, session, refs[0]); err != nil {
+		t.Fatal(err)
+	}
+	readOriginal := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"foldport_retrieve","arguments":{"ref":%q}}}`, refs[0])
+	if w := request(http.MethodPost, "/mcp", "other-session", readOriginal, false); strings.Contains(w.Body.String(), "Foldport ticket #") || !strings.Contains(w.Body.String(), "search_again") {
+		t.Fatalf("different session got the issued-reference incident: %s", w.Body)
+	}
+	if w := request(http.MethodPost, "/mcp", session, readOriginal, false); !strings.Contains(w.Body.String(), "Foldport ticket #") || !strings.Contains(w.Body.String(), "use_ticket") {
+		t.Fatalf("known missing original did not raise an incident: %s", w.Body)
 	}
 	failed := request(http.MethodPost, "/v1/responses", session, `{}`, true)
 	httpID, err := strconv.ParseInt(failed.Header().Get("X-Foldport-Ticket"), 10, 64)
@@ -144,7 +190,7 @@ func TestTicketFlow(t *testing.T) {
 		count int
 	}{
 		{"kind=request&status=open", 2},
-		{"kind=all&status=open", 9},
+		{"kind=all&status=open", 5},
 	} {
 		w := request(http.MethodGet, endpoint+"?"+test.query, "", "", false)
 		var page tickets.Page
@@ -161,22 +207,18 @@ func TestTicketFlow(t *testing.T) {
 		}
 	}
 	w := request(http.MethodGet, endpoint+"?status=open&session="+session, "", "", false)
-	var list struct {
-		Tickets []tickets.Ticket `json:"tickets"`
+	var list tickets.Page
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &list) != nil || len(list.Tickets) != 3 {
+		t.Fatalf("want three session incidents: %d %s", w.Code, w.Body)
 	}
-	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &list) != nil || len(list.Tickets) != 7 {
-		t.Fatalf("want seven tickets: %d %s", w.Code, w.Body)
+	if list.ToolErrors != (tickets.ToolErrors{Failures: 6, Recovered: 3}) {
+		t.Fatalf("unexpected same-session tool misuse metrics: %+v", list.ToolErrors)
 	}
 	if strings.Contains(w.Body.String(), "private summary body") || strings.Contains(w.Body.String(), "upstream-private-body") || strings.Contains(w.Body.String(), "private-artifact.log") {
 		t.Fatal("ticket contains request or response body")
 	}
-	if got := list.Tickets[5]; got.Operation != "compress" || got.Count != 2 || got.Session != session {
-		t.Fatalf("unexpected grouped compression ticket: %+v", got)
-	}
-	for i, want := range []string{"Archive pagination is out of range or misaligned", "Archive reference not found in this conversation", "OMP artifact URI used as an archive reference", "Archive reference is not a folded history block"} {
-		if got := list.Tickets[i+1]; got.Summary != want || got.Details == "" {
-			t.Fatalf("unexpected archive ticket: %+v", got)
-		}
+	if got := list.Tickets[1]; got.Operation != "foldport_retrieve" || got.Summary != "Recently issued Foldport reference unavailable" || got.Session != session {
+		t.Fatalf("unexpected genuine missing-reference ticket: %+v", got)
 	}
 	w = request(http.MethodPatch, fmt.Sprintf("%s/%d", endpoint, httpID), "", `{"status":"resolved","note":"Gateway recovered"}`, false)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Gateway recovered") {

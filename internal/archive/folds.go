@@ -353,6 +353,7 @@ func (s *Store) syncFoldOffers(ctx context.Context, session string, ttl time.Dur
 		return nil, nil, err
 	}
 	if offerIDs {
+		s.rememberOffers(session, hints, now, ttl)
 		trace.issued(ctx, session, hints)
 	}
 	return views, hints, nil

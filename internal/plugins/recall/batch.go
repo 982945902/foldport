@@ -26,10 +26,14 @@ func batchSchema(item string) json.RawMessage {
 }
 
 type batchItem struct {
-	Hits      json.RawMessage `json:"hits,omitempty"`
-	Page      *archive.Page   `json:"page,omitempty"`
-	Truncated bool            `json:"truncated,omitempty"`
-	Error     string          `json:"error,omitempty"`
+	Hits      json.RawMessage        `json:"hits,omitempty"`
+	Page      *pageResult            `json:"page,omitempty"`
+	Truncated bool                   `json:"truncated,omitempty"`
+	Error     string                 `json:"error,omitempty"`
+	Code      string                 `json:"code,omitempty"`
+	Recovery  *pluginrt.ToolRecovery `json:"recovery,omitempty"`
+	TicketID  int64                  `json:"ticket_id,omitempty"`
+	refs      []string
 }
 
 type batchArgs struct {
@@ -48,10 +52,13 @@ func parseBatch(raw json.RawMessage) (batchArgs, error) {
 	return a, nil
 }
 
-func runBatch(ctx context.Context, a batchArgs, read func(int, int) (batchItem, int, error)) (any, error) {
-	out := struct {
-		Results []batchItem `json:"results"`
-	}{Results: make([]batchItem, len(a.Items))}
+type batchResult struct {
+	Results []batchItem `json:"results"`
+}
+
+func runBatch(ctx context.Context, c *pluginrt.Call, operation string, a batchArgs, read func(int, int) (batchItem, int, error)) (any, error) {
+	out := batchResult{Results: make([]batchItem, len(a.Items))}
+	failed := false
 	remaining := a.MaxBytes
 	for i := range a.Items {
 		// Give each pending item a share of the budget and carry forward unused bytes.
@@ -60,11 +67,21 @@ func runBatch(ctx context.Context, a batchArgs, read func(int, int) (batchItem, 
 			return nil, ctx.Err()
 		}
 		if err != nil {
-			out.Results[i].Error = err.Error()
+			failed = true
+			item := &out.Results[i]
+			item.Error = err.Error()
+			input, ticket := c.ReportToolError(ctx, operation, err)
+			item.TicketID = ticket
+			if input != nil {
+				item.Code, item.Recovery = input.Code, input.Recovery
+			}
 			continue
 		}
 		out.Results[i] = result
 		remaining -= used
+	}
+	if !failed {
+		c.RecordToolRecovery(ctx, operation)
 	}
 	return out, nil
 }
@@ -107,10 +124,10 @@ func (rank *reranker) searchArchiveBatch(ctx context.Context, store *archive.Sto
 		results, searchErr = store.SearchBatch(ctx, c.Session, queries[:n])
 	}
 	limited := rank.forBatch()
-	return runBatch(ctx, a, func(i, budget int) (batchItem, int, error) {
+	return runBatch(ctx, c, "foldport_search_batch", a, func(i, budget int) (batchItem, int, error) {
 		item := items[i]
 		if item.err != nil {
-			return batchItem{}, 0, item.err
+			return batchItem{}, 0, archiveQueryError(item.err)
 		}
 		if item.args.Ref != "" {
 			hits, err := searchRef(ctx, store, c.Session, item.args)
@@ -141,7 +158,7 @@ func (rank *reranker) searchContextBatch(native bool) readTool {
 			return nil, err
 		}
 		limited := rank.forBatch()
-		return runBatch(ctx, a, func(i, budget int) (batchItem, int, error) {
+		return runBatch(ctx, c, "search_context_batch", a, func(i, budget int) (batchItem, int, error) {
 			hits, err := limited.searchContext(ctx, store, c, a.Items[i], native)
 			if err != nil {
 				return batchItem{}, 0, err
@@ -154,6 +171,7 @@ func (rank *reranker) searchContextBatch(native bool) readTool {
 func encodeBatchHits[T any](hits []T, budget int) (batchItem, int, error) {
 	data := json.RawMessage{'['}
 	truncated := false
+	var refs []string
 	for _, hit := range hits {
 		encoded, err := json.Marshal(hit)
 		if err != nil {
@@ -167,9 +185,12 @@ func encodeBatchHits[T any](hits []T, budget int) (batchItem, int, error) {
 			data = append(data, ',')
 		}
 		data = append(data, encoded...)
+		if ref := archiveReadRef(hit); ref != "" {
+			refs = append(refs, ref)
+		}
 	}
 	data = append(data, ']')
-	return batchItem{Hits: data, Truncated: truncated}, len(data), nil
+	return batchItem{Hits: data, Truncated: truncated, refs: refs}, len(data), nil
 }
 
 func retrieveBatch(ctx context.Context, store *archive.Store, c *pluginrt.Call, raw json.RawMessage) (any, error) {
@@ -177,7 +198,7 @@ func retrieveBatch(ctx context.Context, store *archive.Store, c *pluginrt.Call, 
 	if err != nil {
 		return nil, err
 	}
-	return runBatch(ctx, a, func(i, budget int) (batchItem, int, error) {
+	return runBatch(ctx, c, "foldport_retrieve_batch", a, func(i, budget int) (batchItem, int, error) {
 		page := pageArgs{Max: 8192}
 		if err := pluginrt.Decode(a.Items[i], &page); err != nil {
 			return batchItem{}, 0, err

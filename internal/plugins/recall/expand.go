@@ -25,7 +25,7 @@ var Expand = pluginrt.Plugin{ID: "expand", API: pluginrt.APIVersion, Requires: [
 	if err := h.Provide("archive.expand", true); err != nil {
 		return err
 	}
-	if err := registerTool(h, a, pluginrt.Tool{Name: "foldport_expand", Description: "Read ordered Responses items from a folded history block in this conversation. Use foldport_retrieve for tool outputs and other archive refs. Concatenate text pages at next_offset to obtain the original JSON array.", InputSchema: json.RawMessage(pageSchema), Target: "archive.expand.page"}, readPage(history.BlockKind)); err != nil {
+	if err := registerTool(h, a, pluginrt.Tool{Name: "foldport_expand", Description: "Read ordered Responses items from a folded history block in this conversation. Use foldport_retrieve for tool outputs and other archive refs. Follow next_call and concatenate the returned text to obtain the original JSON array.", InputSchema: json.RawMessage(pageSchema), Target: "archive.expand.page"}, readPage(history.BlockKind)); err != nil {
 		return err
 	}
 	return endpoint(h, a, "history.original", byRef(func(ctx context.Context, store *archive.Store, session, ref string) (any, error) {

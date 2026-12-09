@@ -46,17 +46,31 @@ func registerTool(h pluginrt.Host, a *scoped.Archive, t pluginrt.Tool, read read
 		if err != nil {
 			return nil, err
 		}
-		return json.Marshal(value)
+		result, err := json.Marshal(value)
+		if err == nil {
+			store.RememberArchiveRefs(ctx, c.Session, archiveResultRefs(value))
+		}
+		return result, err
 	}}); err != nil {
 		return err
 	}
 	return h.Tool(t)
 }
 
-var (
-	errLocalArchiveRef    = errors.New("local:// is an OMP artifact URI. Use read to open it, or pass an exact Foldport archive ref.")
-	errArchiveRefNotFound = errors.New("reference not found in this conversation. Copy the exact case-sensitive ref from a Foldport result in this conversation.")
-)
+func localArchiveRef(ref string) *pluginrt.ToolInputError {
+	return &pluginrt.ToolInputError{Code: "local_artifact_uri", Message: "local:// is an OMP artifact URI. Use read to open it, or pass an exact Foldport archive ref.",
+		Recovery: &pluginrt.ToolRecovery{Action: "retry", Tool: "read", Arguments: map[string]any{"path": ref}}}
+}
+
+func archiveRefNotFound(store *archive.Store, session, ref string) *pluginrt.ToolInputError {
+	issued := store.ArchiveRefWasIssued(session, ref)
+	recovery := &pluginrt.ToolRecovery{Action: "search_again", Tool: "foldport_search"}
+	if issued {
+		recovery = &pluginrt.ToolRecovery{Action: "use_ticket"}
+	}
+	return &pluginrt.ToolInputError{Code: "archive_ref_not_found", Message: "reference not found in this conversation. Copy the exact case-sensitive ref from a Foldport result in this conversation.",
+		Recovery: recovery, Incident: issued}
+}
 
 const pageSchema = `{"type":"object","properties":{"ref":{"type":"string"},"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":4,"maximum":65536}},"required":["ref"],"additionalProperties":false}`
 
@@ -64,6 +78,16 @@ type pageArgs struct {
 	Ref    string `json:"ref"`
 	Offset int    `json:"offset"`
 	Max    int    `json:"max_bytes"`
+}
+
+type pageResult struct {
+	archive.Page
+	NextCall *pluginrt.ToolRecovery `json:"next_call,omitempty"`
+}
+
+func pageCall(action, tool, ref string, offset, maxBytes int) *pluginrt.ToolRecovery {
+	return &pluginrt.ToolRecovery{Action: action, Tool: tool,
+		Arguments: map[string]any{"ref": ref, "offset": offset, "max_bytes": maxBytes}}
 }
 
 func readPage(kind string) readTool {
@@ -76,23 +100,35 @@ func readPage(kind string) readTool {
 	}
 }
 
-func readArchivePage(ctx context.Context, store *archive.Store, session, kind string, a pageArgs, budget int) (archive.Page, error) {
+func readArchivePage(ctx context.Context, store *archive.Store, session, kind string, a pageArgs, budget int) (pageResult, error) {
+	tool := "foldport_retrieve"
+	if kind != "" {
+		tool = "foldport_expand"
+	}
 	if a.Ref == "" || a.Max > 65536 {
-		return archive.Page{}, errors.New("supply ref and max_bytes 4–65536")
+		return pageResult{}, &pluginrt.ToolInputError{Code: "invalid_arguments", Message: "supply ref and max_bytes 4–65536",
+			Recovery: &pluginrt.ToolRecovery{Action: "check_tool_schema", Tool: tool}}
 	}
 	if strings.HasPrefix(a.Ref, "local://") {
-		return archive.Page{}, errLocalArchiveRef
+		return pageResult{}, localArchiveRef(a.Ref)
 	}
 	p, err := store.ReadPage(ctx, session, a.Ref, a.Offset, min(a.Max, budget))
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		return archive.Page{}, errArchiveRefNotFound
+		return pageResult{}, archiveRefNotFound(store, session, a.Ref)
 	case errors.Is(err, archive.ErrPageRange):
-		return archive.Page{}, errors.New("invalid archive page range. Use max_bytes 4–65536. Omit offset for the first page and copy next_offset verbatim for later pages. When next_offset is absent, the entry is complete.")
+		return pageResult{}, &pluginrt.ToolInputError{Code: "invalid_page_range",
+			Message:  "invalid archive page range. Use max_bytes 4–65536. Resume from the previous page's next_call or copy next_offset verbatim. If neither is available, restart and discard any partial copy.",
+			Recovery: pageCall("restart_pagination", tool, a.Ref, 0, max(4, a.Max))}
 	case err == nil && kind != "" && p.Kind != kind:
-		return archive.Page{}, errors.New("reference is not a folded history block. Use foldport_retrieve for this archive ref.")
+		return pageResult{}, &pluginrt.ToolInputError{Code: "wrong_archive_kind", Message: "reference is not a folded history block. Use foldport_retrieve for this archive ref.",
+			Recovery: pageCall("retry", "foldport_retrieve", a.Ref, a.Offset, a.Max)}
 	}
-	return p, err
+	result := pageResult{Page: p}
+	if err == nil && p.Next != 0 {
+		result.NextCall = pageCall("continue", tool, a.Ref, p.Next, a.Max)
+	}
+	return result, err
 }
 
 type getRead func(*http.Request, *archive.Store, string) (any, error)

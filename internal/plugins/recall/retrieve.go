@@ -27,12 +27,12 @@ var Retrieve = pluginrt.Plugin{ID: "retrieve", API: pluginrt.APIVersion, Require
 	if err := h.Provide("archive.retrieve", true); err != nil {
 		return err
 	}
-	if err := registerTool(h, a, pluginrt.Tool{Name: "foldport_retrieve", Description: "Read an original using its exact case-sensitive Foldport ref from this conversation. Use read for local:// artifacts. Omit offset for the first page, copy next_offset verbatim for later pages, and stop when it is absent.", InputSchema: json.RawMessage(pageSchema), Target: "archive.retrieve.page"}, readPage("")); err != nil {
+	if err := registerTool(h, a, pluginrt.Tool{Name: "foldport_retrieve", Description: "Read an original using its exact case-sensitive Foldport ref from this conversation. Use read for local:// artifacts. Omit offset for the first page. To continue, use next_call as returned. Stop when next_offset is absent.", InputSchema: json.RawMessage(pageSchema), Target: "archive.retrieve.page"}, readPage("")); err != nil {
 		return err
 	}
 	if err := registerTool(h, a, pluginrt.Tool{
 		Name: "foldport_retrieve_batch", Target: "archive.retrieve.batch",
-		Description: "Read one page from each of up to 8 exact archive refs in this conversation. Each item accepts ref, offset, and max_bytes. Results follow item order and contain a page or an item error. The outer max_bytes caps all page text, default 16 KiB. Copy each page's next_offset to continue that ref.",
+		Description: "Read one page from each of up to 8 exact archive refs in this conversation. Each item accepts ref, offset, and max_bytes. Results follow item order and contain a page or an item error. The outer max_bytes caps all page text, default 16 KiB. Use each page's next_call to continue that ref.",
 		InputSchema: batchSchema(pageSchema),
 	}, retrieveBatch); err != nil {
 		return err

@@ -43,6 +43,7 @@ type Store struct {
 	db     *sql.DB
 	cancel context.CancelFunc
 	done   chan struct{}
+	issued issuedIDs
 }
 
 // Shared stores are opened at startup. Exclusive stores open on first use.

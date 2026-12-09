@@ -251,10 +251,19 @@ function renderTicketPage() {
   text('ticket-page', `第 ${page} 页`);
   $('ticket-prev').disabled = page === 1;
   $('ticket-next').disabled = ticketState.page?.next_before == null;
+
+  const errors = ticketState.page?.tool_errors;
+  let metric = '';
+  if (errors) {
+    const { failures, recovered } = errors;
+    const rate = failures ? percentages.format(recovered / failures) : '不适用';
+    metric = ` · 近 24 小时工具调用失败 ${numbers.format(failures)} 次 · 同一会话同一工具 10 分钟内恢复率 ${rate}`;
+  }
+  if ($('ticket-tool-errors').textContent !== metric) text('ticket-tool-errors', metric);
 }
 
 function ticketListStatus(message) {
-  if ($('ticket-list-status').textContent !== message) text('ticket-list-status', message);
+  if ($('ticket-list-message').textContent !== message) text('ticket-list-message', message);
 }
 
 async function loadTickets(cursors = ticketState.cursors) {

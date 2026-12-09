@@ -60,12 +60,14 @@ type Filter struct {
 }
 
 type Page struct {
-	Tickets    []Ticket `json:"tickets"`
-	NextBefore int64    `json:"next_before,omitempty"`
+	Tickets    []Ticket   `json:"tickets"`
+	NextBefore int64      `json:"next_before,omitempty"`
+	ToolErrors ToolErrors `json:"tool_errors"`
 }
 
 type Store struct {
-	db *sql.DB
+	db  *sql.DB
+	now func() time.Time
 }
 
 const schema = `
@@ -87,7 +89,7 @@ CREATE TABLE IF NOT EXISTS tickets (
 CREATE UNIQUE INDEX IF NOT EXISTS tickets_active_report
     ON tickets(source, session, storage_group, profile, operation, summary) WHERE status <> 'resolved';
 CREATE INDEX IF NOT EXISTS tickets_session ON tickets(session, id DESC);
-CREATE INDEX IF NOT EXISTS tickets_status ON tickets(status, id DESC);`
+CREATE INDEX IF NOT EXISTS tickets_status ON tickets(status, id DESC);` + toolMisuseSchema
 
 const columns = `id, session, profile, storage_group, operation, summary, details, source, status, count, created_at, updated_at, note`
 
@@ -125,7 +127,7 @@ func Open(path string) (*Store, error) {
 	if _, err := db.Exec(schema); err != nil {
 		return nil, errors.Join(fmt.Errorf("initialize ticket database: %w", err), db.Close())
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, now: time.Now}, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -213,7 +215,12 @@ func (s *Store) List(ctx context.Context, filter Filter) (Page, error) {
 		query += ` AND id < ?`
 		args = append(args, filter.Before)
 	}
-	rows, err := s.db.QueryContext(ctx, query+` ORDER BY id DESC LIMIT ?`, append(args, pageSize+1)...)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Page{}, fmt.Errorf("list tickets: %w", err)
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, query+` ORDER BY id DESC LIMIT ?`, append(args, pageSize+1)...)
 	if err != nil {
 		return Page{}, fmt.Errorf("list tickets: %w", err)
 	}
@@ -231,6 +238,16 @@ func (s *Store) List(ctx context.Context, filter Filter) (Page, error) {
 		page.Tickets = append(page.Tickets, ticket)
 	}
 	if err := rows.Err(); err != nil {
+		return Page{}, fmt.Errorf("list tickets: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return Page{}, fmt.Errorf("list tickets: %w", err)
+	}
+	page.ToolErrors, err = listToolErrors(ctx, tx, filter.Session, s.now())
+	if err != nil {
+		return Page{}, fmt.Errorf("list tool errors: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
 		return Page{}, fmt.Errorf("list tickets: %w", err)
 	}
 	return page, nil
