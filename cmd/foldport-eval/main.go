@@ -32,6 +32,8 @@ func main() {
 		runQuality(args)
 	case "gate":
 		runGate(args)
+	case "paired":
+		os.Exit(runPaired(args))
 	case "record-run":
 		runRecordRun(args)
 	case "history":
@@ -52,7 +54,8 @@ Commands:
   online      L1: Collect online telemetry, run 7-cause cache-bust attribution, save snapshot to eval.sqlite
   replay      L2: Run in-process deterministic golden replay benchmark (zero API cost), optional baseline diff
   quality     L3: Run 4-dimension summary quality & source-anchor recall audit on archive.sqlite (zero API cost)
-  gate        L3: Run or import experiments/fold_cache.py live cache gate and record into eval.sqlite
+  gate        L3: Run or import the live cache diagnostic and record into eval.sqlite
+  paired      L2 + L3: Gate on replay invariants and paired task fidelity, with cost and latency comparisons
   record-run  Record an external L2/L3 evaluation run into eval.sqlite
   history     List recent L1 snapshots and L2/L3 eval runs from eval.sqlite`)
 }

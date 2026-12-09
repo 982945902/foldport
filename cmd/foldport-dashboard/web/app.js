@@ -806,6 +806,7 @@ function scheduleRefresh() {
 
 // --- Eval Tab (WAI-ARIA selection-by-activation tabs + L1 Telemetry Dashboard) ---
 const evalUsd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const evalPairedUsd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 8 });
 const evalTimeFmt = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
 const evalCauseMeta = new Map([
   ['offer_notice_budget_flush', { label: '24KiB Offer清零', tone: 'error', planned: false }],
@@ -939,7 +940,7 @@ function renderEval() {
   grade.textContent = insufficient ? 'N/A' : (r.health.grade || '—');
   grade.dataset.grade = insufficient ? 'NA' : (r.health.grade || 'A');
   text('eval-score', insufficient ? '数据不足' : `${r.health.score} / 100`);
-  text('eval-window-range', `窗口 ${r.window} · ${evalTimeFmt.format(new Date(r.since))} → ${evalTimeFmt.format(new Date(r.until))}`);
+  text('eval-window-range', `L1 窗口 ${r.window} · ${evalTimeFmt.format(new Date(r.since))} → ${evalTimeFmt.format(new Date(r.until))}`);
   text('eval-snapshot-count', `历史快照 ${hist.length}`);
 
   const alertsList = $('eval-alerts');
@@ -1143,15 +1144,73 @@ function renderEvalSessionsTable(sessions) {
 }
 
 function evalRunStatusMeta(run) {
-  const st = run.status || (run.passed ? 'pass' : 'fail');
-  switch (st) {
+  const paired = run.kind === 'l3_paired';
+  switch (run.status) {
     case 'pass': return { label: 'PASS', tone: 'success' };
     case 'insufficient_data': return { label: '数据不足', tone: 'warn' };
     case 'missing-report': return { label: '缺少报告', tone: 'warn' };
     case 'invalid-experiment': return { label: '实验无效', tone: 'warn' };
-    case 'measured-failure': return { label: 'FAIL', tone: 'error' };
-    default: return { label: run.passed ? 'PASS' : 'FAIL', tone: run.passed ? 'success' : 'error' };
+    case 'fail':
+    case 'measured-failure': return { label: paired ? '实测失败' : 'FAIL', tone: 'error' };
+    default:
+      if (paired) return { label: run.status || '状态未记录', tone: 'warn' };
+      return { label: run.passed ? 'PASS' : 'FAIL', tone: run.passed ? 'success' : 'error' };
   }
+}
+
+function evalRunScore(run, status) {
+  return run.kind !== 'l3_paired' && status.tone !== 'warn' && Number.isFinite(run.score)
+    ? run.score.toFixed(1)
+    : '—';
+}
+
+function renderEvalPairedDetail(report) {
+  const list = element('ul', '', 'eval-detail-list');
+  const status = evalRunStatusMeta({ kind: 'l3_paired', status: report?.status });
+  const overview = element('li', '', 'eval-detail-item');
+  overview.append(element('span', `报告状态 ${status.label} · L2 回放 ${report?.replayStatus || '未记录'}`));
+  if (report?.trajectoryMode === 'synthetic_fixed_trajectory') overview.append(element('p', '固定模拟轨迹，原生 OMP 摘要由夹具提供。', 'meta'));
+  if (report?.summary) overview.append(element('p', report.summary, 'meta'));
+  list.append(overview);
+  if (!Array.isArray(report?.pairs) || !report.pairs.length) {
+    list.append(element('li', '没有可用的配对明细。', 'eval-detail-item'));
+    return list;
+  }
+  const measured = (value, format) => Number.isFinite(value) ? format(value) : '未记录';
+  const ms = n => `${numbers.format(n)} ms`;
+  for (const pair of report.pairs) {
+    const item = element('li', '', 'eval-detail-item');
+    const pairStatus = evalRunStatusMeta({ kind: 'l3_paired', status: pair.status });
+    item.append(element('span', `${pair.scenario || '未记录场景'} · ${pair.id || '未记录 ID'} · ${pairStatus.label}`));
+    if (Number.isFinite(pair.candidateVsOmpUsd) || Number.isFinite(pair.candidateVsCurrentUsd)) {
+      item.append(element('p', `候选费用差 · 对 OMP ${measured(pair.candidateVsOmpUsd, evalPairedUsd.format)} · 对当前版 ${measured(pair.candidateVsCurrentUsd, evalPairedUsd.format)}`, 'meta'));
+    }
+    const arms = element('ul', '', 'eval-detail-list');
+    for (const arm of Array.isArray(pair.arms) ? pair.arms : []) {
+      const row = element('li', '', 'eval-detail-item');
+      row.append(element('span', `${arm.arm || '未记录组别'} · ${arm.outcome || '未记录结果'}`));
+      if (arm.reason) row.append(element('p', arm.reason, 'meta'));
+      row.append(element('p', [
+        `耗时 ${measured(arm.elapsedMs, ms)}`,
+        `查找轮次 ${measured(arm.lookupRounds, numbers.format)}`,
+        `请求 ${measured(arm.requests, numbers.format)}`,
+        `失败 ${measured(arm.failedRequests, numbers.format)}`,
+        `Token（未缓存 / 缓存读 / 缓存写 / 输出） ${['uncached_input', 'cache_read', 'cache_write', 'output'].map(key => measured(arm.tokens?.[key], numbers.format)).join(' / ')}`,
+        `费用 ${measured(arm.costUsd, evalPairedUsd.format)}`,
+        `首 Token 延迟 P95 ${measured(arm.ttftP95Ms, ms)}`,
+      ].join(' · '), 'mono'));
+      arms.append(row);
+    }
+    if (arms.childElementCount) item.append(arms);
+    else item.append(element('p', '组别明细未记录。', 'meta'));
+    list.append(item);
+  }
+  for (const latency of report.latency ?? []) {
+    if (!latency.samples) continue;
+    const phase = latency.phase === 'first' ? '首轮' : '后续轮';
+    list.append(element('li', `${latency.scenario} · ${latency.arm} · ${phase}首包 · ${latency.samples} 个样本 · P50 ${measured(latency.medianMs, ms)} · P95 ${measured(latency.p95Ms, ms)}`, 'eval-detail-item'));
+  }
+  return list;
 }
 
 function renderEvalRunsTable(runs) {
@@ -1164,7 +1223,7 @@ function renderEvalRunsTable(runs) {
     pill.dataset.tone = stMeta.tone;
     statusCell.append(pill);
     const actionCell = cell('td', '', '明细');
-    if (run.detailsJson) {
+    if (run.detailsJson || run.kind === 'l3_paired') {
       const btn = element('button', '查看', 'compact');
       btn.type = 'button';
       btn.addEventListener('click', () => showEvalRunDetail(run));
@@ -1172,16 +1231,13 @@ function renderEvalRunsTable(runs) {
     } else {
       actionCell.textContent = '—';
     }
-    const scoreText = (run.status === 'insufficient_data' || run.status === 'missing-report' || run.status === 'invalid-experiment')
-      ? '—'
-      : (Number.isFinite(run.score) ? run.score.toFixed(1) : '—');
     tr.append(
       cell('th', evalTimeFmt.format(new Date(run.createdAt)), '时间', 'mono'),
       cell('td', run.kind, '层级', 'mono'),
       cell('td', run.suite, '套件'),
       cell('td', run.commitSha ? run.commitSha.slice(0, 8) : '—', 'Commit', 'mono'),
       statusCell,
-      cell('td', scoreText, '得分', 'numeric mono'),
+      cell('td', evalRunScore(run, stMeta), '得分', 'numeric mono'),
       cell('td', run.summary || '—', '摘要'),
       actionCell,
     );
@@ -1193,13 +1249,19 @@ function showEvalRunDetail(run) {
   const box = $('eval-run-detail');
   const body = $('eval-run-detail-body');
   const stMeta = evalRunStatusMeta(run);
-  const titleScore = stMeta.tone === 'warn' ? stMeta.label : `${stMeta.label} · ${run.score.toFixed(1)}`;
+  const score = evalRunScore(run, stMeta);
+  const titleScore = score === '—' ? stMeta.label : `${stMeta.label} · ${score}`;
   text('eval-run-detail-title', `#${run.id} ${run.kind} · ${run.suite} (${titleScore})`);
   let parsed = null;
   try {
     parsed = JSON.parse(run.detailsJson || '');
   } catch {
     parsed = null;
+  }
+  if (run.kind === 'l3_paired') {
+    body.replaceChildren(renderEvalPairedDetail(parsed));
+    box.hidden = false;
+    return;
   }
   const ul = element('ul', '', 'eval-detail-list');
   if (parsed?.scenarios?.length) {

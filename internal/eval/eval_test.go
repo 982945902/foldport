@@ -266,9 +266,9 @@ func TestEvaluateEndToEndAttributionAndStore(t *testing.T) {
 	if sideAlert.Severity != "medium" || !strings.Contains(sideAlert.Title, "0.57x") || !strings.Contains(sideAlert.Detail, "860,000") {
 		t.Errorf("side alert should use tracked traffic: %+v", sideAlert)
 	}
-	// The cache, unknown bust, and checkpoint penalties total 49 points before tracked spend.
-	if report.Health.Score != 48 {
-		t.Errorf("expected tracked side spend to reduce the health score to 48, got %d", report.Health.Score)
+	// Cache rate and unknown busts are diagnostic. Checkpoint loops and tracked side spend still lower health.
+	if report.Health.Score != 92 {
+		t.Errorf("expected health score 92 without cache penalties, got %d", report.Health.Score)
 	}
 	if roi.Aux.Requests != 2 || roi.Aux.UncachedTokens != 7000 {
 		t.Errorf("unexpected aux traffic: %+v", report.ROI.Aux)

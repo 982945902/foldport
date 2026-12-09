@@ -384,15 +384,11 @@ func scoreAndAlert(r *Report) {
 	r.Health.Status = "ok"
 	score := 100.0
 
-	// 1. Cache Hit Rate (up to -40 pts)
+	// Cache hit rate and unattributed busts diagnose cost changes without grading health.
 	if r.Sources.MagpieUsage && r.Cache.TotalRequests >= 5 {
-		if r.Cache.HitRate < 0.96 {
-			penalty := (0.96 - r.Cache.HitRate) * 200.0 // -20 pts per 10% drop
-			score -= min(40.0, penalty)
-		}
 		if r.Cache.HitRate < 0.90 {
 			r.Health.Alerts = append(r.Health.Alerts, Alert{
-				Severity: "high",
+				Severity: "medium",
 				Code:     "CACHE_HIT_LOW",
 				Title:    fmt.Sprintf("主会话缓存命中率偏低（%.1f%%）", r.Cache.HitRate*100),
 				Detail:   fmt.Sprintf("窗口内共 %d 次主请求，FULL 重传 %d 次，0 缓存 %d 次。", r.Cache.TotalRequests, r.Cache.FullResends, r.Cache.ZeroCache),
@@ -400,7 +396,7 @@ func scoreAndAlert(r *Report) {
 		}
 	}
 
-	// 2. Offer Notice Budget Thrash & Unknown Cache Busts (up to -25 pts)
+	// Repeated offer journal resets indicate a policy regression.
 	if cs, ok := r.Cache.BustByCause[CauseOfferNoticeBudget]; ok && cs.Count >= 2 {
 		score -= min(15.0, float64(cs.Count)*2.5)
 		r.Health.Alerts = append(r.Health.Alerts, Alert{
@@ -411,7 +407,6 @@ func scoreAndAlert(r *Report) {
 		})
 	}
 	if cs, ok := r.Cache.BustByCause[CauseUnknownPrefixMutate]; ok && cs.Count > 0 {
-		score -= min(15.0, float64(cs.Count)*4.0)
 		sev := "medium"
 		if cs.WastedTokens >= 200_000 {
 			sev = "high"

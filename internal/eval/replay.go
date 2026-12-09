@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"foldport/internal/archive"
 	"foldport/internal/gateway"
 	"foldport/internal/plugins"
 	_ "github.com/mattn/go-sqlite3"
@@ -312,8 +313,15 @@ func (h *replayHarness) close() {
 }
 
 func (h *replayHarness) post(path, session, boundary string, body []byte) ([]byte, int, error) {
+	return h.postInGroup(path, session, boundary, "", body)
+}
+
+func (h *replayHarness) postInGroup(path, session, boundary, group string, body []byte) ([]byte, int, error) {
 	req := httptest.NewRequest(http.MethodPost, "http://localhost"+path, bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	if group != "" {
+		req.Header.Set("X-Foldport-Storage-Group", group)
+	}
 	if session != "" {
 		req.Header.Set("X-Foldport-Session", session)
 		req.Header.Set("X-Foldport-Omp-Tip", "l2-tip")
@@ -347,6 +355,10 @@ func (h *replayHarness) project(session, boundary, toolChoice string, tools []st
 }
 
 func (h *replayHarness) callMCP(session, toolName string, args map[string]any) (string, error) {
+	return h.callMCPInGroup(session, "", toolName, args)
+}
+
+func (h *replayHarness) callMCPInGroup(session, group, toolName string, args map[string]any) (string, error) {
 	payload, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
@@ -356,7 +368,7 @@ func (h *replayHarness) callMCP(session, toolName string, args map[string]any) (
 			"arguments": args,
 		},
 	})
-	raw, _, err := h.post("/mcp", session, "", payload)
+	raw, _, err := h.postInGroup("/mcp", session, "", group, payload)
 	if err != nil {
 		return "", err
 	}
@@ -455,6 +467,7 @@ const migratedConfigTmpl = `{"upstream":%q,"default_profile":"migrated","profile
 }}}`
 
 const evalTrimConfigTmpl = `{"default_provider":"test","default_profile":"jev",
+  "default_storage_group":"default","storage_groups":["default","isolated"],
   "providers":{"test":{"base_url":%q,"endpoints":{"relay":{"auth":"passthrough"},"chat":{"path":"/v1/chat/completions","auth":"none"}}}},
   "models":{"trim":{"provider":"test","endpoint":"chat","model":"group/foldport-summary"}},
   "profiles":{"jev":{
@@ -922,6 +935,11 @@ func scenarioBranchCompactionAndRefSearch(_ context.Context) ReplayScenario {
 	w1, raw1, err := h.project(sess, "b0", "auto", tools, input)
 	sc.Turns++
 	check(err == nil, "projection failed")
+	if err != nil || len(w1.Input) < 2 {
+		check(false, "projection did not preserve the tool call")
+		sc.DurationMs = time.Since(start).Milliseconds()
+		return sc
+	}
 	ref := reFoldRef.FindString(string(w1.Input[1]))
 	check(ref != "", "expected archived fp_ ref on trimmed eval call")
 
@@ -938,6 +956,8 @@ func scenarioBranchCompactionAndRefSearch(_ context.Context) ReplayScenario {
 			"ref":   ref,
 		})
 		check(isoErr != nil, "cross-session foldport_search(ref=...) must be rejected")
+		_, isoErr = h.callMCPInGroup("other-isolated-group", "isolated", "foldport_retrieve", map[string]any{"ref": ref})
+		check(isoErr != nil, "archive ref must not resolve from another storage group")
 	}
 
 	err = h.restart()
@@ -947,6 +967,22 @@ func scenarioBranchCompactionAndRefSearch(_ context.Context) ReplayScenario {
 	rRestart := itemPrefixRatio(w1.Input, w2.Input)
 	sc.RestartByteIdentical = err == nil && bytes.Equal(raw1, raw2)
 	check(sc.RestartByteIdentical, "post-restart projection must be byte-identical")
+	if ref != "" {
+		var source strings.Builder
+		for offset := 0; offset < len(script); {
+			text, err := h.callMCP(sess, "foldport_retrieve", map[string]any{"ref": ref, "offset": offset, "max_bytes": 512})
+			var page archive.Page
+			if err != nil || json.Unmarshal([]byte(text), &page) != nil || page.Offset != offset || len(page.Text) == 0 || page.Total != len(script) {
+				break
+			}
+			source.WriteString(page.Text)
+			if page.Next != offset+len(page.Text) {
+				break
+			}
+			offset = page.Next
+		}
+		check(source.String() == script, "archive ref must recover the exact source after restart")
+	}
 
 	sc.PrefixStability = rRestart
 	if rRestart < 0.999 {

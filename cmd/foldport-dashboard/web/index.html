@@ -355,7 +355,7 @@
             <div class="eval-grade-wrap">
               <span id="eval-grade" class="eval-grade" data-grade="A">—</span>
               <div>
-                <h2 id="eval-health-title">系统健康评分 <span id="eval-score" class="mono">—</span></h2>
+                <h2 id="eval-health-title">L1 线上健康观测 <span id="eval-score" class="mono">—</span></h2>
                 <p id="eval-window-range" class="meta">L1 线上遥测 + 自动归因 + 策略健康巡检</p>
               </div>
             </div>
@@ -366,7 +366,7 @@
 
         <dl class="metrics eval-kpis" aria-label="Eval 核心指标">
           <div class="metric-accent">
-            <div class="metric-head"><dt>主会话缓存命中率</dt><span id="eval-ws-rate" class="meta"></span></div>
+            <div class="metric-head"><dt>缓存诊断 · 主会话命中率</dt><span id="eval-ws-rate" class="meta"></span></div>
             <dd id="eval-hit-rate">—</dd>
             <p id="eval-hit-sub" class="meta eval-kpi-sub"></p>
           </div>
@@ -418,7 +418,7 @@
         <div class="eval-grid">
           <section class="panel eval-panel" aria-labelledby="eval-trend-title">
             <header class="panel-head">
-              <h2 id="eval-trend-title">缓存命中率与跌穿趋势</h2>
+              <h2 id="eval-trend-title">缓存诊断 · 命中率与跌穿趋势</h2>
               <span id="eval-trend-meta" class="meta"></span>
             </header>
             <div id="eval-trend" class="eval-trend" role="list" aria-label="分时段缓存命中率"></div>
@@ -506,7 +506,7 @@
 
         <section class="panel eval-panel" aria-labelledby="eval-runs-title">
           <header class="panel-head">
-            <h2 id="eval-runs-title">L2 离线回放与 L3 门禁/质检记录（eval_runs）</h2>
+            <h2 id="eval-runs-title">L2 离线回放与 L3 配对实验、缓存门禁及摘要质检记录</h2>
             <div class="eval-run-actions">
               <button id="eval-run-l2" type="button" class="compact">运行 L2 离线回放</button>
               <button id="eval-run-quality" type="button" class="compact">运行 L3 摘要质检</button>
@@ -530,7 +530,7 @@
               <tbody id="eval-runs-body"></tbody>
             </table>
           </div>
-          <p id="eval-runs-empty" class="empty" hidden>尚无 L2/L3 评测运行记录。可点击上方按钮即时运行零成本 L2 回放 / L3 摘要质检，或使用 foldport-eval gate 写入真实缓存门禁。</p>
+          <p id="eval-runs-empty" class="empty" hidden>暂无 L2/L3 评测记录。可点击上方按钮运行 L2 离线回放或 L3 摘要质检。</p>
           <div id="eval-run-detail" class="eval-run-detail" hidden>
             <div class="eval-run-detail-head">
               <h3 id="eval-run-detail-title"></h3>
@@ -542,7 +542,7 @@
       </div>
     </div>
 
-    <footer class="footnote">OMP 运行中指本机进程持有会话文件 · 字节对比来自已归档压缩块 · Eval 评估基于 L1 遥测与自动归因引擎</footer>
+    <footer class="footnote">OMP 运行中指本机进程持有会话文件 · 字节对比来自已归档压缩块 · L1 展示线上健康观测与缓存诊断</footer>
   </main>
 </body>
 </html>

@@ -187,6 +187,28 @@ curl -X PATCH 'http://127.0.0.1:18643/_foldport/tickets/1' \
 
 > Follow `next_call` to retrieve the next page, or copy `next_offset` if using an older client. Use `foldport_retrieve` for regular archives and `foldport_expand` for folded blocks. A matching history projection can renew an expired structured offer for up to 24 hours after expiry while the source is retained. Retry the same ID and summary after the original range has been validated. Skip offers with `status: "covered"` and use a fresh offer for new history.
 
+### Foldport Evaluation
+
+- `foldport-eval online` reports live health and cache diagnostics. Use paired runs for Foldport-attributable cost comparisons.
+- `foldport-eval paired` runs the L2 replay checks and compares the candidate's exact task results on isolated fixed trajectories. Each scenario compares an OMP-shaped direct baseline, the current gateway, and the candidate gateway. Use the same build of `foldport-eval` and candidate gateway so the L2 checks exercise the candidate code.
+- The first scenarios measure routine folding, immediate retrieval, and the request and handoff after OMP compaction. They use controlled histories and a fixed client compaction checkpoint. Full OMP compaction generation and free-running agent tasks require separate benchmarks.
+- The JSONL ledger records upstream main and auxiliary calls and local tool calls per arm. The report gives per-pair results, incurred cost, lookup rounds and latency. An arm can pass with a missing price or token counter, in which case the USD total stays unavailable. P95 requires at least 20 first-token observations in its group. Cost and latency have no fixed release threshold in this version.
+
+```sh
+go build -o bin/foldport-eval ./cmd/foldport-eval
+bin/foldport-eval paired -from-file paired-run.jsonl -state /path/to/eval-state
+
+# Requires separate gateway builds/configs and makes model requests.
+bin/foldport-eval paired -run-live -ledger paired-run.jsonl \
+  -current-gateway /path/to/current/foldport -current-config /path/to/current/foldport.json \
+  -candidate-gateway /path/to/candidate/foldport -candidate-config /path/to/candidate/foldport.json \
+  -proxy http://127.0.0.1:3425 -provider codex -model codex/gpt-6.2-sol -pairs 1
+```
+
+The CLI bundles its runner and uses Python 3. If your configurations use relative `api_key_file` paths, point `-current-key-dir` and `-candidate-key-dir` at the corresponding source state directories. The experiment opens those key files for authentication and writes session data only to its own temporary directories.
+
+For verified USD comparisons, pass `-prices` a JSON file keyed by provider, then served model. Each rate is USD per million tokens with keys `uncached_input`, `cache_read`, `cache_write`, and `output`. The command exit codes are `0` for a pass, `1` for a failed quality/integrity check, and `2` for insufficient data or an invalid run. Historical `gate` and `quality` results remain useful diagnostics in the Eval tab.
+
 ---
 
 ## Single-Session SQLite Backup & Restore
