@@ -81,9 +81,9 @@ def _tokens(usage):
                  and not any("cached_tokens" in detail for detail in details))
     sources = (usage, *details) if exclusive else (*details, usage)
     optional = 0 if total is not None and all(isinstance(raw, dict) for raw in (input_details, prompt_details)) else None
-    cache_read = _cache_token(sources, CACHE_READ_FIELDS, optional if exclusive or prompt_tokens is not None else None)
-    cache_write = _cache_token(sources, CACHE_WRITE_FIELDS,
-                               optional if exclusive or prompt_tokens is not None or cache_read is not None else None)
+    # Aggregate-only Chat usage does not disclose the cache breakdown.
+    cache_read = _cache_token(sources, CACHE_READ_FIELDS, optional if exclusive else None)
+    cache_write = _cache_token(sources, CACHE_WRITE_FIELDS, optional if exclusive or cache_read is not None else None)
     uncached = _token(usage.get("uncached_input_tokens"), *(detail.get("uncached_tokens") for detail in details))
     if uncached is None and total is not None:
         if exclusive:
@@ -321,8 +321,8 @@ class _Observation:
 
     def main_result(self, stage):
         with self._lock:
-            _, event, projection = self._main_results.get(stage, (None, None, None))
-            return event, projection
+            call, event, projection = self._main_results.get(stage, (None, None, None))
+            return event, projection, call is not None
 
     def begin_call(self, main):
         with self._lock:
@@ -559,7 +559,7 @@ def post_json(url, payload, headers, timeout, *, route_headers=None):
             connection.request("POST", target, encode(payload), request_headers)
             with connection.getresponse() as response:
                 if route_headers is not None:
-                    route_headers.update(provider=response.getheader("X-Magpie-Provider"),
+                    route_headers.update(status=response.status, provider=response.getheader("X-Magpie-Provider"),
                                          model=response.getheader("X-Magpie-Model"))
                 if not 200 <= response.status < 300:
                     raise ValueError(f"HTTP {response.status}")

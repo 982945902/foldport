@@ -242,7 +242,9 @@ class Trajectory:
             result = None
             self.overhead_complete = False
         request_ms = (monotonic() - started) * 1000
-        route, evidence = self.observer.main_result(stage)
+        route, evidence, observed = self.observer.main_result(stage)
+        if not observed:
+            self.local_event(stage, "local:responses", started, downstream_route.get("status"), failed=True)
         if not self.baseline:
             # Includes local transport and synchronous auxiliary work before or
             # after the main upstream response. Excludes the separate MCP calls.
@@ -255,22 +257,23 @@ class Trajectory:
             raise ArmFailure("main_model_changed")
         if route and (route.get("transport_error") or route.get("status") in UPSTREAM_UNAVAILABLE):
             raise ArmFailure("main_upstream_unavailable", "invalid")
+        identity = ((route or {}).get("provider"), (route or {}).get("route_model"))
+        if all(identity):
+            if identity != (downstream_route.get("provider"), downstream_route.get("model")):
+                raise ArmFailure("main_route_identity_changed")
+            if route.get("issue") == "route_drift" or identity != (self.args.provider, self.args.model):
+                raise ArmFailure("main_route_drift", "invalid")
         if result is None:
             raise ArmFailure("responses_request_failed")
         if result.get("status") != "completed" or not isinstance(result.get("output"), list):
             raise ArmFailure("response_incomplete")
-        if not route or not (route.get("provider") and route.get("route_model")):
+        if not all(identity):
             raise ArmFailure("main_route_unverified")
-        identity = (route["provider"], route["route_model"])
-        if identity != (downstream_route.get("provider"), downstream_route.get("model")):
-            raise ArmFailure("main_route_identity_changed")
         if (not evidence or evidence.get("stage") != stage or evidence.get("session") != self.session
                 or not isinstance(evidence.get("input"), list)):
             raise ArmFailure("projected_request_unobserved")
         wire = evidence["input"]
         self.verify_declarations(evidence.get("tools"), wire)
-        if route.get("issue") == "route_drift" or identity != (self.args.provider, self.args.model):
-            raise ArmFailure("main_route_drift", "invalid")
         if result.get("model", self.args.model) != self.args.model:
             raise ArmFailure("main_model_changed")
         return result, wire

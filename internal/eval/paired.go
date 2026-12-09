@@ -104,6 +104,7 @@ type pairedEvent struct {
 	ElapsedMS      *float64     `json:"elapsed_ms"`
 	ResponseStatus string       `json:"response_status"`
 	TransportError bool         `json:"transport_error"`
+	DownstreamErr  bool         `json:"downstream_error"`
 	Lookups        int          `json:"lookup_rounds"`
 	OverheadMS     *float64     `json:"gateway_overhead_ms"`
 	Operation      string       `json:"operation"`
@@ -338,12 +339,13 @@ func summarizeArm(name string, row *armLedger, prices PairedPrices, provider, mo
 	priced := true
 	arm.Requests = len(row.requests)
 	for _, request := range row.requests {
-		success := request.Status >= 200 && request.Status < 300 && !request.TransportError &&
+		success := request.Status >= 200 && request.Status < 300 && !request.TransportError && !request.DownstreamErr &&
 			(request.ResponseStatus == "" || request.ResponseStatus == "completed")
 		if !success {
 			arm.FailedRequests++
 		}
-		if request.Operation == "mcp" || strings.HasPrefix(request.Operation, "mcp:") || strings.HasPrefix(request.Operation, "omp:") {
+		if request.Operation == "local:responses" || request.Operation == "mcp" ||
+			strings.HasPrefix(request.Operation, "mcp:") || strings.HasPrefix(request.Operation, "omp:") {
 			switch request.Operation {
 			case "mcp:foldport_search", "mcp:foldport_retrieve", "mcp:foldport_expand", "mcp:foldport_search_batch", "mcp:foldport_retrieve_batch", "mcp:search_context_batch", "mcp:search_context":
 				arm.LookupCalls++

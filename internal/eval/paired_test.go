@@ -118,3 +118,21 @@ func TestPairedDoesNotVerifyRouteFromResponseBody(t *testing.T) {
 		t.Fatalf("response-body model without an observed route passed: %+v", arm)
 	}
 }
+
+func TestPairedCountsDownstreamAndLocalFailuresWithoutChangingProviderUsage(t *testing.T) {
+	input, output, zero, rate := int64(10), int64(2), int64(0), 1.0
+	ttft := 100.0
+	row := &armLedger{
+		terminal: &pairedEvent{Outcome: "miss"},
+		requests: []pairedEvent{
+			{Operation: "main", Status: 200, Provider: "p", Model: "m", RouteModel: "m", DownstreamErr: true, TTFT: &ttft,
+				Tokens: PairedTokens{&input, &zero, &zero, &output}},
+			{Operation: "local:responses", Status: 502, ResponseStatus: "failed"},
+		},
+	}
+	arm := summarizeArm("candidate", row, PairedPrices{"p": {"m": {&rate, nil, nil, &rate}}}, "p", "m")
+	if arm.Requests != 2 || arm.FailedRequests != 2 || arm.BillableRequests != 1 || arm.TTFTSamples != 0 ||
+		arm.CostUSD == nil || math.Abs(*arm.CostUSD-0.000012) > 1e-9 {
+		t.Fatalf("unexpected failure, latency, or billable usage accounting: %+v", arm)
+	}
+}
