@@ -10,19 +10,21 @@ const tools = names.map(name => ({ name, description: name, inputSchema: { type:
 function extension() {
   const events = new Map();
   const registered = new Map();
+  const commands = new Map();
   const entries = [];
   let wire;
   let active = [];
   const pi = {
     on(event, handler) { events.set(event, [...(events.get(event) ?? []), handler]); },
     registerProvider(name, definition) { wire = { name, ...definition }; },
+    registerCommand(name, definition) { commands.set(name, definition); },
     registerTool(definition) { registered.set(definition.name, definition); },
     appendEntry(customType, data) { entries.push({ customType, data }); },
     getAllTools: () => [...registered.values()],
     getActiveTools: () => active,
     setActiveTools: next => { active = next; },
   };
-  return { pi, registered, events, entries, get wire() { return wire; } };
+  return { pi, registered, commands, events, entries, get wire() { return wire; } };
 }
 
 test('Advisor requests and executable tools keep distinct owners across reviews, siblings and a reset', async () => {
@@ -249,5 +251,149 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
     ]);
   } finally {
     server.stop(true);
+  }
+});
+
+test('OMP suggests archive feedback only after a clean user run and writes only on confirmation', async () => {
+  const ref = 'fp_AAAAAAAAAAAAAAAAAAAAAA';
+  const search = 'foldport_search';
+  const batch = 'search_context_batch';
+  const retrieve = 'foldport_retrieve';
+  const submits = [];
+  let failSubmission = false;
+  const server = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    async fetch(request) {
+      const { id, method, params } = await request.json();
+      if (method === 'tools/list') {
+        const tools = [search, batch, retrieve].map(name => ({ name, description: name, inputSchema: { type: 'object' } }));
+        return Response.json({ jsonrpc: '2.0', id, result: { tools } });
+      }
+      const { name, arguments: args } = params;
+      let value;
+      let isError = false;
+      if (name === search) value = args.query === 'hit' ? [{ ref }] : [];
+      if (name === batch) value = { results: args.items.map(item => item.query === 'truncated'
+        ? { hits: [], truncated: true } : item.query === 'error' ? { error: 'bad query' } : { hits: [] }) };
+      if (name === retrieve) value = { ref: args.ref, offset: args.offset ?? 0, text: 'page text' };
+      if (name === 'foldport_submit_request') {
+        submits.push({ owner: request.headers.get('X-Foldport-Session'), profile: request.headers.get('X-Foldport-Profile'), args });
+        isError = failSubmission;
+        value = { ticket_id: 42 };
+      }
+      const text = isError ? 'ticket store unavailable' : JSON.stringify(value);
+      return Response.json({ jsonrpc: '2.0', id, result: { isError, content: [{ type: 'text', text }] } });
+    },
+  });
+  try {
+    const client = extension();
+    const { pi, events, registered, commands } = client;
+    registerFoldport(pi, { baseUrl: `http://127.0.0.1:${server.port}/v1`, profile: 'feedback-profile' });
+    const { wire } = client;
+    const model = { ...wire.models[0], provider: wire.name, api: wire.api, baseUrl: wire.baseUrl };
+    const notices = [];
+    const prefills = [];
+    const confirmations = [];
+    const hints = [];
+    let edited;
+    let confirm = false;
+    let owner = 'feedback-parent';
+    const ctx = {
+      hasUI: true, model, agent: { kind: 'main' }, sessionManager: { getSessionId: () => owner },
+      ui: {
+        setStatus: (_key, value) => hints.push(value),
+        editor: async (_title, prefill) => { prefills.push(prefill); return edited; },
+        confirm: async (_title, summary) => { confirmations.push(summary); return confirm; },
+        notify: (message, type) => notices.push({ message, type }),
+      },
+    };
+    async function emit(event, data, context = ctx) {
+      for (const handler of events.get(event) ?? []) await handler(data, context);
+    }
+    const start = (data = { reason: 'prompt' }) => emit('before_agent_start', data);
+    const end = (data, stopReason = 'stop') => emit('agent_end', { messages: [{ role: 'assistant', stopReason }], ...data });
+    const call = (name, args, context = ctx) => registered.get(name).execute('archive-call', args, undefined, undefined, context);
+    const miss = () => call(search, { query: 'private miss', ref });
+    const misses = () => call(batch, { items: [{ query: 'miss 1' }, { query: 'miss 2' }] });
+    const command = args => commands.get('foldport-feedback').handler(args, ctx);
+
+    await start({ reason: 'revive' });
+    await misses();
+    await end();
+    await start();
+    await miss();
+    await call(search, { query: 'hit' });
+    await call(batch, { items: [{ query: 'truncated' }, { query: 'error' }, { query: 'miss' }] });
+    await call(retrieve, { ref });
+    await call(retrieve, { ref, offset: 500 });
+    await end();
+    assert.deepEqual(hints, []);
+
+    await start();
+    await misses();
+    await end({}, 'aborted');
+    assert.deepEqual(hints, []);
+    await start();
+    await miss();
+    await end({ willContinue: true, awaitingAsyncWork: true });
+    await emit('turn_start', {});
+    await miss();
+    await end({ willContinue: true });
+    assert.deepEqual(hints, []);
+    await end();
+    await end();
+    assert.equal(hints.length, 1);
+    assert.match(hints[0], /多次检索.*\/foldport-feedback/);
+    assert.deepEqual(submits, []);
+
+    await command('');
+    assert.match(prefills.at(-1), new RegExp(ref));
+    assert.doesNotMatch(prefills.at(-1), /private miss/);
+    assert.deepEqual(confirmations, []);
+    edited = '改善历史证据检索\n\n期望能找到旧决策。';
+    await command('');
+    assert.deepEqual(submits, []);
+    confirm = true;
+    edited = '只有标题';
+    await command('');
+    assert.equal(notices.at(-1).type, 'warning');
+    assert.deepEqual(submits, []);
+    edited = '改善历史证据检索\n\n期望能找到旧决策。';
+    failSubmission = true;
+    await command('');
+    assert.match(notices.at(-1).message, /提交失败.*ticket store unavailable/);
+    assert.match(hints.at(-1), /多次检索/);
+    failSubmission = false;
+    await command('');
+    assert.deepEqual(submits.at(-1), { owner, profile: 'feedback-profile',
+      args: { summary: '改善历史证据检索', details: '期望能找到旧决策。' } });
+    assert.match(notices.at(-1).message, /#42 已提交/);
+    assert.equal(hints.at(-1), undefined);
+
+    await start();
+    await misses();
+    await end();
+    assert.equal(hints.length, 2);
+    await start();
+    await call(retrieve, { ref });
+    await call(retrieve, { ref });
+    await end();
+    assert.match(hints.at(-1), /重复读取同一归档页/);
+    owner = 'feedback-other';
+    await emit('session_switch', {});
+    assert.equal(hints.at(-1), undefined);
+    edited = undefined;
+    await command('');
+    assert.equal(prefills.at(-1), '');
+    edited = '手动需求\n需要一个手动入口。';
+    await command('手动需求');
+    assert.equal(prefills.at(-1), '手动需求');
+    assert.equal(submits.at(-1).owner, 'feedback-other');
+    await start();
+    await misses();
+    await end();
+    assert.match(hints.at(-1), /多次检索/);
+  } finally {
+    await server.stop(true);
   }
 });

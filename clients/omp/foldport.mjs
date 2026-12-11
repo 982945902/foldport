@@ -23,6 +23,50 @@ const advisorToolNames = new Set([
   'foldport_search_batch', 'search_context_batch', 'foldport_retrieve_batch',
 ]);
 const extensionPath = fileURLToPath(import.meta.url);
+const feedbackCommand = 'foldport-feedback';
+const feedbackInterval = 10 * 60 * 1000;
+const feedbackSearches = new Set(['foldport_search', 'foldport_search_batch', 'search_context', 'search_context_batch']);
+const feedbackReads = new Set(['foldport_retrieve', 'foldport_retrieve_batch', 'foldport_expand']);
+
+function observeArchiveFeedback(run, tool, args, text) {
+  const search = feedbackSearches.has(tool);
+  if (!search && !feedbackReads.has(tool)) return;
+  let result;
+  try { result = JSON.parse(text); } catch { return; }
+  const items = tool.endsWith('_batch') ? result?.results : [search ? { hits: result } : { page: result }];
+  if (!Array.isArray(items)) return;
+  for (const [index, item] of items.entries()) {
+    if (item?.error || item?.truncated) continue;
+    if (search) {
+      if (item?.hits !== null && !Array.isArray(item?.hits)) continue;
+      if (item.hits?.length) {
+        run.misses = 0;
+        run.missedRefs.clear();
+      } else {
+        run.misses++;
+        const ref = (args.items?.[index] ?? args).ref;
+        if (run.missedRefs.size < 3 && /^fp_[A-Za-z0-9_-]{22}$/.test(ref)) run.missedRefs.add(ref);
+      }
+    } else {
+      const { ref, offset } = item?.page ?? {};
+      if (!/^fp_[A-Za-z0-9_-]{22}$/.test(ref) || !Number.isSafeInteger(offset)) continue;
+      const key = `${ref}:${offset}`;
+      if (run.pages.has(key)) run.repeatedPage = key;
+      else run.pages.add(key);
+    }
+  }
+}
+
+function archiveFeedbackDraft(run) {
+  if (run.misses >= 2) {
+    const refs = run.missedRefs.size ? `\n归档引用 ${[...run.missedRefs].join('、')}` : '';
+    return { kind: 'search', title: '本轮多次检索归档无结果', details: `本轮连续 ${run.misses} 次归档查询无匹配结果。${refs}` };
+  }
+  if (run.repeatedPage) {
+    const [ref, offset] = run.repeatedPage.split(':');
+    return { kind: 'retrieve', title: '本轮重复读取同一归档页', details: `本轮重复读取了 ${ref}，字节偏移 ${offset}。` };
+  }
+}
 
 // OMP's provider options carry an ephemeral session ID but omit its usage purpose.
 function sidePromptPurpose(messages) {
@@ -218,6 +262,10 @@ export function registerFoldport(pi, {
   let revision = 0;
   let summaryTurn = 0;
   let summaryVisible = false;
+  let feedbackRun;
+  let feedbackDraft;
+  let feedbackVisible = false;
+  const feedbackShown = new Map();
   const dispatched = new WeakSet();
 
   function clearSummaryStatus(_event, ctx) {
@@ -228,6 +276,70 @@ export function registerFoldport(pi, {
   }
   pi.on('turn_start', clearSummaryStatus);
   pi.on('session_switch', clearSummaryStatus);
+
+  function clearFeedbackStatus(ctx) {
+    if (feedbackVisible && ctx.hasUI) ctx.ui.setStatus(feedbackCommand, undefined);
+    feedbackVisible = false;
+  }
+
+  pi.on('before_agent_start', (event, ctx) => {
+    if (!ctx.hasUI || ctx.agent?.kind !== 'main' || event.reason === 'revive') return;
+    clearFeedbackStatus(ctx);
+    feedbackRun = { owner: sessionId(ctx), misses: 0, missedRefs: new Set(), pages: new Set() };
+  });
+  pi.on('agent_end', (event, ctx) => {
+    if (!feedbackRun || !ctx.hasUI || ctx.agent?.kind !== 'main' || event.willContinue || event.awaitingAsyncWork ||
+        feedbackRun.owner !== sessionId(ctx)) return;
+    const run = feedbackRun;
+    feedbackRun = undefined;
+    if (event.messages.findLast(message => message.role === 'assistant')?.stopReason !== 'stop') return;
+    const draft = archiveFeedbackDraft(run);
+    if (!draft) return;
+    const now = performance.now();
+    feedbackDraft = { ...draft, expires: now + feedbackInterval };
+    if (now < (feedbackShown.get(draft.kind) ?? 0)) return;
+    feedbackShown.set(draft.kind, feedbackDraft.expires);
+    feedbackVisible = true;
+    ctx.ui.setStatus(feedbackCommand, `Foldport · ${draft.title} · /${feedbackCommand}`);
+  });
+  pi.on('session_switch', (_event, ctx) => {
+    if (ctx.agent?.kind !== 'main') return;
+    clearFeedbackStatus(ctx);
+    feedbackRun = feedbackDraft = undefined;
+    feedbackShown.clear();
+  });
+
+  pi.registerCommand(feedbackCommand, {
+    description: '向 Foldport 提交需求或使用反馈',
+    async handler(args, ctx) {
+      if (!ctx.hasUI || ctx.agent?.kind !== 'main') return;
+      const owner = sessionId(ctx);
+      const draft = !args.trim() && feedbackDraft?.expires > performance.now() ? feedbackDraft : undefined;
+      const prefill = draft ? `${draft.title}\n\n${draft.details}\n\n` : args.trim();
+      const edited = await ctx.ui.editor('Foldport 需求 · 首行写标题，正文写现象和期望', prefill);
+      if (edited === undefined) return;
+      const [first, ...body] = edited.trim().split(/\r?\n/);
+      const summary = first.trim();
+      const details = body.join('\n').trim();
+      if (!summary || !details || [...summary].length > 256 || [...details].length > 1024) {
+        ctx.ui.notify('请填写标题和正文，标题最多 256 字符，正文最多 1024 字符。', 'warning');
+        return;
+      }
+      if (!await ctx.ui.confirm('提交 Foldport 需求', summary) || sessionId(ctx) !== owner) return;
+      try {
+        const result = await executeTool('foldport_submit_request', randomUUID(), { summary, details }, AbortSignal.timeout(3000), owner);
+        const { ticket_id: ticket } = JSON.parse(result.content[0].text);
+        if (!Number.isSafeInteger(ticket) || ticket < 1) throw new Error('Foldport 未返回需求编号');
+        if (feedbackDraft === draft) {
+          feedbackDraft = undefined;
+          clearFeedbackStatus(ctx);
+        }
+        ctx.ui.notify(`Foldport 需求 #${ticket} 已提交`, 'info');
+      } catch (error) {
+        ctx.ui.notify(`Foldport 需求提交失败 · ${error.message}`, 'error');
+      }
+    },
+  });
 
   pi.on('tool_call', ({ toolName, input }, ctx) => {
     if (!isOurModel(ctx.model)) return;
@@ -488,7 +600,7 @@ export function registerFoldport(pi, {
     const previous = registered.get(name);
     if (present && previous?.remote === tool.name && previous.signature === signature) return previous;
     const entry = { remote: tool.name, signature };
-    pi.registerTool(toolDefinition(tool, name, (callId, args, signal, ctx) => {
+    pi.registerTool(toolDefinition(tool, name, async (callId, args, signal, ctx) => {
       const owner = sessionId(ctx);
       if (!isOurModel(ctx.model) || selection?.owner !== owner || selection.tools.get(name) !== entry) {
         throw new Error(`${name} is inactive for this conversation or profile`);
@@ -497,7 +609,10 @@ export function registerFoldport(pi, {
         if (ctx.agent?.kind !== 'main') throw new Error('Task checkpoints require the main OMP session');
         return runTaskCheckpoint(pi, args, signal, ctx, owner);
       }
-      return executeTool(entry.remote, callId, args, signal, owner);
+      const run = ctx.agent?.kind === 'main' && feedbackRun?.owner === owner ? feedbackRun : undefined;
+      const result = await executeTool(entry.remote, callId, args, signal, owner);
+      if (run && run === feedbackRun) observeArchiveFeedback(run, entry.remote, args, result.content[0].text);
+      return result;
     }));
     registered.set(name, entry);
     return entry;
