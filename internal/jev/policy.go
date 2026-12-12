@@ -6,17 +6,23 @@ import (
 	"strings"
 	"unicode"
 
+	"foldport/internal/ompwire"
 	"foldport/internal/provider"
 	"foldport/internal/toolresult"
 )
 
 type Policy struct {
-	MinToolTokens int                `json:"min_tool_tokens"`
-	MaxHeadChars  int                `json:"max_head_chars"`
-	ExcludeTools  []string           `json:"exclude_tools"`
-	ToolName      string             `json:"tool_name"`
-	Judge         provider.Model     `json:"-"`
-	Trim          toolresult.Trimmer `json:"-"`
+	MinToolTokens        int                `json:"min_tool_tokens"`
+	MaxHeadChars         int                `json:"max_head_chars"`
+	ExcludeTools         []string           `json:"exclude_tools"`
+	ToolName             string             `json:"tool_name"`
+	DeduplicateHistory   bool               `json:"deduplicate_history,omitempty"`
+	CompactSearchHistory bool               `json:"compact_search_history,omitempty"`
+	CompactJSONHistory   bool               `json:"compact_json_history,omitempty"`
+	TrimScripts          bool               `json:"-"` // enable script previews independently of an output model
+	Memory               *ompwire.Memory    `json:"-"`
+	Judge                provider.Model     `json:"-"`
+	Trim                 toolresult.Trimmer `json:"-"`
 }
 
 func DefaultPolicy() Policy {
@@ -37,22 +43,27 @@ func (p Policy) Validate() error {
 	return nil
 }
 
-func (p Policy) excludes(tool string) bool {
+func (p Policy) excludedByConfig(tool string) bool {
 	name := strings.ToLower(tool)
-	if strings.EqualFold(p.ToolName, tool) {
-		return true
-	}
-	if toolresult.IsSummarySubmission(name) {
-		return true
-	}
 	for _, pattern := range p.ExcludeTools {
 		pat := strings.ToLower(pattern)
 		if prefix, glob := strings.CutSuffix(pat, "*"); (glob && strings.HasPrefix(name, prefix)) || name == pat {
 			return true
 		}
 	}
+	return false
+}
+
+func (p Policy) excludes(tool string) bool {
+	name := strings.ToLower(tool)
+	if strings.EqualFold(p.ToolName, tool) || p.excludedByConfig(tool) {
+		return true
+	}
+	if toolresult.IsSummarySubmission(name) {
+		return true
+	}
 	switch strings.TrimPrefix(strings.TrimPrefix(name, "mcp__bili__"), "mcp__foldport__") {
-	case "compress", "decompress", "search_context", "acp_status", "acp_cache", "acp_retire", "acp_restore", "acp_rewrite", "acp_rule", "acp_retrieve", "acp_read_original_image", "absorb", "foldport_search", "foldport_list_folds", "foldport_retrieve", "foldport_expand", "foldport_submit_ticket", "foldport_submit_request":
+	case "compress", "decompress", "search_context", "search_context_batch", "acp_status", "acp_cache", "acp_retire", "acp_restore", "acp_rewrite", "acp_rule", "acp_retrieve", "acp_read_original_image", "absorb", "foldport_search", "foldport_search_batch", "foldport_list_folds", "foldport_retrieve", "foldport_expand", "foldport_submit_ticket", "foldport_submit_request":
 		return true
 	}
 	return false

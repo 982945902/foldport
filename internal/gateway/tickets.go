@@ -13,13 +13,14 @@ import (
 	"strings"
 	"time"
 
+	"foldport/internal/pluginrt"
 	"foldport/internal/tickets"
 )
 
 const ticketsEndpoint = "/_foldport/tickets"
 
 func (s *Server) serveTickets(w http.ResponseWriter, r *http.Request) {
-	if !localAdminRequest(r) {
+	if !pluginrt.LocalRequest(r) {
 		http.Error(w, "local tickets endpoint", http.StatusForbidden)
 		return
 	}

@@ -2,6 +2,7 @@ package responses
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -137,7 +138,7 @@ func (m *promptMeasure) classify(item wireValue, trace *promptstats.Trace, captu
 		}
 		return dialogue
 	case "user":
-		if history.IsCompactHandoff(item.raw) {
+		if history.IsHandoff(item.raw) {
 			return summaries
 		}
 		return dialogue
@@ -146,33 +147,67 @@ func (m *promptMeasure) classify(item wireValue, trace *promptstats.Trace, captu
 	}
 }
 
-// Keep a small, chronological suffix and only one excerpt per archive ref.
+// Keep the latest occurrence of each ref and each visible excerpt. Selection
+// only affects the handoff, after the complete fold has been measured.
 func (m *promptMeasure) keepFold(ref, text string) {
 	const maxFolds, maxExcerptBytes = 4, 384
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return
 	}
-	for i, fold := range m.folds {
-		if fold.Ref == ref {
-			copy(m.folds[i:], m.folds[i+1:])
-			m.folds = m.folds[:len(m.folds)-1]
-			break
-		}
-	}
 	if len(text) > maxExcerptBytes {
-		end := maxExcerptBytes - len("…")
+		// Give both the opening request and closing outcome space.
+		const budget = maxExcerptBytes - len("…")
+		end := budget / 2
 		for !utf8.RuneStart(text[end]) {
 			end--
 		}
-		ref, text = strings.Clone(ref), text[:end]+"…"
+		start := len(text) - (budget - end)
+		for !utf8.RuneStart(text[start]) {
+			start++
+		}
+		ref, text = strings.Clone(ref), text[:end]+"…"+text[start:]
 	}
 	if m.folds == nil {
-		m.folds = make([]promptstats.HandoffFold, 0, maxFolds)
+		m.folds = make([]promptstats.HandoffFold, 0, maxFolds+1)
 	}
-	if len(m.folds) == maxFolds {
-		copy(m.folds, m.folds[1:])
-		m.folds = m.folds[:maxFolds-1]
-	}
+	m.folds = slices.DeleteFunc(m.folds, func(fold promptstats.HandoffFold) bool {
+		return fold.Ref == ref || fold.Text == text
+	})
 	m.folds = append(m.folds, promptstats.HandoffFold{Ref: ref, Text: text})
+	if len(m.folds) > maxFolds {
+		i := redundantFold(m.folds)
+		m.folds = slices.Delete(m.folds, i, i+1)
+	}
+}
+
+// On overflow, prefer dropping the older of two updates that repeat most of
+// their text around a changed span. Otherwise evict the oldest as usual.
+func redundantFold(folds []promptstats.HandoffFold) int {
+	drop, best := 0, 0.5
+	for i, earlier := range folds {
+		for _, later := range folds[i+1:] {
+			a, b := earlier.Text, later.Text
+			size := max(len(a), len(b))
+			for len(a) > 0 && len(b) > 0 && a[0] == b[0] {
+				_, n := utf8.DecodeRuneInString(a)
+				if !strings.HasPrefix(b, a[:n]) {
+					break
+				}
+				a, b = a[n:], b[n:]
+			}
+			for len(a) > 0 && len(b) > 0 && a[len(a)-1] == b[len(b)-1] {
+				_, n := utf8.DecodeLastRuneInString(a)
+				if !strings.HasSuffix(b, a[len(a)-n:]) {
+					break
+				}
+				a, b = a[:len(a)-n], b[:len(b)-n]
+			}
+			shared := float64(size-max(len(a), len(b))) / float64(size)
+			if shared > best {
+				drop, best = i, shared
+			}
+		}
+	}
+	return drop
 }

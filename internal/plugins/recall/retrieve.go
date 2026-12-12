@@ -37,6 +37,9 @@ var Retrieve = pluginrt.Plugin{ID: "retrieve", API: pluginrt.APIVersion, Require
 	}, retrieveBatch); err != nil {
 		return err
 	}
+	if err := registerMemoryEvidence(h, a); err != nil {
+		return err
+	}
 	return endpoint(h, a, "archive.get", byRef(func(ctx context.Context, store *archive.Store, session, ref string) (any, error) {
 		return store.Get(ctx, session, ref)
 	}))

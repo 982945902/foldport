@@ -340,6 +340,14 @@ func originalRef(ctx context.Context, h hash.Hash, buf []byte, session string, e
 	return "fp_" + base64.RawURLEncoding.EncodeToString(h.Sum(buf[:0])[:16]), ctx.Err()
 }
 
+// OriginalRefs returns a sequential, session-scoped reference calculator.
+// A matching identity alone is not proof the original still exists.
+func OriginalRefs(ctx context.Context, session string) func(Original) (string, error) {
+	h := sha256.New()
+	var buf [8192]byte
+	return func(e Original) (string, error) { return originalRef(ctx, h, buf[:], session, e) }
+}
+
 // PutBatch preserves input order and commits the entire capture before publishing
 // its refs. A live temporary deadline stays fixed on replay until promoted.
 func (s *Store) PutBatch(ctx context.Context, session string, entries []Original, ttl time.Duration) ([]string, error) {
@@ -355,13 +363,12 @@ func (s *Store) PutBatch(ctx context.Context, session string, entries []Original
 	}
 	bodies := make(map[string]int, len(entries))
 	unique := make([]string, 0, len(entries))
-	h := sha256.New()
-	var buf [8192]byte
+	reference := OriginalRefs(ctx, session)
 	for i, e := range entries {
 		if strings.TrimSpace(e.Kind) == "" {
 			return nil, errors.New("archive entry kind is empty")
 		}
-		ref, err := originalRef(ctx, h, buf[:], session, e)
+		ref, err := reference(e)
 		if err != nil {
 			return nil, err
 		}

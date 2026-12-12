@@ -330,6 +330,27 @@ func TestEvaluateEndToEndAttributionAndStore(t *testing.T) {
 	}
 }
 
+func TestTaskNotesDoNotTriggerCheckpointLoopOrEarlyRetrieval(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "sessions")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var journal strings.Builder
+	for _, action := range []string{"remember", "recall", "forget"} {
+		fmt.Fprintf(&journal, `{"timestamp":"2026-12-07T10:00:00Z","message":{"role":"assistant","content":[{"type":"toolCall","name":"foldport_task_checkpoint","arguments":{"action":%q}}]}}`+"\n", action)
+	}
+	journal.WriteString(`{"timestamp":"2026-12-07T10:00:01Z","message":{"role":"assistant","content":[{"type":"toolCall","name":"foldport_retrieve","arguments":{"ref":"fp_1"}}]}}`)
+	if err := os.WriteFile(filepath.Join(dir, "notes.jsonl"), []byte(journal.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	end := time.Date(2026, 12, 7, 10, 1, 0, 0, time.UTC)
+	got, ok, err := collectOMPSessions(root, time.Time{}, end)
+	if err != nil || !ok || got.retrieveCalls != 1 || got.taskCheckpointCalls != 0 || got.checkpointLoops != 0 || got.earlyRetrieveCount != 0 {
+		t.Fatalf("notes changed the checkpoint or retrieval metrics: %+v, %v", got, err)
+	}
+}
+
 func TestEvaluateGracefulWithoutOptionalSources(t *testing.T) {
 	tmp := t.TempDir()
 	report, err := Evaluate(context.Background(), Config{

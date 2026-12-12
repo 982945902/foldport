@@ -5,9 +5,13 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
+
+	"foldport/internal/textunit"
 )
 
 func TestSearchReturnsSourceReceiptsAndSummaryAvailability(t *testing.T) {
@@ -171,5 +175,121 @@ func TestQuotedArchivePathFindsOriginalsAndSummaryOnly(t *testing.T) {
 	hits, err = store.Search(ctx, session, quoted("/api/datasources/proxy/111/_msearch"), 10)
 	if err != nil || len(hits) != 0 {
 		t.Fatalf("unmatched or cross-session path returned %+v, %v", hits, err)
+	}
+}
+
+func TestContextExcerptsPreferClusterOverIsolatedFirstHits(t *testing.T) {
+	q, err := newContextQuery("node 节点 node 延迟", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gap := strings.Repeat("空𐀀", 180)
+	const cluster = "Node 节点 延迟=42ms"
+	body := "İK node" + gap + "节点" + gap + "延迟" + gap + cluster + gap + strings.Repeat("node ", 1000)
+	preview := q.preview(body)
+	if !utf8.ValidString(preview) || textunit.Len(preview) > contextWindow+2 || !strings.Contains(preview, cluster) {
+		t.Fatalf("preview missed the closest terms: %q", preview)
+	}
+	summary := q.summarySnippet(body, map[string]int{"node": 5, "节点": 3, "延迟": 1})
+	if !utf8.ValidString(summary) || !strings.Contains(summary, "Node 节点 【延迟】=42ms") {
+		t.Fatalf("summary failed to highlight the rare term in context: %q", summary)
+	}
+	indexed := q.archiveText(body, "title")
+	if !strings.Contains(indexed, cluster) || !strings.HasSuffix(indexed, "\ntitle") || textunit.Len(indexed) > contextWindow+len("\ntitle") {
+		t.Fatalf("ranking excerpt split the matching cluster: %q", indexed)
+	}
+}
+
+func TestFrequentEvidenceSearchKeepsLiteralOffsets(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "archive.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	const receipt = "GPU 节点 out of memory"
+	noise := strings.Repeat("gpu ", 4096)
+	prefix := "İK\n" + noise + "\n"
+	for _, row := range []struct{ session, ref, body string }{
+		{"main", "fp_log", prefix + receipt + "\n" + noise},
+		{"branch", "fp_private", receipt},
+	} {
+		if _, err := store.db.ExecContext(ctx, `INSERT INTO archive_entries(session,ref,kind,body) VALUES (?,?,'tool_output',?)`, row.session, row.ref, row.body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	queries := []SearchQuery{{Text: "gpu gpu 节点 OOM"}, {Text: `"GPU 节点 out of memory"`}}
+	batch, err := store.SearchBatch(ctx, "main", queries)
+	if err != nil || len(batch) != len(queries) {
+		t.Fatalf("batch: %+v, %v", batch, err)
+	}
+	for i, query := range queries {
+		hits, err := store.Search(ctx, "main", query.Text, 5)
+		if err != nil || batch[i].Err != nil || !slices.Equal(hits, batch[i].Hits) || len(hits) != 1 || hits[0].Ref != "fp_log" || !strings.Contains(hits[0].Snippet, receipt) || !utf8.ValidString(hits[0].Snippet) || textunit.Len(hits[0].Snippet) > contextWindow {
+			t.Fatalf("%q: batch %+v, single %+v, %v", query.Text, batch[i], hits, err)
+		}
+	}
+	refs, err := store.SearchRef(ctx, "main", "fp_log", queries[1].Text, 1)
+	if err != nil || len(refs) != 1 || refs[0].Offset != len(prefix) || refs[0].Line != 3 {
+		t.Fatalf("literal source location: %+v, %v", refs, err)
+	}
+}
+
+func TestEvidenceWindowCoverageAndTies(t *testing.T) {
+	gap := strings.Repeat("-", contextWindow)
+	inside := "甲" + strings.Repeat("𐀀", 84) + "乙"
+	outside := "甲" + strings.Repeat("𐀀", 84) + "中乙"
+	for _, tc := range []struct {
+		query, body, want string
+		count             int
+	}{
+		{"oom node", "out of memory oom" + gap + "node oom", "node oom", 2},
+		{"oom node", "out of memory oom" + gap + "node", "oom", 1},
+		{"id id job", "id____job" + gap + "job id" + gap + "id job", "job id", 2},
+		{"abc bc c", "abc", "abc", 3},
+		{"甲 乙", inside, inside, 2},
+		{"甲 乙", outside, "甲", 1},
+	} {
+		terms := evidenceTerms(tc.query)
+		m := matchEvidence(tc.body, terms, evidenceCoverage(tc.body, terms))
+		if got := tc.body[m.start:m.end]; m.windowTerms != tc.count || got != tc.want {
+			t.Errorf("%q: %d terms in %q, want %d in %q", tc.query, m.windowTerms, got, tc.count, tc.want)
+		}
+	}
+}
+
+func TestContextExcerptsKeepScatteredTerms(t *testing.T) {
+	q, err := newContextQuery("document x result", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gap := strings.Repeat(" ", contextWindow+1)
+	body := "x" + gap + "result" + gap + "document"
+	if got := q.preview(body); !strings.Contains(got, "document") {
+		t.Errorf("isolated match lost query priority: %q", got)
+	}
+	if got := q.summarySnippet(body, map[string]int{"document": 2, "x": 5, "result": 1}); !strings.Contains(got, "【result】") {
+		t.Errorf("isolated match lost rarity: %q", got)
+	}
+	if got := q.archiveText(body+" x", "title"); !strings.Contains(got, "result") || !strings.Contains(got, "document x") {
+		t.Errorf("cluster hid a distant term from ranking: %q", got)
+	}
+}
+
+func BenchmarkMatchEvidence(b *testing.B) {
+	for _, n := range []int{128, 8192} {
+		noise := strings.Repeat("gpu ", n)
+		body := noise + "节点 out of memory " + noise
+		terms := evidenceTerms("gpu gpu 节点 OOM")
+		mask := evidenceCoverage(body, terms)
+		b.Run(strconv.Itoa(2*n), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(body)))
+			for range b.N {
+				if matchEvidence(body, terms, mask).windowTerms != 3 {
+					b.Fatal("missed cluster")
+				}
+			}
+		})
 	}
 }

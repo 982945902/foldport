@@ -150,7 +150,9 @@ func (j policy) prepare(ctx context.Context, c *pluginrt.Call, _ json.RawMessage
 		return nil, err
 	}
 	f.OnDone(leave)
-	views, prepareErr := firstview.Prepare(ctx, store, c.Session, j.archive.TTL, f.Original, j.policy, host.OptedIn(c.Header))
+	policy := j.policy
+	policy.Memory = f.Memory
+	views, prepareErr := firstview.Prepare(ctx, store, c.Session, j.archive.TTL, f.Original, policy, host.OptedIn(c.Header))
 	d.Armed = views.Armed()
 	f.Recover = func(ctx context.Context, cause error) bool {
 		if ctx.Err() != nil {
@@ -176,6 +178,7 @@ func (j policy) prepare(ctx context.Context, c *pluginrt.Call, _ json.RawMessage
 		return nil, prepareErr
 	}
 	f.PreserveTools = d.Armed
+	f.ToolSavings = views.ToolSavings
 	if !d.Armed {
 		f.Header.Set("X-Foldport-Jev", "bypass")
 	}
@@ -192,16 +195,16 @@ func render(ctx context.Context, c *pluginrt.Call, _ json.RawMessage, _ workflow
 	if !ok || !p.decision.Armed {
 		return nil, errors.New("jev.render requires an armed jev.prepare")
 	}
-	body, err := p.views.Render(ctx, f.Body)
+	body, count, err := p.views.Render(ctx, f.Body)
 	if err != nil {
 		return nil, err
 	}
 	f.Body = body
 	state := "inline"
-	if p.views.Count() > 0 {
+	if count > 0 {
 		state = "stored"
 	}
 	f.Header.Set("X-Foldport-Jev", state)
-	f.Header.Set("X-Foldport-Jev-Refs", strconv.Itoa(p.views.Count()))
+	f.Header.Set("X-Foldport-Jev-Refs", strconv.Itoa(count))
 	return json.Marshal(p.decision)
 }

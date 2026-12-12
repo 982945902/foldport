@@ -245,3 +245,38 @@ func TestStructuredFoldOfferUpgrade(t *testing.T) {
 		t.Fatalf("migrated original: %q, %v", entry.Text, err)
 	}
 }
+
+func TestGeneratedFoldRacePreservesManualPlacements(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "archive.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	units := []FoldOffer{
+		{First: 1, Past: 2, StartRef: "a", EndRef: "a", Body: []byte(`"first original"`), Separator: []byte(",")},
+		{First: 3, Past: 4, StartRef: "b", EndRef: "b", Body: []byte(`"second original"`), Separator: []byte(",")},
+	}
+	_, grants, err := s.SyncFoldOfferIDs(ctx, "owner", 0, units, true, 0, 1, nil, FoldOfferTrace{})
+	if err != nil || len(grants) != 2 {
+		t.Fatalf("issue: %v", err)
+	}
+	var batch []GeneratedFold
+	for _, u := range units {
+		batch = append(batch, GeneratedFold{FoldSubmission: FoldSubmission{StartRef: u.StartRef, EndRef: u.EndRef, Summary: "worker", MessageBytes: 6}, First: u.First, Past: u.Past, Source: u.Body})
+	}
+	ref, err := s.CommitHistoryOffer(ctx, "owner", 0, grants[1].ID, FoldSubmission{Summary: "manual", MessageBytes: 6})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CommitGeneratedFolds(ctx, "owner", 0, units, batch); !errors.Is(err, errStaleFold) {
+		t.Fatalf("overlap was not rejected: %v", err)
+	}
+	views, err := s.MatchHistoryFolds(ctx, "owner", units)
+	if err != nil || len(views) != 1 || views[0].Ref != ref || views[0].Summary != "manual" {
+		t.Fatalf("manual winner or rollback lost: %+v, %v", views, err)
+	}
+	if _, err := s.CommitHistoryOffer(ctx, "owner", 0, grants[0].ID, FoldSubmission{Summary: "later", MessageBytes: 5}); err != nil {
+		t.Fatalf("rollback lost an independent grant: %v", err)
+	}
+}

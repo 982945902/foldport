@@ -35,30 +35,34 @@ type contextDoc struct {
 }
 
 type contextQuery struct {
-	terms, tokens, needles []string
-	wanted                 map[string]bool
+	terms, tokens     []string
+	literals, needles []string
+	wanted            map[string]bool
 }
 
 func newContextQuery(query string, withArchive bool) (contextQuery, error) {
 	lower := contextLower(query)
 	q := contextQuery{terms: strings.Fields(lower)}
+	seen := make(map[string]bool)
+	for _, term := range q.terms {
+		if !seen[term] {
+			q.literals = append(q.literals, term)
+			seen[term] = true
+		}
+	}
 	if !withArchive || len(q.terms) == 0 {
 		return q, nil
 	}
 	var err error
 	q.tokens, err = contextTokens(lower)
 	q.wanted = make(map[string]bool, len(q.tokens))
-	seen := make(map[string]bool)
-	for _, list := range [][]string{q.terms, q.tokens} {
-		for _, term := range list {
-			if !seen[term] {
-				q.needles = append(q.needles, term)
-				seen[term] = true
-			}
-		}
-	}
+	q.needles = q.literals
 	for _, term := range q.tokens {
 		q.wanted[term] = true
+		if !seen[term] {
+			q.needles = append(q.needles, term)
+			seen[term] = true
+		}
 	}
 	return q, err
 }
@@ -94,36 +98,53 @@ func originalSpan(text, lower string, start, end int) (int, int) {
 	return lo, len(text)
 }
 
-// The fork indexes a bounded window at the first occurrence of each needle.
-// Only the excerpts and query-term frequencies are kept after reading a large row.
+func literalWindow(lower string, terms []string) evidenceMatch {
+	cursors := make([]matchCursor, 0, 32)
+	for i, term := range terms {
+		cursors = append(cursors, matchCursor{needle: term, term: i})
+	}
+	return closestWindow(lower, cursors)
+}
+
+// Index the strongest cluster once. Keep separate excerpts for distant
+// matches so a dense cluster cannot erase other terms from BM25 scoring.
 func (q contextQuery) archiveText(body, title string) string {
 	if textunit.End(body, 0, 2*contextWindow) == len(body) {
 		return body + "\n" + title
 	}
 	lower := contextLower(body)
-	var offsets []int
+	match := literalWindow(lower, q.needles)
+	type span struct{ start, end int }
+	spans := make([]span, 0, 4)
+	if match.windowTerms > 1 {
+		start, end := match.bounds(body, lower, 80)
+		spans = append(spans, span{start, end})
+	}
 	for _, needle := range q.needles {
-		if idx := strings.Index(lower, needle); idx >= 0 {
-			start, _ := originalSpan(body, lower, idx, idx+len(needle))
-			offsets = append(offsets, start)
-		}
-	}
-	if len(offsets) == 0 {
-		return textunit.Prefix(body, contextWindow) + "\n" + title
-	}
-	slices.Sort(offsets)
-	var b strings.Builder
-	end := 0
-	for _, offset := range offsets {
-		if offset < end {
+		if match.windowTerms > 1 && strings.Contains(lower[match.start:match.end], needle) {
 			continue
 		}
-		start := max(end, textunit.Start(body, offset, 80))
-		end = textunit.End(body, start, contextWindow)
-		if b.Len() > 0 {
+		if idx := strings.Index(lower, needle); idx >= 0 {
+			m := evidenceMatch{1, idx, idx + len(needle)}
+			start, end := m.bounds(body, lower, 80)
+			spans = append(spans, span{start, end})
+		}
+	}
+	if len(spans) == 0 {
+		return textunit.Prefix(body, contextWindow) + "\n" + title
+	}
+	slices.SortFunc(spans, func(a, b span) int { return cmp.Compare(a.start, b.start) })
+	var b strings.Builder
+	end := 0
+	for _, s := range spans {
+		if s.end <= end {
+			continue
+		}
+		if b.Len() > 0 && s.start > end {
 			b.WriteString("\n…\n")
 		}
-		b.WriteString(body[start:end])
+		b.WriteString(body[max(end, s.start):s.end])
+		end = s.end
 	}
 	b.WriteByte('\n')
 	b.WriteString(title)
@@ -132,33 +153,44 @@ func (q contextQuery) archiveText(body, title string) string {
 
 func (q contextQuery) preview(text string) string {
 	lower := contextLower(text)
-	for _, term := range q.terms {
-		if textunit.Len(term) < 2 {
-			continue
+	match := literalWindow(lower, q.literals)
+	if match.windowTerms < 2 {
+		// Without a cluster, preserve the first substantial query term
+		// instead of preferring the shortest isolated match.
+		for _, term := range q.literals {
+			if textunit.Len(term) >= 2 {
+				if i := strings.Index(lower, term); i >= 0 {
+					match = evidenceMatch{1, i, i + len(term)}
+					break
+				}
+			}
 		}
-		if i := strings.Index(lower, term); i >= 0 {
-			pos, _ := originalSpan(text, lower, i, i+len(term))
-			start := textunit.Start(text, pos, 90)
-			end := textunit.End(text, start, contextWindow)
-			s := strings.TrimSpace(text[start:end])
-			if start > 0 {
-				s = "…" + s
-			}
-			if end < len(text) {
-				s += "…"
-			}
-			return s
+		if match.windowTerms == 0 && len(q.needles) > len(q.literals) {
+			match = literalWindow(lower, q.needles[len(q.literals):])
 		}
 	}
-	return textunit.Prefix(text, contextWindow)
+	start, end := match.bounds(text, lower, 90)
+	s := strings.TrimSpace(text[start:end])
+	if start > 0 {
+		s = "…" + s
+	}
+	if end < len(text) {
+		s += "…"
+	}
+	return s
 }
 
 func (q contextQuery) summarySnippet(text string, counts map[string]int) string {
 	lower := contextLower(text)
+	match := literalWindow(lower, q.literals)
+	startAt, endAt := 0, len(lower)
+	if match.windowTerms > 1 {
+		startAt, endAt = match.start, match.end
+	}
 	best := ""
 	pos := -1
-	for _, term := range q.terms {
-		i := strings.Index(lower, term)
+	for _, term := range q.literals {
+		i := strings.Index(lower[startAt:endAt], term)
 		if i >= 0 && (pos < 0 || counts[term] < counts[best] || counts[term] == counts[best] && i < pos) {
 			pos = i
 			best = term
@@ -171,14 +203,15 @@ func (q contextQuery) summarySnippet(text string, counts map[string]int) string 
 		}
 		return s
 	}
-	lo, _ := originalSpan(text, lower, pos, pos+len(best))
-	start := textunit.Start(text, lo, 80)
-	end := textunit.End(text, start, contextWindow)
+	pos += startAt
+	if match.windowTerms < 2 {
+		match = evidenceMatch{1, pos, pos + len(best)}
+	}
+	start, end := match.bounds(text, lower, 80)
+	a, b := originalSpan(text, lower, pos, pos+len(best))
 	window := text[start:end]
-	folded := contextLower(window)
-	if i := strings.Index(folded, best); i >= 0 {
-		a, b := originalSpan(window, folded, i, i+len(best))
-		window = window[:a] + "【" + window[a:b] + "】" + window[b:]
+	if b <= end {
+		window = text[start:a] + "【" + text[a:b] + "】" + text[b:end]
 	}
 	if start > 0 {
 		window = "... " + window

@@ -10,13 +10,14 @@ import (
 	"time"
 
 	"foldport/internal/ompwire"
+	"foldport/internal/pluginrt"
 	"foldport/internal/promptstats"
 )
 
 const ompHandoffSourceEndpoint = "/_foldport/omp/handoff-source"
 
 func (s *Server) serveOMPHandoffSource(w http.ResponseWriter, r *http.Request, g *generation, settings profileSettings) {
-	if !localAdminRequest(r) {
+	if !pluginrt.LocalRequest(r) {
 		http.Error(w, "local OMP handoff endpoint", http.StatusForbidden)
 		return
 	}

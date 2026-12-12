@@ -43,11 +43,14 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 	var summarizer *folds.Summarizer
 	var nudges folds.Nudges
 	canRecover := h.Service("archive.expand") != nil || h.Service("archive.retrieve") != nil
+	if p.SummaryBudgetTokens > 0 && h.Service("archive.retrieve") == nil {
+		return errors.New("summary_budget_tokens requires archive retrieval")
+	}
 	if cfg.Summarizer != nil {
 		if p.BatchApplySubmitted {
 			return errors.New("batch_apply_submitted is only available for submitted summaries")
 		}
-		if p.ReplayOfferNotices {
+		if p.ReplayOfferNotices && !cfg.Summarizer.FallbackAfterOffer {
 			return errors.New("replay_offer_notices is only available for submitted summaries")
 		}
 		if p.Author != "model" || !canRecover {
@@ -75,8 +78,17 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 				window = f.HistoryBudget
 			}
 			policy := p.WithWindow(window, &nudges).WithOfferTrace(archive.FoldOfferTrace{RequestID: c.RequestID, Profile: c.Profile, Group: c.Group})
+			policy.Memory = f.Memory
+			original := len(f.Body) > 0 && len(f.Body) == len(f.Original) && &f.Body[0] == &f.Original[0]
+			if original {
+				policy.ToolSavings = f.ToolSavings
+				policy.MemoryItems = f.MemoryItems
+			}
 			if p.Author == "model" {
 				branch, valid := ompwire.HandoffBranch(c.Header, c.Session)
+				if valid && summarizer != nil && original {
+					policy.Learning = ompwire.From(c).LearningFor(c.Header, c.Session, branch)
+				}
 				if p.ReplayOfferNotices || summarizer != nil {
 					policy = policy.WithCompactionBoundary(branch.Boundary)
 				}
@@ -100,11 +112,12 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 			if started {
 				f.Header.Set(frame.SummaryStatusHeader, "started")
 			}
+			policy.Learning.WriteHeader(f.Header)
 			f.Body = body
 			return json.RawMessage(`{}`), nil
 		},
 	})
-	if err != nil || p.Author != "model" || !canRecover || cfg.Summarizer != nil {
+	if err != nil || p.Author != "model" || !canRecover || (cfg.Summarizer != nil && !cfg.Summarizer.FallbackAfterOffer) {
 		return err
 	}
 	if err := h.Kernel(pluginrt.Kernel{

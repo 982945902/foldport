@@ -1,5 +1,6 @@
 import { stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { noteFields, runTaskMemory } from './task-memory.mjs';
 
 const entryType = 'foldport:task-checkpoint';
 const boundedText = maxLength => ({ type: 'string', minLength: 1, maxLength });
@@ -7,11 +8,12 @@ const list = (maxItems, maxLength) => ({ type: 'array', maxItems, items: bounded
 
 export const taskCheckpointTool = {
   name: 'foldport_task_checkpoint',
-  description: 'Save a task checkpoint when a multi-stage task pauses, switches stages, or completes a verified milestone. Include the active goal and next unfinished action, any paused work and resume conditions, and evidence from actual completed checks. Use inspect to recover the latest checkpoint and check its local paths and session jobs. Use clear when the task is finished or abandoned. Keep original user constraints and omit credentials, commands, and log bodies.',
+  description: 'Save snapshot at a pause or stage change. Inspect checks paths and jobs. Clear ends the task but keeps branch notes. Remember adds or corrects notes by key and confirms changes and total. No verification read needed. Cite an exact fp_ ref in evidence to protect open issues or constraints, or mark fully analyzed logs and folds consumed for shorter replay. Milestones need evidence. Recall lists keys, reads selected keys, or searches notes with a query. Forget removes selected keys. Omit secrets, commands and logs.',
   'x-foldport-approval': 'write',
   inputSchema: {
     type: 'object', additionalProperties: false, required: ['action'], properties: {
-      action: { enum: ['save', 'inspect', 'clear'], type: 'string' },
+      action: { enum: ['save', 'inspect', 'clear', 'remember', 'recall', 'forget'], type: 'string' },
+      ...noteFields,
       snapshot: {
         type: 'object', additionalProperties: false, required: ['goal', 'stage', 'next'], properties: {
           goal: boundedText(256),
@@ -51,8 +53,17 @@ async function pathStatus(path) {
   }
 }
 
-export async function runTaskCheckpoint(pi, { action, snapshot }, signal, ctx, owner) {
+export async function runTaskCheckpoint(pi, args, signal, ctx, owner, score) {
   signal?.throwIfAborted();
+  const { action, snapshot, notes, keys, query } = args;
+  if ((snapshot !== undefined && action !== 'save') || (notes !== undefined && action !== 'remember') ||
+      (query !== undefined && (action !== 'recall' || keys !== undefined)) ||
+      (keys !== undefined && action !== 'recall' && action !== 'forget')) {
+    throw new Error('Use snapshot with save, notes with remember, keys with recall or forget, or query alone with recall.');
+  }
+  if (action === 'remember' || action === 'recall' || action === 'forget') {
+    return receipt(await runTaskMemory(pi, args, ctx.sessionManager, owner, score, signal));
+  }
   const previous = currentTaskCheckpoint(ctx.sessionManager, owner);
   let result;
   switch (action) {
@@ -90,7 +101,11 @@ export async function runTaskCheckpoint(pi, { action, snapshot }, signal, ctx, o
       break;
     }
     default:
-      throw new Error('Choose save, inspect, or clear.');
+      throw new Error('Choose save, inspect, clear, remember, recall, or forget.');
   }
+  return receipt(result);
+}
+
+function receipt(result) {
   return { content: [{ type: 'text', text: JSON.stringify(result) }], details: {} };
 }

@@ -25,16 +25,20 @@ type replacement struct {
 }
 
 type Views struct {
-	armed   bool
-	tool    string
-	byID    map[string]replacement
-	scripts map[string]replacement
-	store   *archive.Store
-	session string
+	armed       bool
+	tool        string
+	byID        map[string]replacement
+	scripts     map[string]replacement
+	repeated    map[string]duplicate
+	history     map[string]replacement
+	protected   map[string]bool
+	ToolSavings map[int]int // planned reductions and reservations for the history scheduler
+	store       *archive.Store
+	session     string
+	ttl         time.Duration
 }
 
 func (v Views) Armed() bool { return v.armed }
-func (v Views) Count() int  { return len(v.byID) + len(v.scripts) }
 
 // encoding/json substitutes U+FFFD for invalid UTF-8 and unpaired UTF-16
 // surrogates. Do not claim to have recovered a lossy substitution as original.
@@ -147,6 +151,18 @@ func (x *exchange) proof(o archive.Original) string {
 // The proof binds the exact original. Persist the selected ranges so replay is
 // deterministic and never calls the model again. Unknown view versions go FULL.
 const trimProofMarker = ".trim1."
+const runnerProof = "runner1"
+
+func runnerExcerpt(name, arguments string, o archive.Original, overhead int) string {
+	if !toolresult.IsShell(name) || len(o.Text) <= toolresult.TrimByteThreshold {
+		return ""
+	}
+	text, ok := plainText(o)
+	if !ok {
+		return ""
+	}
+	return toolresult.RunnerExcerpt(name, arguments, text, overhead)
+}
 
 func trimExcerpt(proof, text string) string {
 	_, encoded, ok := strings.Cut(proof, trimProofMarker)
@@ -210,7 +226,7 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 		want[i].CallID = x.id // explicit FULL unless positively verified below
 	}
 	var scripts []evalScript
-	if policy.Trim != nil {
+	if policy.Trim != nil || policy.TrimScripts {
 		for _, x := range r.results {
 			if policy.excludes(x.tool) {
 				continue
@@ -306,6 +322,8 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 				var excerpt string
 				if mode == browserRunProof && isBrowserRun(name, x.args) {
 					excerpt = browserRunExcerpt(text, trimOverhead)
+				} else if mode == runnerProof {
+					excerpt = toolresult.RunnerExcerpt(name, x.args, text, trimOverhead)
 				} else if policy.Trim != nil {
 					excerpt = trimExcerpt(old.Proof, text)
 				}
@@ -327,6 +345,9 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 				continue
 			}
 			keepExcerpt(i, "."+browserRunProof, excerpt)
+			selected = append(selected, i)
+		} else if excerpt := runnerExcerpt(name, x.args, o, trimOverhead); excerpt != "" {
+			keepExcerpt(i, "."+runnerProof, excerpt)
 			selected = append(selected, i)
 		} else if policy.Trim != nil {
 			text, ok := plainText(o)
@@ -443,22 +464,57 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 		}
 		v.scripts[script.call.id] = replacement{proof: row.Proof, ref: row.Ref, value: script.value}
 	}
-	v.store, v.session = store, session
+	v.store, v.session, v.ttl = store, session, ttl
+	if err := v.prepareMemory(ctx, r, policy); err != nil {
+		return Views{}, err
+	}
+	v.repeated = v.duplicates(r, policy)
+	if err := v.prepareHistory(ctx, r, policy); err != nil {
+		return Views{}, err
+	}
+	if n := len(v.byID) + len(v.scripts) + len(v.repeated) + len(v.history) + len(v.protected); n != 0 {
+		v.ToolSavings = make(map[int]int, n)
+		for id := range v.protected {
+			v.ToolSavings[r.byID[id].resultIndex] = 0
+		}
+		for id, output := range v.byID {
+			x := r.byID[id]
+			v.ToolSavings[x.resultIndex] = max(0, (promptstats.Weight(x.output.data)-promptstats.Weight(output.value))/4)
+		}
+		for id, script := range v.scripts {
+			x := r.byID[id]
+			v.ToolSavings[x.callIndex] = max(0, (promptstats.Weight(x.arguments.data)-promptstats.Weight(script.value))/4)
+		}
+		// Duplicate pointers depend on a later full witness surviving render.
+		// Reserve both sides without claiming conditional savings in advance.
+		for id, d := range v.repeated {
+			v.ToolSavings[r.byID[id].resultIndex] = 0
+			v.ToolSavings[r.byID[d.group.newer].resultIndex] = 0
+		}
+		for id, receipt := range v.history {
+			x := r.byID[id]
+			v.ToolSavings[x.resultIndex] = (promptstats.Weight(x.output.data) - promptstats.Weight(receipt.value)) / 4
+		}
+	}
 	return v, nil
 }
 
 // Render checks each surviving pair again. A projection may have removed
 // whole turns or moved item offsets; it is not authority to edit new outputs.
-func (v Views) Render(ctx context.Context, body []byte) ([]byte, error) {
-	if v.Count() == 0 {
-		return body, nil
+func (v Views) Render(ctx context.Context, body []byte) ([]byte, int, error) {
+	if len(v.byID)+len(v.scripts)+len(v.repeated)+len(v.history) == 0 {
+		return body, 0, nil
 	}
 	r, err := inspect(body, v.tool)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if !r.native {
-		return body, nil
+		return body, 0, nil
+	}
+	repeated, err := v.renderDuplicates(ctx, r)
+	if err != nil {
+		return nil, 0, err
 	}
 	type wireEdit struct {
 		original span
@@ -468,8 +524,18 @@ func (v Views) Render(ctx context.Context, body []byte) ([]byte, error) {
 	edits := batch[:0]
 	var refs []string
 	trace := promptstats.From(ctx)
-	for _, x := range r.results {
+	historyEnd := 0
+	if len(v.history) > 0 && r.ready && strings.TrimSpace(r.task) != "" {
+		historyEnd = v.historyEnd(r)
+	}
+	for i, x := range r.results {
 		output, script := v.byID[x.id], v.scripts[x.id]
+		if output.value == nil {
+			output = repeated[x.id]
+		}
+		if i < historyEnd && v.history[x.id].value != nil {
+			output = v.history[x.id]
+		}
 		if script.value != nil && x.matchesEvalProof(script.proof) {
 			edits = append(edits, wireEdit{x.arguments, script.value})
 			refs = append(refs, script.ref)
@@ -495,7 +561,7 @@ func (v Views) Render(ctx context.Context, body []byte) ([]byte, error) {
 		}
 	}
 	if len(edits) == 0 {
-		return body, nil
+		return body, 0, nil
 	}
 	if len(v.scripts) != 0 {
 		slices.SortFunc(edits, func(a, b wireEdit) int { return a.original.at - b.original.at })
@@ -509,5 +575,5 @@ func (v Views) Render(ctx context.Context, body []byte) ([]byte, error) {
 	}
 	out.Write(body[last:])
 	v.store.RememberArchiveRefs(ctx, v.session, refs)
-	return out.Bytes(), nil
+	return out.Bytes(), len(edits), nil
 }

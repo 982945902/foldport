@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"foldport/internal/native"
 )
 
 // ModelSpec accepts a named model or the legacy explicit Chat Completions settings.
@@ -107,6 +109,7 @@ func (m Model) PostJSON(ctx context.Context, payload any, maxReply int64, out an
 
 func (m Model) Log(ctx context.Context, operation, result string, elapsed time.Duration) {
 	slog.InfoContext(ctx, "foldport provider call", "operation", operation, "provider", m.Provider, "model", m.ID, "result", result, "elapsed", elapsed)
+	native.Provider(ctx, operation, result, m.Provider, m.ID, elapsed)
 }
 
 type relayModelKey struct{}

@@ -30,6 +30,92 @@ function extension() {
   return { pi, registered, commands, events, entries, get wire() { return wire; } };
 }
 
+function completedResponse() {
+  const part = { type: 'output_text', text: 'Reviewed.', annotations: [] };
+  const item = { type: 'message', id: 'msg_test', role: 'assistant', content: [part], status: 'completed' };
+  const events = [
+    { type: 'response.output_item.added', output_index: 0, item: { ...item, status: 'in_progress', content: [] } },
+    { type: 'response.content_part.added', item_id: item.id, output_index: 0, content_index: 0, part: { ...part, text: '' } },
+    { type: 'response.output_text.delta', item_id: item.id, output_index: 0, content_index: 0, delta: part.text },
+    { type: 'response.output_item.done', output_index: 0, item },
+    { type: 'response.completed', response: { id: 'resp_test', status: 'completed', output: [item],
+      usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 } } },
+  ];
+  return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''), {
+    headers: { 'Content-Type': 'text/event-stream' },
+  });
+}
+
+test('MCP catalogs stay callable through a session-scoped read-only schema lookup', async () => {
+  const client = extension();
+  const { pi, registered, events } = client;
+  const mcp = ['weather', 'ocean'].map(name => ({
+    name: `mcp__station_${name}`, mcpServerName: 'station', description: `Look up ${name}`,
+    parameters: { type: 'object', properties: { location: { type: 'string', description: 'x'.repeat(2048) } } },
+  }));
+  for (const t of mcp) registered.set(t.name, t);
+  await pi.setActiveTools(mcp.map(t => t.name));
+  let sent;
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
+    const rpc = await request.json();
+    if (new URL(request.url).pathname === '/v1/responses') {
+      sent = rpc.tools;
+      return completedResponse();
+    }
+    assert.equal(rpc.method, 'tools/list');
+    return Response.json({ jsonrpc: '2.0', id: rpc.id, result: { tools } });
+  } });
+  try {
+    registerFoldport(pi, { baseUrl: `http://127.0.0.1:${server.port}/v1`, mcpSchemaThresholdBytes: 1024 });
+    const { wire } = client;
+    const model = { ...wire.models[0], provider: wire.name, api: wire.api, baseUrl: wire.baseUrl };
+    const ctx = { model, sessionManager: { getSessionId: () => 'catalog-branch', getLeafEntry: () => undefined }, agent: { kind: 'task' } };
+    for (const fn of events.get('session_start')) await fn({}, ctx);
+    const [bind] = events.get('before_provider_request');
+    const loader = registered.get('foldport_load_tools');
+    const user = { role: 'user', content: 'check station' };
+    const catalog = [...registered.values()].map(({ name, description, parameters }) => ({ type: 'function', name, description, parameters }));
+    const request = async (input, extra = {}) => {
+      sent = undefined;
+      const stream = await wire.streamSimple(model, { messages: [{ ...user, timestamp: 0 }] }, {
+        apiKey: wire.apiKey, sessionId: 'session', transformContext: m => m,
+        onPayload(payload) {
+          const fixture = { ...payload, input, tools: catalog, ...extra };
+          return bind({ payload: fixture }, ctx) ?? fixture;
+        },
+      });
+      const result = await stream.result();
+      assert.equal(result.stopReason, 'stop', result.errorMessage);
+      assert.ok(sent, result.errorMessage);
+      return sent;
+    };
+    const pick = async (...args) => (await request(...args)).map(t => t.name);
+    const initial = await request([user]);
+    assert.ok(initial.find(t => t.name === loader.name).description.includes(mcp[0].name));
+    assert.ok(initial.some(t => t.name === 'foldport_retrieve'));
+    assert.ok(!initial.some(t => t.name === mcp[0].name));
+    const load = (names, owner = ctx) => loader.execute('discovery', { names }, undefined, undefined, owner);
+    const receipt = await load([mcp[0].name]);
+    const call = { type: 'function_call', name: loader.name, call_id: 'discover' };
+    const answer = { type: 'function_call_output', call_id: call.call_id, output: receipt.content[0].text };
+    const next = await request([user, call, answer]);
+    assert.deepEqual(next.find(t => t.name === mcp[0].name).parameters, mcp[0].parameters);
+    assert.ok(!next.some(t => t.name === mcp[1].name));
+    assert.ok(!(await pick([user, call, answer, user])).includes(mcp[0].name));
+    assert.ok(!(await pick([user, answer])).includes(mcp[0].name));
+    for (const extra of [{ tool_choice: 'required' }, { previous_response_id: 'other' }, { tools: catalog.filter(t => t.name !== loader.name) }]) {
+      assert.ok((await pick([user], extra)).includes(mcp[0].name));
+    }
+    assert.ok((await pick([user, call, { ...answer, output: 'unavailable' }])).includes(mcp[1].name));
+    await assert.rejects(load(['missing']), /not in the current/);
+    await assert.rejects(load([mcp[0].name], { ...ctx, sessionManager: { getSessionId: () => 'other' } }), /inactive/);
+    await pi.setActiveTools(pi.getActiveTools().filter(name => name !== mcp[0].name));
+    await assert.rejects(load([mcp[0].name]), /not in the current/);
+  } finally {
+    server.stop(true);
+  }
+});
+
 test('live models replace the picker without rerouting the active session, and survive offline startup', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'foldport-models-'));
   const config = join(dir, 'client.json');
@@ -50,7 +136,11 @@ test('live models replace the picker without rerouting the active session, and s
   });
   try {
     const options = { base_url: `http://127.0.0.1:${server.port}/v1`, profile: 'custom', models_file: 'models.json',
-      model_routes: { providers: ['magpie'], aliases: { legacy: first.id } } };
+      model_routes: { providers: ['magpie'], aliases: { legacy: first.id },
+        context_windows: { [first.id]: 872000, 'group/fresh': 400000 } } };
+    assert.throws(() => registerFoldport(extension().pi, { modelRoutes: { context_windows: { bad: -1 } } }), /context_windows/);
+    assert.throws(() => registerFoldport(extension().pi, { autoMemory: 'false' }), /auto_memory/);
+    assert.throws(() => registerFoldport(extension().pi, { memoryRecall: 'yes' }), /memory_recall/);
     await writeFile(config, JSON.stringify({ ...options, model_refresh_seconds: 60 }));
     const client = extension();
     const routes = [];
@@ -73,19 +163,20 @@ test('live models replace the picker without rerouting the active session, and s
     await emit('session_start');
     assert.deepEqual(routes, [first.id]);
     const active = ctx.model;
-    assert.equal(active.contextWindow, 272000);
+    assert.equal(active.contextWindow, 872000);
     assert.equal(active.maxTokens, 128000);
     assert.deepEqual(active.cost, { input: 8, output: 40, cacheRead: 0.5, cacheWrite: 10 });
     assert.deepEqual(active.input, ['text', 'image']);
     assert.deepEqual(active.thinking.efforts, ['low', 'high']);
     const original = client.wire;
     const saved = await readFile(cache, 'utf8');
+    assert.equal(JSON.parse(saved)[0].contextWindow, 272000);
     for (result of [result, { data: [] }, { data: [first, first] }, { data: [null] }, { data: [second], has_more: true }, null]) {
       await tick();
       assert.equal(client.wire, original);
       assert.equal(await readFile(cache, 'utf8'), saved);
     }
-    const fresh = { id: 'group/fresh' };
+    const fresh = { id: 'group/fresh', context_window: 100000 };
     result = { data: [{ ...second, context_length: 8192, max_output_tokens: 1024 }, fresh] };
     await tick();
     await emit('before_agent_start');
@@ -94,6 +185,7 @@ test('live models replace the picker without rerouting the active session, and s
     assert.deepEqual(client.wire.models.map(m => m.id), [second.id, fresh.id]);
     assert.equal(client.wire.models[0].contextWindow, 8192);
     assert.equal(client.wire.models[0].maxTokens, 1024);
+    assert.equal(client.wire.models[1].contextWindow, 400000);
     ctx.model = { provider: 'magpie', id: 'legacy' };
     await emit('before_agent_start');
     assert.deepEqual(routes, [first.id]);
@@ -107,11 +199,13 @@ test('live models replace the picker without rerouting the active session, and s
     const offline = extension();
     await registerFoldport(offline.pi, loadFoldportClientConfig(config));
     assert.deepEqual(offline.wire.models.map(m => m.id), [second.id, fresh.id]);
+    assert.equal(offline.wire.models[1].contextWindow, 400000);
     await writeFile(config, JSON.stringify({ ...options, model_routes: {} }));
     const count = requests.length;
     const fixed = extension();
     registerFoldport(fixed.pi, loadFoldportClientConfig(config));
-    assert.deepEqual(fixed.wire.models, offline.wire.models);
+    assert.equal(fixed.wire.models[1].contextWindow, 100000);
+    assert.deepEqual(fixed.wire.models, JSON.parse(await readFile(cache, 'utf8')));
     assert.equal(requests.length, count);
   } finally {
     await server.stop(true);
@@ -135,25 +229,13 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
       }
       const label = body.input[0].content[0].text;
       responses.set(label, { owner, profile, body, headers: request.headers });
-      const part = { type: 'output_text', text: 'Reviewed.', annotations: [] };
-      const item = { type: 'message', id: 'msg_test', role: 'assistant', content: [part], status: 'completed' };
-      const events = [
-        { type: 'response.output_item.added', output_index: 0, item: { ...item, status: 'in_progress', content: [] } },
-        { type: 'response.content_part.added', item_id: item.id, output_index: 0, content_index: 0, part: { ...part, text: '' } },
-        { type: 'response.output_text.delta', item_id: item.id, output_index: 0, content_index: 0, delta: part.text },
-        { type: 'response.output_item.done', output_index: 0, item },
-        { type: 'response.completed', response: { id: 'resp_test', status: 'completed', output: [item],
-          usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 } } },
-      ];
-      return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''), {
-        headers: { 'Content-Type': 'text/event-stream' },
-      });
+      return completedResponse();
     },
   });
   try {
     const client = extension();
     registerFoldport(client.pi, {
-      baseUrl: `http://127.0.0.1:${server.port}/v1`, profile: 'primary', advisorProfile: 'advisor-only', advisorContextBudgetTokens: 24000,
+      baseUrl: `http://127.0.0.1:${server.port}/v1`, profile: 'primary', advisorProfile: 'advisor-only', advisorContextBudgetTokens: 24000, autoMemory: true,
     });
     const { wire, events } = client;
     const model = { ...wire.models[0], provider: wire.name, api: wire.api, baseUrl: wire.baseUrl };
@@ -176,6 +258,12 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
     const snapshot = { goal: 'Continue QA', stage: 'verify', next: 'Check the report' };
     await checkpoint.execute('save-checkpoint', { action: 'save', snapshot }, undefined, undefined, ctx);
     assert.deepEqual(client.entries[0].data, { owner: 'parent-session', snapshot });
+    const notes = [{ key: 'scope', kind: 'constraint', text: 'Isolated fixtures only.' }];
+    const remember = context => checkpoint.execute('note', { action: 'remember', notes }, undefined, undefined, context);
+    await assert.rejects(remember({ ...ctx, agent: { kind: 'task' } }), /main OMP session/);
+    await assert.rejects(remember({ ...ctx, sessionManager: { getSessionId: () => 'other' } }), /inactive/);
+    assert.deepEqual(JSON.parse((await remember(ctx)).content[0].text).changed, ['scope']);
+    sessionManager.getLeafEntry = () => ({ ...client.entries[1], id: 'parent-tip', type: 'custom' });
     assert.deepEqual(calls, []);
     const first = Object.freeze({ parentSessionId: 'parent-session', slug: 'reviewer', generation: '1' });
     const sibling = Object.freeze({ ...first, slug: 'second' });
@@ -202,6 +290,8 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
       assert.equal(result.stopReason, 'stop', result.errorMessage);
       return responses.get(label);
     }
+    for (const callback of events.get('before_agent_start')) await callback({ reason: 'prompt', prompt: 'investigate' }, ctx);
+    for (const callback of events.get('message_end')) await callback({ message: { role: 'user', content: 'investigate' } }, ctx);
     const [firstTools, siblingTools, rebuiltTools] = await Promise.all([first, sibling, rebuilt].map(prepare));
     assert.deepEqual(firstTools.map(tool => tool.name), advisorNames);
     const [main, left, right, next] = await Promise.all([
@@ -209,12 +299,16 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
       send('right', siblingTools, sibling), send('next', rebuiltTools, rebuilt),
     ]);
     assert.ok(main.body.tools.some(tool => tool.name === checkpoint.name));
+    const actions = main.body.tools.find(tool => tool.name === checkpoint.name).parameters.properties.action.enum;
+    assert.ok(['remember', 'recall', 'forget'].every(action => actions.includes(action)));
     for (const review of [left, right, next]) assert.ok(!review.body.tools.some(tool => tool.name === checkpoint.name));
     assert.equal(main.owner, 'parent-session');
     assert.equal(main.profile, 'primary');
     assert.equal(main.headers.get('x-foldport-request-kind'), 'main');
     assert.equal(main.headers.get('x-foldport-history-budget-tokens'), null);
     assert.equal(main.headers.get('x-foldport-omp-lineage'), 'parent-tip');
+    assert.equal(main.headers.get('x-foldport-omp-memory'), 'v1 parent-tip constraint');
+    assert.equal(main.headers.get('x-foldport-omp-learn'), 'v1');
     assert.equal('prompt_cache_key' in main.body, false);
     const plan = '<kata_todo>\nCheck the response role.\n</kata_todo>';
     const notice = '<system-notice>\nBackground job finished.\n</system-notice>';
@@ -258,6 +352,8 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
       assert.equal(response.headers.get('x-foldport-context-tokens'), String(model.contextWindow));
       assert.equal(response.headers.get('x-foldport-omp-tip'), null);
       assert.equal(response.headers.get('x-foldport-omp-lineage'), null);
+      assert.equal(response.headers.get('x-foldport-omp-memory'), null);
+      assert.equal(response.headers.get('x-foldport-omp-learn'), null);
       assert.equal(response.body.biliJevHostSession, response.owner);
       assert.equal('prompt_cache_key' in response.body, false);
     }
@@ -275,6 +371,8 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
     assert.equal(stateless.owner, null);
     assert.equal(stateless.headers.get('x-foldport-stateless'), '1');
     assert.equal(stateless.headers.get('x-foldport-omp-lineage'), null);
+    assert.equal(stateless.headers.get('x-foldport-omp-memory'), null);
+    assert.equal(stateless.headers.get('x-foldport-omp-learn'), null);
     assert.equal('prompt_cache_key' in stateless.body, false);
     const explicit = await send('explicit-cache', [], undefined, false, { promptCacheKey: 'caller-key' });
     assert.equal(explicit.body.prompt_cache_key, 'caller-key');

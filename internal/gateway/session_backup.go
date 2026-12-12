@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"foldport/internal/archive"
+	"foldport/internal/pluginrt"
 )
 
 const sessionBackupEndpoint = "/_foldport/session-backup"
@@ -57,7 +58,7 @@ func readBackupBinding(path string) (Selection, error) {
 }
 
 func (s *Server) serveSessionBackup(w http.ResponseWriter, r *http.Request, g *generation) {
-	if !localAdminRequest(r) {
+	if !pluginrt.LocalRequest(r) {
 		http.Error(w, "local session backup endpoint", http.StatusForbidden)
 		return
 	}

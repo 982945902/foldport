@@ -39,7 +39,11 @@ var Rerank = pluginrt.Plugin{
 		if err != nil {
 			return err
 		}
-		return h.Provide(rerankService, &reranker{model: model})
+		rank := &reranker{model: model}
+		if err := h.Provide(rerankService, rank); err != nil {
+			return err
+		}
+		return h.Endpoint("recall.memory_rank", rank.memoryEndpoint)
 	},
 }
 

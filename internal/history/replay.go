@@ -22,7 +22,7 @@ type summaryPair struct {
 // A full OMP resend carries both the old history and the call that summarized
 // it. Only edit a uniquely paired call whose full batch is represented by
 // earlier, live folds that this request will actually render.
-func summaryReplayEdits(body []byte, items []item, views []archive.FoldView) []summaryReplayEdit {
+func summaryReplayEdits(body []byte, items []item, views []archive.FoldView, layer summaryLayer) []summaryReplayEdit {
 	if len(views) == 0 {
 		return nil
 	}
@@ -76,7 +76,7 @@ func summaryReplayEdits(body []byte, items []item, views []archive.FoldView) []s
 		if !ok {
 			continue
 		}
-		if replacement := verifiedSummaryArguments(args, output.text("output"), i, byOffer); replacement != nil {
+		if replacement := verifiedSummaryArguments(args, output.text("output"), i, byOffer, layer); replacement != nil {
 			start := it.start + arguments.offset
 			edits = append(edits, summaryReplayEdit{start, start + len(arguments.value), replacement})
 		}
@@ -143,7 +143,7 @@ func (fields replayObject) absentOr(key, literal string) bool {
 	return !present || string(field.value) == literal
 }
 
-func verifiedSummaryArguments(args, receipt string, call int, views map[string]archive.FoldView) []byte {
+func verifiedSummaryArguments(args, receipt string, call int, views map[string]archive.FoldView, layer summaryLayer) []byte {
 	var submissions, results []json.RawMessage
 	argArray := summaryReplayFields([]byte(strings.Trim(args, " \t\r\n")), "summaries")["summaries"].value
 	resultArray := summaryReplayFields([]byte(strings.Trim(receipt, " \t\r\n")), "results")["results"].value
@@ -173,6 +173,9 @@ func verifiedSummaryArguments(args, receipt string, call int, views map[string]a
 			}
 		}
 		compact.Summaries[i] = submittedOffer{OfferID: offer, Summary: "[Summary already present in fold " + view.Ref + ".]"}
+		if short := layer[view.First]; short.FullRef != "" {
+			compact.Summaries[i].Summary = "[Full summary via foldport_retrieve: " + short.FullRef + "]"
+		}
 	}
 	encoded, _ := json.Marshal(compact)
 	replacement, _ := json.Marshal(string(encoded))

@@ -6,77 +6,67 @@ import (
 	"time"
 
 	"foldport/internal/archive"
+	"foldport/internal/native"
 	"foldport/internal/textunit"
 )
 
-func projectTokenNudge(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, p Policy, offered *bool) ([]byte, error) {
-	start, end, err := inputRange(body)
-	if err != nil {
-		return nil, err
-	}
-	if end == 0 {
-		_, _, err := store.SyncFoldOffers(ctx, session, ttl, nil, false, 0)
-		return body, err
-	}
-	items, err := readItems(ctx, body, start, end, 0, p.QuietReceipts)
-	if err != nil {
-		return nil, err
-	}
-	eligibility := p
-	eligibility.KeepRecent = preserveRecentText(body, items, p.KeepRecent)
-	eligibility.BlockBytes = 1
-	units, err := foldOffers(ctx, session, body, items, safeGroups(items, eligibility), p.QuietReceipts)
-	if err != nil {
-		return nil, err
-	}
-	views, err := store.MatchHistoryFolds(ctx, session, units)
-	if err != nil {
-		return nil, err
-	}
-	committed := views
-	views, err = applySubmittedFolds(ctx, store, session, body, items, committed, p, time.Now())
-	if err != nil {
-		return nil, err
-	}
+// Manual and assisted turns share one placement scan. Only a notice proven on
+// this exact prefix can count as an unanswered request to the primary model.
+func (t *modelTurn) offer(ctx context.Context, p Policy, offered *bool, s *Summarizer) ([]byte, bool, error) {
+	store, session, ttl := t.owner.store, t.owner.session, t.ttl
+	body, items, views := t.body, t.items, t.views
 	var replay offerNoticeReplay
+	var err error
 	if p.ReplayOfferNotices {
 		replay, err = loadOfferNotices(ctx, store, session, ttl, body, items, views, p)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
+		replay.trackRanges = s != nil
 		if replay.historyChanged {
 			p.nudges.Reset(store, session)
 		}
 	}
-	proof := grantProof(ctx, session, body, items, eligibility)
+	proof := grantProof(ctx, session, body, items, t.eligibility)
 	tool, structured := compressionTool(body)
-	if tool != "" && !(structured && replay.full) && !(p.QuietReceipts && quietResultBatch(items)) {
-		available, pending := nudgeCandidates(body, items, selectUnfolded(units, committed), p.QuietReceipts)
-		if p.nudges.offer(summaryOwner{store, session}, p.window, tokensForView(body, items, views), pending) {
+	started := false
+	if tool != "" && !(p.QuietReceipts && quietResultBatch(items)) {
+		available, pending := nudgeCandidates(body, items, t.available, p.QuietReceipts)
+		tokens := p.tokensForView(body, items, views)
+		if s != nil && structured && len(replay.unanswered) > 0 {
+			prior := *t
+			prior.available = replay.remaining(t)
+			started = s.schedule(ctx, &prior, p, tokens, summaryReady{})
+		}
+		if !started && !(structured && replay.full) && p.nudges.offer(t.owner, p.window, tokens, pending) {
 			_, offers, err := syncAuthoredOffers(ctx, store, session, ttl, available, true, 0, structured, proof, p)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
-			return renderAuthored(ctx, body, items, views, offers, tool, p, structured, offered, replay)
+			out, err := renderAuthored(ctx, body, items, views, offers, tool, p, structured, offered, replay)
+			return out, false, err
 		}
 	}
 	if err := store.CheckFoldOfferBranch(ctx, session, proof); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// Legacy projection staging is independent of grants already sent to the model.
 	if _, _, err := store.SyncFoldOffers(ctx, session, ttl, nil, false, 0); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return renderAuthored(ctx, body, items, views, nil, "", p, false, offered, replay)
+	out, err := renderAuthored(ctx, body, items, views, nil, "", p, false, offered, replay)
+	return out, started, err
 }
 
 func applySubmittedFolds(ctx context.Context, store *archive.Store, session string, body []byte, items []item, views []archive.FoldView, p Policy, now time.Time) ([]archive.FoldView, error) {
 	if !p.BatchApplySubmitted {
 		for _, view := range views {
 			if !view.SubmittedAt.IsZero() {
-				if err := store.ApplySubmittedFolds(ctx, session, views); err != nil {
+				applied, err := store.ApplySubmittedFolds(ctx, session, views)
+				if err != nil {
 					return nil, err
 				}
+				native.Applied(ctx, applied, "immediate")
 				break
 			}
 		}
@@ -105,16 +95,18 @@ func applySubmittedFolds(ctx context.Context, store *archive.Store, session stri
 			applied = append(applied, view)
 		}
 	}
-	tokens := tokensForView(body, items, applied)
+	tokens := p.tokensForView(body, items, applied)
 	reason := p.foldBatchReason(now.Sub(oldest), tokens, savings, items)
 	if reason == "" {
 		return applied, nil
 	}
-	if err := store.ApplySubmittedFolds(ctx, session, views); err != nil {
+	committed, err := store.ApplySubmittedFolds(ctx, session, views)
+	if err != nil {
 		return nil, err
 	}
 	slog.InfoContext(ctx, "foldport submitted summary batch applied", "session", session, "request_id", p.offerTrace.RequestID,
 		"profile", p.offerTrace.Profile, "group", p.offerTrace.Group, "reason", reason, "folds", count)
+	native.Applied(ctx, committed, reason)
 	return views, nil
 }
 

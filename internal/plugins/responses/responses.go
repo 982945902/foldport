@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"foldport/internal/frame"
+	"foldport/internal/native"
 	"foldport/internal/ompwire"
 	"foldport/internal/pluginrt"
 	"foldport/internal/promptstats"
@@ -70,6 +71,7 @@ func (h *handler) serveStateless(w http.ResponseWriter, r *http.Request) {
 		if completion.Successful() {
 			input, cached = completion.ProviderUsage()
 		}
+		native.Finished(ctx, completion.Attributable(), cached)
 		storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		defer cancel()
 		if err := h.metrics.RecordSide(storeCtx, parent, purpose, at, input, cached); err != nil {
@@ -125,6 +127,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		f := frame.Attach(call, body, window)
 		if owned {
+			f.Memory = ompwire.BranchMemory(r.Header, call.Session)
 			if n, err := strconv.ParseInt(r.Header.Get("X-Foldport-History-Budget-Tokens"), 10, 32); err == nil && n > 0 {
 				f.HistoryBudget = int(n)
 			}
@@ -134,6 +137,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_, err = h.route.Profile.Invoke(ctx, call, h.route.Workflow, nil, nil)
 			if err != nil && ctx.Err() == nil && f.Recover != nil && f.Recover(ctx, err) {
 				f.HistoryOffers = false
+				f.Header.Del(ompwire.CandidatesHeader)
 				if trace != nil {
 					trace.Reset()
 				}
@@ -200,9 +204,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Preserve a completed sample even if stream cleanup panics with ErrAbortHandler.
 	defer func() {
 		if !completion.Successful() {
+			native.Finished(ctx, false, nil)
 			return
 		}
 		snapshot.ProviderInputTokens, snapshot.ProviderCachedTokens = completion.ProviderUsage()
+		native.Finished(ctx, completion.Attributable(), snapshot.ProviderCachedTokens)
 		if !completion.Attributable() {
 			trace = nil
 		}

@@ -150,6 +150,16 @@ func scanOMPSessionFile(path, sessionID string, since, until time.Time, out *omp
 				out.submitSummaryCalls++
 				lastFoldTurn = turnIdx
 			case "foldport_task_checkpoint":
+				// Branch notes neither checkpoint progress nor start an early-retrieval window.
+				var args struct {
+					Action string `json:"action"`
+				}
+				if json.Unmarshal(block.Arguments, &args) == nil {
+					switch args.Action {
+					case "remember", "recall", "forget":
+						continue
+					}
+				}
 				out.taskCheckpointCalls++
 				lastFoldTurn = turnIdx
 				checkpointTurns = append(checkpointTurns, turnIdx)

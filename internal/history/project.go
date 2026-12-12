@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"foldport/internal/archive"
+	"foldport/internal/ompwire"
 	"foldport/internal/promptstats"
 	"foldport/internal/toolresult"
 )
@@ -19,22 +20,28 @@ import (
 const BlockKind = "history_block"
 
 type Policy struct {
-	Author              string `json:"author,omitempty"`
-	TriggerBytes        int    `json:"trigger_bytes"`
-	KeepRecent          int    `json:"keep_recent"`
-	BlockBytes          int    `json:"block_bytes"`
-	SummaryBytes        int    `json:"summary_bytes"`
-	MinSummaryChars     int    `json:"min_summary_chars"`
-	MaxSummaryChars     int    `json:"max_summary_chars"`
-	TokenTrigger        bool   `json:"token_trigger,omitempty"`
-	ReplayOfferNotices  bool   `json:"replay_offer_notices,omitempty"`
-	BatchApplySubmitted bool   `json:"batch_apply_submitted,omitempty"`
-	QuietReceipts       bool   `json:"-"` // enabled by the optional quiet_history plugin
+	Author              string                    `json:"author,omitempty"`
+	TriggerBytes        int                       `json:"trigger_bytes"`
+	KeepRecent          int                       `json:"keep_recent"`
+	BlockBytes          int                       `json:"block_bytes"`
+	SummaryBytes        int                       `json:"summary_bytes"`
+	MinSummaryChars     int                       `json:"min_summary_chars"`
+	MaxSummaryChars     int                       `json:"max_summary_chars"`
+	SummaryBudgetTokens int                       `json:"summary_budget_tokens,omitempty"`
+	TokenTrigger        bool                      `json:"token_trigger,omitempty"`
+	ReplayOfferNotices  bool                      `json:"replay_offer_notices,omitempty"`
+	BatchApplySubmitted bool                      `json:"batch_apply_submitted,omitempty"`
+	QuietReceipts       bool                      `json:"-"` // enabled by the optional quiet_history plugin
+	ToolSavings         map[int]int               `json:"-"` // original input positions reserved by a later tool projection
+	Memory              *ompwire.Memory           `json:"-"`
+	Learning            *ompwire.Learning         `json:"-"`
+	MemoryItems         map[int]ompwire.NoteKinds `json:"-"`
 	window              int
 	nudges              *Nudges
 	offerTrace          archive.FoldOfferTrace
 	compactionBoundary  string
 	ompAgentTurn        bool
+	layer               summaryLayer
 }
 
 func DefaultPolicy() Policy {
@@ -63,6 +70,9 @@ func (p Policy) Validate() error {
 	}
 	if p.TokenTrigger && p.Author != "model" {
 		return errors.New("token_trigger requires author=model")
+	}
+	if p.SummaryBudgetTokens < 0 || p.SummaryBudgetTokens > 0 && !p.TokenTrigger {
+		return errors.New("summary_budget_tokens must be nonnegative and requires token_trigger when enabled")
 	}
 	if p.ReplayOfferNotices && !p.TokenTrigger {
 		return errors.New("replay_offer_notices requires token_trigger")

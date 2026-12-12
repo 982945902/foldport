@@ -166,7 +166,9 @@ func TestFoldBatchRequiresSavingsOrPressure(t *testing.T) {
 		{"aged large batch during background continuation", 4 * time.Minute, 120000, 12000, userTurn, true, ""},
 		{"recent large batch", summaryBatchAge - time.Second, 120000, 12000, userTurn, false, ""},
 		{"mature large batch", summaryBatchAge, 120000, 12000, userTurn, false, "turn_boundary"},
-		{"immediate pressure", 0, 425000, 5000, toolTurn, true, "pressure"},
+		{"just below pressure", 0, 374999, 5000, toolTurn, true, ""},
+		{"before host compaction", 0, 375000, 5000, toolTurn, true, "pressure"},
+		{"bound tool-only delay", 5 * time.Minute, 120000, 500, toolTurn, true, "max_delay"},
 		{"small batch from production trace", 4 * time.Minute, 292000, 1968, userTurn, false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

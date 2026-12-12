@@ -6,12 +6,13 @@ import (
 	"unicode/utf8"
 
 	"foldport/internal/archive"
-	"foldport/internal/ompwire"
+	"foldport/internal/promptstats"
 )
 
 const (
 	nudgeGrowth    = 50000
 	nudgeCadence   = 22500
+	nudgePressure  = 65 // leave a response and a background pass before batch publication pressure
 	minRangeChars  = 5000
 	minAutoSavings = 4096
 )
@@ -50,7 +51,7 @@ func (n *Nudges) offer(owner summaryOwner, window, tokens, pending int) bool {
 		state.baseline = min(state.baseline, tokens)
 		state.shown = min(state.shown, tokens)
 	}
-	pressure := tokens >= window*75/100
+	pressure := tokens >= window*nudgePressure/100
 	grown := tokens-max(state.baseline, state.shown) >= nudgeCadence
 	show := pressure && pending >= max(5000, (window+50)/100) && (!state.pressureShown || grown) ||
 		!pressure && pending >= nudgeGrowth && (grown || fresh)
@@ -74,25 +75,7 @@ func (n *Nudges) offer(owner summaryOwner, window, tokens, pending int) bool {
 // Approximate the token cost of the text wire, including its framing, without
 // letting base64 and signed reasoning bytes masquerade as text pressure.
 func textTokens(body []byte) int {
-	weight := tokenWeight(body)
-	if !bytes.Contains(body, []byte(`"image_url"`)) && !bytes.Contains(body, []byte(`"file_data"`)) && !bytes.Contains(body, []byte(`"encrypted_content"`)) {
-		return (weight + 3) / 4
-	}
-	var walk func(byte, []byte, int)
-	walk = func(kind byte, raw []byte, depth int) {
-		ompwire.Children(raw, kind, func(key string, _ int, value []byte) {
-			switch key {
-			case "image_url", "file_data", "encrypted_content":
-				weight -= tokenWeight(value)
-			default:
-				if depth < 4 && (value[0] == '[' || value[0] == '{') {
-					walk(value[0], value, depth+1)
-				}
-			}
-		})
-	}
-	walk('{', body, 0)
-	return (weight + 3) / 4
+	return promptstats.Tokens(promptstats.Weight(bytes.TrimSpace(body)))
 }
 
 func tokenWeight(body []byte) int {
@@ -105,44 +88,65 @@ func tokenWeight(body []byte) int {
 	return weight
 }
 
-func tokensForView(body []byte, items []item, views []archive.FoldView) int {
-	tokens := textTokens(body)
+func (p Policy) toolSavings(views []archive.FoldView) int {
+	var total int
+	for index, saved := range p.ToolSavings {
+		if saved > 0 && !foldedItem(views, index) {
+			total += saved
+		}
+	}
+	return total
+}
+
+func (p Policy) tokensForView(body []byte, items []item, views []archive.FoldView) int {
+	tokens := textTokens(body) - p.toolSavings(views)
 	for _, v := range views {
 		original := body[items[v.First].start:items[v.Past-1].end]
-		replacement := authoredMessage(v.Ref, v.Topic, v.Summary)
+		replacement := p.layer.Message(v)
 		tokens += (tokenWeight(replacement) - tokenWeight(original)) / 4
 	}
 	return tokens
 }
 
-// selectUnfolded leaves committed placements available for matching, and
-// returns only uncommitted units here for scheduling another fold.
-func selectUnfolded(units []archive.FoldOffer, views []archive.FoldView) []archive.FoldOffer {
-	if len(views) == 0 {
+// Preserve every original endpoint for replay, but omit new work which
+// would compete with a tool projection or remove its surviving witness.
+func (p Policy) selectUnfolded(units []archive.FoldOffer, views []archive.FoldView, mutable bool) []archive.FoldOffer {
+	if len(views) == 0 && len(p.ToolSavings) == 0 && len(p.MemoryItems) == 0 && !mutable {
 		return units
 	}
 	available := make([]archive.FoldOffer, 0, len(units))
 	j := 0
+nextUnit:
 	for _, u := range units {
 		for j < len(views) && views[j].Past <= u.First {
 			j++
 		}
 		if j == len(views) || u.Past <= views[j].First {
+			if p.protects(u.First, u.Past) {
+				continue
+			}
+			if len(p.ToolSavings) != 0 {
+				for i := u.First; i < u.Past; i++ {
+					if _, reserved := p.ToolSavings[i]; reserved {
+						continue nextUnit
+					}
+				}
+			}
 			available = append(available, u)
 		}
 	}
 	return available
 }
 
-func preserveRecentText(body []byte, items []item, keep int) int {
+func (p Policy) preserveRecentText(body []byte, items []item) int {
 	weight := 0
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
 		if it.kind != "" {
-			weight += tokenWeight(body[it.start:it.end])
+			weight += max(0, tokenWeight(body[it.start:it.end])-4*p.ToolSavings[i])
 		}
 		if weight >= 5000*4 {
-			return max(keep, len(items)-i)
+			return max(p.KeepRecent, len(items)-i)
 		}
 	}
 	return len(items)

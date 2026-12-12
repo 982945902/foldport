@@ -25,7 +25,7 @@ func TestSearchByRef(t *testing.T) {
 	config := filepath.Join(state, "config.json")
 	data := `{"upstream":"http://127.0.0.1:1","default_profile":"test","storage_groups":["work"],"profiles":{"test":{
 		"plugins":[{"use":"archive","config":{"retention":"0s"}},{"use":"search"},{"use":"retrieve"},{"use":"mcp"}],
-		"routes":{"POST /mcp":{"endpoint":"mcp"}}
+		"routes":{"POST /mcp":{"endpoint":"mcp"},"POST /_foldport/omp/memory-evidence":{"endpoint":"recall.memory_evidence"}}
 	}}}`
 	if err := os.WriteFile(config, []byte(data), 0600); err != nil {
 		t.Fatal(err)
@@ -53,6 +53,16 @@ func TestSearchByRef(t *testing.T) {
 	longPhrase := strings.Repeat("stage completed ", 40) + "ld: [foo::bar]"
 	longRef := put("build log\n"+longPhrase+"\n", 0)
 	frequentRef := put(strings.Repeat("diagnostic\n", 120), 0)
+	const receipt = "FAIL Atlas 并发复测 42: expected AB, actual BA"
+	proof, err := store.PutBatch(context.Background(), session, []archive.Original{
+		{Kind: "history_block", Text: `[{"type":"function_call","arguments":"Atlas private arguments"},{"type":"function_call_output","output":[{"type":"input_text","text":"PASS Atlas 串行测试\n` + receipt + `"}]},{"role":"assistant","content":"Atlas 并发复测失败，出现乱序。"}]`},
+		{Kind: "tool_parts", Text: `[{"type":"input_text","text":"unrelated"},{"type":"input_text","text":"Atlas confirmed"}]`},
+		{Kind: "fold", Text: "Atlas summary only"},
+		{Kind: "history_block", Text: `[{"type":"function_call","arguments":"Atlas private arguments"},{"role":"assistant","phase":"commentary","content":"Atlas commentary"}]`},
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	foreign, err := store.PutBatch(context.Background(), "foreign", []archive.Original{{Kind: "tool_output", Text: "private evidence"}}, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -154,6 +164,43 @@ func TestSearchByRef(t *testing.T) {
 			t.Fatalf("unexpected result for %s: %+v", tc.ref, r)
 		}
 	}
+
+	t.Run("note citations use original lines only", func(t *testing.T) {
+		query := func(owner, origin string, refs ...string) *httptest.ResponseRecorder {
+			items := make([]string, len(refs))
+			for i, id := range refs {
+				items[i] = fmt.Sprintf(`{"ref":%q,"terms":["atlas","复测","foo::bar","private","expired"]}`, id)
+			}
+			body := `{"items":[` + strings.Join(items, ",") + `],"hints":["并发"]}`
+			r := httptest.NewRequest(http.MethodPost, "http://localhost/_foldport/omp/memory-evidence", strings.NewReader(body))
+			r.RemoteAddr = "127.0.0.1:12345"
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("X-Foldport-Session", owner)
+			r.Header.Set("Origin", origin)
+			w := httptest.NewRecorder()
+			srv.ServeHTTP(w, r)
+			return w
+		}
+		w := query(session, "", proof...)
+		var lines []struct {
+			Ref, Source, Text string
+			Item, Part, Line  int
+		}
+		if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || json.Unmarshal(w.Body.Bytes(), &lines) != nil || len(lines) != 2 ||
+			lines[0].Ref != proof[0] || lines[0].Source != "tool" || lines[0].Item != 2 || lines[0].Part != 1 || lines[0].Line != 2 || lines[0].Text != receipt ||
+			lines[1].Ref != proof[1] || lines[1].Part != 2 || lines[1].Text != "Atlas confirmed" {
+			t.Fatalf("unexpected original locations: %d %s", w.Code, w.Body)
+		}
+		w = query(session, "", expired, foreign[0], ref)
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &lines) != nil || len(lines) != 1 || lines[0].Ref != ref || lines[0].Line != 3 || lines[0].Text != "ld: "+first+" from a.o" {
+			t.Fatalf("missing references leaked or hid surviving evidence: %d %s", w.Code, w.Body)
+		}
+		if query(session, "http://localhost", ref).Code != 403 || query("", "", ref).Code != 400 ||
+			query(session, "", "local://4").Code != 400 || query(session, "", ref, ref).Code != 400 ||
+			query(session, "", append(proof, ref)...).Code != 400 {
+			t.Fatal("accepted unscoped or invalid evidence request")
+		}
+	})
 
 	t.Run("batch lookup budgets and isolation", func(t *testing.T) {
 		type item struct {

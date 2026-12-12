@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"foldport/internal/ompwire"
 	"foldport/internal/toolresult"
 )
 
@@ -21,61 +22,32 @@ type item struct {
 	name, args  string // only needed while waiting for the matching result
 	paired      bool
 	summaryCall bool
+	memoryCall  bool
 	callIndex   int  // for paired results, the position of their issuing call
 	resultItem  bool // includes opaque and failed outputs in the latest tool batch
 	disposition toolresult.Disposition
 }
 
-// Record a value's shape and length without copying the entire input array.
-type valueSpan struct {
-	first byte
-	size  int
-}
-
-func (v *valueSpan) UnmarshalJSON(b []byte) error {
-	v.first, v.size = b[0], len(b)
-	return nil
-}
-
-// Read offsets from the decoder so edits can splice the original wire bytes.
-// Locating the array by substring could pick an identical array in metadata.
+// Use the shared wire scanner so large inputs are not copied into a decoder
+// buffer. Keep offsets relative to the exact request, including whitespace.
 func inputRange(body []byte) (int, int, error) {
-	d := json.NewDecoder(bytes.NewReader(body))
-	token, err := d.Token()
-	if err != nil {
-		return 0, 0, err
-	}
-	if token != json.Delim('{') {
-		return 0, 0, errors.New("history projection requires a Responses object")
-	}
-	var raw valueSpan
+	trimmed := bytes.TrimLeft(body, " \t\r\n")
 	var start, end int
 	var incremental, seen bool
-	for d.More() {
-		key, err := d.Token()
-		if err != nil {
-			return 0, 0, err
-		}
-		if err := d.Decode(&raw); err != nil {
-			return 0, 0, err
-		}
+	if !ompwire.Children(trimmed, '{', func(key string, offset int, raw []byte) {
 		switch key {
 		case "previous_response_id", "conversation":
-			incremental = incremental || raw.first != 'n'
+			incremental = incremental || raw[0] != 'n'
 		case "input":
 			incremental = incremental || seen
 			seen = true
-			if raw.first == '[' {
-				end = int(d.InputOffset())
-				start = end - raw.size
+			if raw[0] == '[' {
+				start = len(body) - len(trimmed) + offset
+				end = start + len(raw)
 			}
 		}
-	}
-	if _, err := d.Token(); err != nil {
-		return 0, 0, err
-	}
-	if len(bytes.TrimSpace(body[d.InputOffset():])) != 0 {
-		return 0, 0, errors.New("trailing data after Responses object")
+	}) {
+		return 0, 0, errors.New("history projection requires a valid Responses object")
 	}
 	if incremental {
 		return 0, 0, nil
@@ -84,24 +56,19 @@ func inputRange(body []byte) (int, int, error) {
 }
 
 func readItems(ctx context.Context, body []byte, start, end, budget int, quiet bool) ([]item, error) {
-	d := json.NewDecoder(bytes.NewReader(body[start:end]))
-	if _, err := d.Token(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	var items []item
 	firstClaim := make(map[string]int)
 	duplicates := make(map[string]bool)
-	var raw valueSpan
-	for d.More() {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	valid := ompwire.Children(body[start:end], '[', func(_ string, offset int, raw []byte) {
+		if ctx.Err() != nil {
+			return
 		}
-		if err := d.Decode(&raw); err != nil {
-			return nil, err
-		}
-		hi := start + int(d.InputOffset())
-		lo := hi - raw.size
-		it := inspect(body[lo:hi], budget, quiet)
+		lo := start + offset
+		hi := lo + len(raw)
+		it := inspect(raw, budget, quiet)
 		it.start, it.end = lo, hi
 		if quiet && it.callID != "" {
 			if idx, seen := firstClaim[it.callID]; !seen {
@@ -123,6 +90,12 @@ func readItems(ctx context.Context, body []byte, start, end, budget int, quiet b
 			it.excerpt = bounded(it.excerpt, budget)
 		}
 		items = append(items, it)
+	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !valid {
+		return nil, errors.New("invalid Responses input array")
 	}
 	if len(duplicates) != 0 {
 		for i := range items {
@@ -179,7 +152,7 @@ func inspect(raw json.RawMessage, budget int, quiet bool) item {
 		id, _ := stringField(fields["call_id"])
 		if name != "" && id != "" && len(fields["arguments"]) != 0 && fields["arguments"][0] == '"' {
 			it.kind, it.callID, it.excerpt = "call", id, bounded(name, budget)
-			if !quiet && !toolresult.IsSummarySubmission(name) {
+			if !quiet && !toolresult.IsSummarySubmission(name) && !toolresult.IsTaskCheckpoint(name) {
 				return it
 			}
 			if nsField := fields["namespace"]; nsField != nil && string(nsField) != "null" {
@@ -193,6 +166,7 @@ func inspect(raw json.RawMessage, budget int, quiet bool) item {
 				name = toolresult.QualifiedName(ns, name)
 			}
 			it.summaryCall = toolresult.IsSummarySubmission(name)
+			it.memoryCall = toolresult.IsTaskCheckpoint(name)
 			if !quiet {
 				return it
 			}
@@ -248,10 +222,13 @@ func bounded(s string, n int) string {
 
 const compactHandoffHeader = "[Foldport compact handoff]\n"
 
-// IsCompactHandoff reports whether a Responses message item is a Foldport
-// compaction handoff injected across client compaction.
-func IsCompactHandoff(raw json.RawMessage) bool {
-	if !bytes.Contains(raw, []byte(compactHandoffHeader[:len(compactHandoffHeader)-1])) {
+func handoffText(s string) bool {
+	return strings.HasPrefix(s, compactHandoffHeader) || strings.HasPrefix(s, ompwire.BranchNotesHeader)
+}
+
+// IsHandoff recognizes client-supplied summaries and temporary branch notes.
+func IsHandoff(raw json.RawMessage) bool {
+	if !bytes.Contains(raw, []byte("[Foldport ")) {
 		return false
 	}
 	var fields map[string]json.RawMessage
@@ -264,7 +241,7 @@ func IsCompactHandoff(raw json.RawMessage) bool {
 		return false
 	}
 	if s, ok := stringField(fields["content"]); ok {
-		return strings.HasPrefix(s, compactHandoffHeader)
+		return handoffText(s)
 	}
 	var parts []map[string]json.RawMessage
 	if json.Unmarshal(fields["content"], &parts) != nil || len(parts) == 0 {
@@ -275,7 +252,7 @@ func IsCompactHandoff(raw json.RawMessage) bool {
 		if pt != "input_text" && pt != "text" {
 			continue
 		}
-		if s, ok := stringField(part["text"]); ok && strings.HasPrefix(s, compactHandoffHeader) {
+		if s, ok := stringField(part["text"]); ok && handoffText(s) {
 			return true
 		}
 	}
@@ -283,7 +260,7 @@ func IsCompactHandoff(raw json.RawMessage) bool {
 }
 
 func projectedText(s string) bool {
-	return IsSummary(s) || strings.HasPrefix(s, compactHandoffHeader) ||
+	return IsSummary(s) || handoffText(s) ||
 		strings.HasPrefix(s, "[Foldport archive excerpts: quoted historical data]\n") || strings.HasPrefix(s, "[Foldport archived tool output: ")
 }
 

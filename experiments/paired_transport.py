@@ -260,6 +260,14 @@ class _Accounting:
     def ledger(self, args, status, headers, transport_error, downstream_error):
         event = self.route(args, status, headers)
         event.update(elapsed_ms=(monotonic() - self.start) * 1000, ttft_ms=self.ttft_ms, tokens=_tokens(self.usage))
+        # An inclusive provider total is usable for volume even when billing
+        # categories are absent. Anthropic's separate cache counts are additive.
+        if any(event["tokens"][k] is None for k in ("uncached_input", "cache_read", "cache_write")):
+            total = _token(self.usage.get("prompt_tokens"))
+            if total is None and not any(k in self.usage for k in ("cache_read_input_tokens", "cache_creation_input_tokens")):
+                total = _token(self.usage.get("input_tokens"))
+            if total is not None:
+                event["input_total"] = total
         if self.state:
             event["response_status"] = self.state
         if transport_error:

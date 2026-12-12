@@ -48,3 +48,17 @@ L1  线上持续观测与自动归因 (Online Telemetry & Attribution)   [Phase 
 - **L3（已落地）**：
   - `internal/eval/l3_gate.go` + `foldport-eval gate`：收编 `experiments/fold_cache.py` 真实缓存门禁，支持实时执行或离线导入 JSONL，结果结构化入库 `eval_runs`。
   - `internal/eval/l3_quality.go` + `foldport-eval quality`：零成本 4 维摘要质量与源锚点召回审计（Topic/结构 25 + 证据与源锚点召回 30 + 无泄漏/无死循环卫生 25 + 决策/状态信号 20），支持 Dashboard 一键抽检与下钻最差样本。
+  - 三组配对报告用 `compression.status` 判断净输入收益。候选必须通过回放和事实校验，所有配对的用量都要完整，且计入辅助模型、回查续轮和缓存读写后，总输入必须同时低于原生 OMP 和当前版本。`no_savings` 表示没有同时超过两组，`insufficient_data` 表示无法判断。顶层 `status` 仍表示质量门禁结果。缓存折扣影响费用，不影响净输入量。
+
+## 5. 私有会话离线对照
+
+两个命令只读源文件，临时 SQLite 在退出时清理。只输出汇总数字，不执行历史里的命令，不访问模型。建议从仓库根目录单核运行。
+
+```sh
+GOMAXPROCS=1 go run -p 1 ./experiments/ompreplay "$OMP_JSONL"
+GOMAXPROCS=1 go run -p 1 ./experiments/summaryreplay -budget 4096 "$ARCHIVE_SQLITE" "$SESSION_ID"
+```
+
+- `ompreplay` 沿最新分支或 `-leaf` 指定的节点回溯到最近一次压缩的保留边界，最多取 8 MiB、2,048 条消息。从首个完整用户回合重建文本和配对工具调用，按首次出现顺序记录 Jev 决策，比较最终一次输入并核验每次替换的原文。计量排除系统指令、工具定义、宿主摘要、推理、媒体和自定义事件。
+- `summaryreplay` 按归档写入顺序读取已生效且永久保存的原生摘要。遇到原始位置回退或重叠就开始下一组。每组只统计一次全量和分层后的摘要估算，核对缩短项的完整摘要、原文内容地址和字节。分组用于估算积累趋势，不能证明历史上同一次请求确实包含这些摘要。全部回读量单列，用于判断频繁取回时的代价。
+- 两个实验使用不同样本和分母。结果不能相加，也不能直接推导线上费用、真实缓存命中率或 Compact 次数。

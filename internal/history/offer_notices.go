@@ -20,8 +20,11 @@ type offerNotice struct {
 
 type offerNoticeLog struct {
 	Boundary string        `json:"boundary,omitempty"`
+	Memory   string        `json:"memory,omitempty"`
 	Folds    []string      `json:"folds,omitempty"`
 	Notices  []offerNotice `json:"notices"`
+	// Relative to the verified input prefix, excluding leading instructions.
+	Ranges [][2]int `json:"ranges,omitempty"`
 }
 
 type offerNoticeReplay struct {
@@ -34,6 +37,8 @@ type offerNoticeReplay struct {
 	log              offerNoticeLog
 	full             bool
 	historyChanged   bool
+	unanswered       [][2]int
+	trackRanges      bool
 }
 
 // Offer notices are prompt history, separate from the grants that decide whether
@@ -46,7 +51,7 @@ func loadOfferNotices(ctx context.Context, store *archive.Store, session string,
 	replay := offerNoticeReplay{
 		store: store, session: session, profile: p.offerTrace.Profile, ttl: ttl, base: base,
 		anchor: foldAnchors(ctx, session, body, items, base),
-		log:    offerNoticeLog{Boundary: p.compactionBoundary},
+		log:    offerNoticeLog{Boundary: p.compactionBoundary, Memory: p.memoryRevision()},
 	}
 	for _, view := range views {
 		replay.log.Folds = append(replay.log.Folds, view.Ref)
@@ -59,7 +64,22 @@ func loadOfferNotices(ctx context.Context, store *archive.Store, session string,
 	if err := json.Unmarshal(raw, &saved); err != nil {
 		return replay, err
 	}
-	if saved.Boundary != replay.log.Boundary || !slices.Equal(saved.Folds, replay.log.Folds) {
+	sameContext := saved.Boundary == replay.log.Boundary && saved.Memory == replay.log.Memory
+	if !sameContext || !slices.Equal(saved.Folds, replay.log.Folds) {
+		// A partial submission changes the projected history. Discard its
+		// stale prompt, retaining only proof of the remaining work this turn.
+		if sameContext && len(saved.Ranges) != 0 && len(saved.Notices) != 0 {
+			last := saved.Notices[len(saved.Notices)-1]
+			if last.After > 0 && last.After < len(items)-base {
+				proof, err := foldAnchors(ctx, session, body, items, base)(base + last.After)
+				if err != nil {
+					return replay, err
+				}
+				if proof == last.Proof {
+					replay.unanswered = saved.Ranges
+				}
+			}
+		}
 		replay.historyChanged, err = store.DiscardOfferNotices(ctx, session, replay.profile, raw)
 		return replay, err
 	}
@@ -82,15 +102,24 @@ func loadOfferNotices(ctx context.Context, store *archive.Store, session string,
 	}
 	// Retain the sent prefix even when an older gateway already exceeded the cap.
 	replay.full = len(raw) >= offerNoticeBudget && len(replay.notices) == len(saved.Notices)
+	if len(replay.notices) == len(saved.Notices) && last > 0 && last < len(items)-base {
+		replay.unanswered = saved.Ranges
+	}
 	return replay, nil
 }
 
-func (r *offerNoticeReplay) remember(ctx context.Context, past int, message []byte) (bool, error) {
+func (r *offerNoticeReplay) remember(ctx context.Context, past int, message []byte, offers []archive.FoldOffer) (bool, error) {
 	proof, err := r.anchor(past)
 	if err != nil {
 		return false, err
 	}
 	r.log.Notices = append(r.notices, offerNotice{After: past - r.base, Proof: proof, Message: message})
+	if r.trackRanges {
+		r.log.Ranges = make([][2]int, len(offers))
+		for i, o := range offers {
+			r.log.Ranges[i] = [2]int{o.First - r.base, o.Past - r.base}
+		}
+	}
 	body, err := json.Marshal(r.log)
 	if err != nil {
 		return false, err
@@ -100,4 +129,30 @@ func (r *offerNoticeReplay) remember(ctx context.Context, past int, message []by
 	}
 	err = r.store.SaveOfferNotices(ctx, r.session, r.profile, body, r.ttl)
 	return err == nil, err
+}
+
+// Let the primary model keep control when it already addressed at least
+// half the advertised text. Never send newly eligible items to the worker.
+func (r offerNoticeReplay) remaining(t *modelTurn) []archive.FoldOffer {
+	var offered, remaining, j int
+	var units []archive.FoldOffer
+	for _, span := range r.unanswered {
+		if span[0] < 0 || span[1] <= span[0] || span[1] > len(t.items)-r.base {
+			return nil
+		}
+		lo, hi := r.base+span[0], r.base+span[1]
+		offered += tokenWeight(t.body[t.items[lo].start:t.items[hi-1].end])
+		for j < len(t.available) && t.available[j].First < hi {
+			u := t.available[j]
+			if u.First >= lo && u.Past <= hi {
+				units = append(units, u)
+				remaining += tokenWeight(u.Body)
+			}
+			j++
+		}
+	}
+	if remaining*2 <= offered {
+		return nil
+	}
+	return units
 }

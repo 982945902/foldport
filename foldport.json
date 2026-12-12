@@ -42,6 +42,7 @@
       "routes": {
         "GET /v1/models": {"endpoint": "proxy"},
         "POST /v1/responses": {"endpoint": "responses", "workflow": "chat"},
+        "POST /_foldport/omp/memory-evidence": {"endpoint": "recall.memory_evidence"},
         "POST /mcp": {"endpoint": "mcp"}
       }
     },
@@ -50,14 +51,18 @@
         {"use": "proxy"},
         {"use": "responses"},
         {"use": "archive", "config": {"retention": "0s"}},
-        {"use": "history", "config": {"author": "model", "token_trigger": true, "keep_recent": 3, "replay_offer_notices": true}},
+        {"use": "history", "config": {
+          "author": "model", "token_trigger": true, "keep_recent": 3, "replay_offer_notices": true,
+          "summary_budget_tokens": 4096,
+          "summarizer": {"model_ref": "summary", "disable_thinking": true, "fallback_after_offer": true, "max_input_bytes": 65536}
+        }},
         {"use": "search"},
         {"use": "search_rerank", "config": {"model_ref": "jev"}},
         {"use": "retrieve"},
         {"use": "expand"},
         {"use": "mcp"},
         {"use": "tool_output_trim", "config": {"model_ref": "summary"}},
-        {"use": "jev"}
+        {"use": "jev", "config": {"deduplicate_history": true, "compact_search_history": true, "compact_json_history": true}}
       ],
       "workflows": {
         "chat": {"nodes": [
@@ -70,6 +75,8 @@
       "routes": {
         "GET /v1/models": {"endpoint": "proxy"},
         "POST /v1/responses": {"endpoint": "responses", "workflow": "chat"},
+        "POST /_foldport/omp/memory-rank": {"endpoint": "recall.memory_rank"},
+        "POST /_foldport/omp/memory-evidence": {"endpoint": "recall.memory_evidence"},
         "POST /mcp": {"endpoint": "mcp"}
       }
     },
@@ -80,7 +87,8 @@
         {"use": "archive", "config": {"retention": "0s"}},
         {"use": "history", "config": {
           "author": "model", "token_trigger": true, "keep_recent": 32, "block_bytes": 8192,
-          "summarizer": {"model_ref": "summary", "disable_thinking": true, "batch_apply": true}
+          "summary_budget_tokens": 4096,
+          "summarizer": {"model_ref": "summary", "disable_thinking": true, "max_input_bytes": 65536}
         }},
         {"use": "search"},
         {"use": "search_rerank", "config": {"model_ref": "jev"}},
@@ -88,7 +96,7 @@
         {"use": "expand"},
         {"use": "mcp"},
         {"use": "tool_output_trim", "config": {"model_ref": "summary"}},
-        {"use": "jev"}
+        {"use": "jev", "config": {"deduplicate_history": true, "compact_search_history": true, "compact_json_history": true}}
       ],
       "workflows": {
         "chat": {"nodes": [
@@ -101,6 +109,8 @@
       "routes": {
         "GET /v1/models": {"endpoint": "proxy"},
         "POST /v1/responses": {"endpoint": "responses", "workflow": "chat"},
+        "POST /_foldport/omp/memory-rank": {"endpoint": "recall.memory_rank"},
+        "POST /_foldport/omp/memory-evidence": {"endpoint": "recall.memory_evidence"},
         "POST /mcp": {"endpoint": "mcp"}
       }
     },
@@ -140,6 +150,8 @@
       "routes": {
         "GET /v1/models": {"endpoint": "proxy"},
         "POST /v1/responses": {"endpoint": "responses", "workflow": "chat"},
+        "POST /_foldport/omp/memory-rank": {"endpoint": "recall.memory_rank"},
+        "POST /_foldport/omp/memory-evidence": {"endpoint": "recall.memory_evidence"},
         "POST /mcp": {"endpoint": "mcp"},
         "GET /archive/search": {"endpoint": "archive.search"},
         "GET /archive/get": {"endpoint": "archive.get"},

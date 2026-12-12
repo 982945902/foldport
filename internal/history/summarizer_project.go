@@ -10,14 +10,41 @@ import (
 	"time"
 
 	"foldport/internal/archive"
+	"foldport/internal/native"
+	"foldport/internal/ompwire"
 	"foldport/internal/promptstats"
 )
 
-func (s *Summarizer) Project(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, p Policy) (projected []byte, started bool, err error) {
+// modelTurn is the single authenticated placement and scheduling view for a
+// request. Never retain its wire slices beyond the foreground projection.
+type modelTurn struct {
+	owner            summaryOwner
+	ttl              time.Duration
+	body             []byte
+	items            []item
+	eligibility      Policy
+	units, available []archive.FoldOffer
+	views            []archive.FoldView
+}
+
+func (s *Summarizer) Project(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, p Policy) ([]byte, bool, error) {
+	return projectModelTurn(ctx, store, session, ttl, body, p, s, nil)
+}
+
+func projectModelTurn(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, p Policy, s *Summarizer, offered *bool) ([]byte, bool, error) {
 	owner := summaryOwner{store, session}
+	manual := s == nil || s.cfg.FallbackAfterOffer
 	tokenTrigger := p.TokenTrigger && p.window > 0
 	now := time.Now()
-	ready := s.ready(owner, now)
+	var ready summaryReady
+	if s != nil {
+		ready = s.ready(owner, now)
+		if ready[0] != nil && (ready[0].memory != p.memoryRevision() || manual && ready[0].boundary != p.compactionBoundary) {
+			// A worker may have finished after a branch switch or a correction.
+			s.consume(owner, ready, now)
+			ready = summaryReady{}
+		}
+	}
 	if !tokenTrigger && len(body) < p.TriggerBytes && ready[0] == nil {
 		stored, err := store.HasFoldHistory(ctx, session)
 		if err != nil || !stored {
@@ -25,23 +52,42 @@ func (s *Summarizer) Project(ctx context.Context, store *archive.Store, session 
 		}
 	}
 	start, end, err := inputRange(body)
+	if err == nil && end == 0 && manual {
+		_, _, err = store.SyncFoldOffers(ctx, session, ttl, nil, false, 0)
+	}
 	if err != nil || end == 0 {
 		return body, false, err
 	}
-	items, err := readItems(ctx, body, start, end, 0, false)
+	items, err := readItems(ctx, body, start, end, 0, p.QuietReceipts)
 	if err != nil {
 		return body, false, err
 	}
-	eligibility := p
-	eligibility.BlockBytes = 1 // Apply the savings threshold to a selected range, not the placement scan.
-	eligibility.QuietReceipts = false
-	for i := len(items) - 1; i >= 0; i-- {
-		if items[i].user {
-			eligibility.KeepRecent = max(p.KeepRecent, len(items)-i)
-			break
+	if p.Memory != nil || p.Learning != nil {
+		// Keep the live journal operations out of the summary model and
+		// preserve each complete tool group until the host compacts it.
+		for i, it := range items {
+			if it.memoryCall {
+				if p.MemoryItems == nil {
+					p.MemoryItems = make(map[int]ompwire.NoteKinds)
+				}
+				p.MemoryItems[i] |= ompwire.Open
+			}
 		}
 	}
-	units, err := foldOffers(ctx, session, body, items, safeGroups(items, eligibility), false)
+	eligibility := p
+	eligibility.BlockBytes = 1 // Apply the savings threshold to a selected range, not the placement scan.
+	if manual {
+		eligibility.KeepRecent = p.preserveRecentText(body, items)
+	} else {
+		// Standalone automatic profiles protect the entire current user turn.
+		for i := len(items) - 1; i >= 0; i-- {
+			if items[i].user {
+				eligibility.KeepRecent = max(p.KeepRecent, len(items)-i)
+				break
+			}
+		}
+	}
+	units, err := foldOffers(ctx, session, body, items, safeGroups(items, eligibility), p.QuietReceipts)
 	if err != nil {
 		return body, false, err
 	}
@@ -50,29 +96,31 @@ func (s *Summarizer) Project(ctx context.Context, store *archive.Store, session 
 		return body, false, err
 	}
 	committed := views
-	views, err = applySubmittedFolds(ctx, store, session, body, items, committed, p, now)
+	views, err = applySubmittedFolds(ctx, store, session, body, items, p.visibleFolds(committed), p, now)
 	if err != nil {
 		return body, false, err
 	}
-	available := selectUnfolded(units, committed)
+	t := modelTurn{owner: owner, ttl: ttl, body: body, items: items, eligibility: eligibility,
+		units: units, available: p.selectUnfolded(units, committed, ready[0] != nil), views: views}
 
 	var tokens int
-	if s.cfg.BatchApply && ready[0] != nil {
-		tokens = tokensForView(body, items, views)
+	if ready[0] != nil && s.cfg.BatchApply {
+		tokens = p.tokensForView(body, items, views)
 	}
 	pendingSavings := 0
 	if ready[0] != nil {
-		batch, remaining := matchReadySummaries(available, body, items, ready)
-		available = remaining
+		batch, remaining := matchReadySummaries(t.available, body, items, ready)
+		t.available = remaining
 		reason := s.applyReason(ready[0], now, p, items, tokens, batch.savedTokens)
 		if len(batch.folds) == 0 || reason != "" {
 			if len(batch.folds) != 0 {
-				if err := batch.publish(ctx, store, session, ttl); err != nil {
+				if err := batch.publish(ctx, &t); err != nil {
 					log.Printf("history summarizer %s: summary batch publication failed: %v", s.cfg.Model, err)
-					return replaceHistoryViews(ctx, body, items, views), false, ctx.Err()
+					return replaceHistoryViews(ctx, body, items, views, nil), false, ctx.Err()
 				}
-				views = append(views, batch.folds...)
-				slices.SortFunc(views, func(a, b archive.FoldView) int { return cmp.Compare(a.First, b.First) })
+				t.views = append(t.views, batch.folds...)
+				native.Applied(ctx, len(batch.folds), reason)
+				slices.SortFunc(t.views, func(a, b archive.FoldView) int { return cmp.Compare(a.First, b.First) })
 				slog.InfoContext(ctx, "foldport history summary batch committed", "session", session, "request_id", p.offerTrace.RequestID,
 					"profile", p.offerTrace.Profile, "group", p.offerTrace.Group, "reason", reason, "folds", len(batch.folds), "estimated_saved_tokens", batch.savedTokens)
 			}
@@ -82,29 +130,51 @@ func (s *Summarizer) Project(ctx context.Context, store *archive.Store, session 
 			pendingSavings = batch.savedTokens
 		}
 	}
-	projected = replaceHistoryViews(ctx, body, items, views)
+	if tokenTrigger && ttl == 0 && p.SummaryBudgetTokens > 0 && len(t.views) > 0 {
+		p.layer, err = LayerSummaries(ctx, store, session, t.views, p.SummaryBudgetTokens, body, p.Memory)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, false, ctx.Err()
+			}
+			// A missing retrieval path cannot justify dropping an existing summary.
+			slog.WarnContext(ctx, "foldport summary indexing failed", "request_id", p.offerTrace.RequestID, "error", err)
+		}
+	}
+	if manual {
+		return t.offer(ctx, p, offered, s)
+	}
+	projected := replaceHistoryViews(ctx, body, items, t.views, p.layer)
 	if ready[1] != nil {
 		return projected, false, nil
 	}
+	var started bool
 	if tokenTrigger {
-		target := s.cfg.AutoTargetTokens
-		if target == 0 {
-			target = p.window / 2
-		}
-		target = max(8192, target)
-		overage := textTokens(projected) - pendingSavings - target
-		if target < p.window && overage >= minAutoSavings {
-			inputs, savings := summaryInputs(body, items, available, p.BlockBytes, s.cfg.MaxInputBytes, s.cfg.MaxOutputTokens, overage)
-			if savings >= minAutoSavings {
-				started = s.start(owner, inputs, p, ready)
-			}
-		}
+		started = s.schedule(ctx, &t, p, textTokens(projected)-p.toolSavings(t.views)-pendingSavings, ready)
 	} else if len(projected) >= p.TriggerBytes {
-		if span := nextSummaryRange(available, items, p.BlockBytes, s.cfg.MaxInputBytes); len(span) != 0 {
-			started = s.start(owner, []summaryInput{summarySource(body, items, span)}, p, ready)
+		if span := nextSummaryRange(t.available, items, p.BlockBytes, s.cfg.MaxInputBytes); len(span) != 0 {
+			started = s.start(ctx, owner, []summaryInput{p.summarySource(body, items, span)}, p, ready)
 		}
 	}
 	return projected, started, nil
+}
+
+func (s *Summarizer) schedule(ctx context.Context, t *modelTurn, p Policy, tokens int, ready summaryReady) bool {
+	target := s.cfg.AutoTargetTokens
+	if target == 0 {
+		target = p.window / 2
+		if s.cfg.FallbackAfterOffer {
+			// Keep long-window models from accumulating hundreds of thousands
+			// of tokens while a primary model repeatedly ignores its offers.
+			target = min(p.window/4, 128000)
+		}
+	}
+	target = max(8192, target)
+	overage := tokens - target
+	if target >= p.window || overage < minAutoSavings || len(t.available) == 0 {
+		return false
+	}
+	inputs, savings := summaryInputs(t.body, t.items, t.available, p, s.cfg, overage)
+	return savings >= minAutoSavings && s.start(ctx, t.owner, inputs, p, ready)
 }
 
 func (s *Summarizer) applyReason(oldest *summaryBatch, now time.Time, p Policy, items []item, tokens, savings int) string {
@@ -120,6 +190,9 @@ func (s *Summarizer) applyReason(oldest *summaryBatch, now time.Time, p Policy, 
 func (p Policy) foldBatchReason(age time.Duration, tokens, savings int, items []item) string {
 	if p.window > 0 && tokens >= p.window*summaryPressure/100 {
 		return "pressure"
+	}
+	if age >= summaryMaxDelay && savings > 0 {
+		return "max_delay"
 	}
 	if p.ompAgentTurn || age < summaryBatchAge || !newUserTurn(items) {
 		return ""
@@ -163,9 +236,9 @@ func pendingRange(units []archive.FoldOffer, job summaryPart) (int, int) {
 }
 
 type summaryProjection struct {
-	staged      []archive.FoldOffer
-	submissions []archive.FoldSubmission
+	generated   []archive.GeneratedFold
 	folds       []archive.FoldView
+	candidates  map[int][]ompwire.Candidate // by batch position until commit assigns the archive ref
 	savedTokens int
 }
 
@@ -183,9 +256,18 @@ func matchReadySummaries(available []archive.FoldOffer, body []byte, items []ite
 			span := available[first:past]
 			view := archive.FoldView{First: span[0].First, Past: span[len(span)-1].Past, Summary: part.summary}
 			message := authoredMessage(exampleRef, "", part.summary)
-			projection.savedTokens += (tokenWeight(body[items[view.First].start:items[view.Past-1].end]) - tokenWeight(message)) / 4
-			projection.staged = append(projection.staged, span...)
-			projection.submissions = append(projection.submissions, archive.FoldSubmission{StartRef: part.start, EndRef: part.end, Summary: part.summary, MessageBytes: len(message)})
+			source := body[items[view.First].start:items[view.Past-1].end]
+			projection.savedTokens += (tokenWeight(source) - tokenWeight(message)) / 4
+			projection.generated = append(projection.generated, archive.GeneratedFold{
+				FoldSubmission: archive.FoldSubmission{StartRef: part.start, EndRef: part.end, Summary: part.summary, MessageBytes: len(message)},
+				First:          view.First, Past: view.Past, Source: source,
+			})
+			if len(part.candidates) > 0 {
+				if projection.candidates == nil {
+					projection.candidates = make(map[int][]ompwire.Candidate)
+				}
+				projection.candidates[len(projection.folds)] = part.candidates
+			}
 			projection.folds = append(projection.folds, view)
 			available = slices.Delete(available, first, past)
 		}
@@ -193,43 +275,105 @@ func matchReadySummaries(available []archive.FoldOffer, body []byte, items []ite
 	return projection, available
 }
 
-func (p summaryProjection) publish(ctx context.Context, store *archive.Store, session string, ttl time.Duration) error {
-	// Stage every selected span, then commit the summaries in one transaction.
-	if _, _, err := store.SyncFoldOffers(ctx, session, ttl, p.staged, true, 0); err != nil {
-		return err
-	}
-	refs, err := store.CommitHistoryFolds(ctx, session, ttl, p.submissions)
+func (p summaryProjection) publish(ctx context.Context, t *modelTurn) error {
+	refs, err := t.owner.store.CommitGeneratedFolds(ctx, t.owner.session, t.ttl, t.units, p.generated)
 	if err != nil {
 		return err
 	}
 	for i, ref := range refs {
 		p.folds[i].Ref = ref
+		if learning := t.eligibility.Learning; learning != nil {
+			for _, candidate := range p.candidates[i] {
+				if len(learning.Candidates) == ompwire.MaxCandidates {
+					break
+				}
+				candidate.Ref = ref
+				candidate.Item += p.folds[i].First
+				learning.Candidates = append(learning.Candidates, candidate)
+			}
+		}
 	}
 	return nil
 }
 
-func summarySource(body []byte, items []item, units []archive.FoldOffer) summaryInput {
+func (p Policy) summarySource(body []byte, items []item, units []archive.FoldOffer) summaryInput {
 	first, last := units[0], units[len(units)-1]
-	return summaryInput{first.StartRef, last.EndRef, body[items[first.First].start:items[last.Past-1].end]}
+	span := summaryInput{start: first.StartRef, end: last.EndRef, source: body[items[first.First].start:items[last.Past-1].end],
+		settled: p.settled(first.First, last.Past)}
+	if p.Learning != nil {
+		span.learn = slices.ContainsFunc(items[first.First:last.Past], func(it item) bool { return it.kind == "assistant" })
+	}
+	return span
 }
 
-func summaryInputs(body []byte, items []item, units []archive.FoldOffer, minimum, maximum, outputTokens, wanted int) ([]summaryInput, int) {
-	var inputs []summaryInput
-	savings := 0
-	for lo := 0; lo < len(units) && len(inputs) < autoFoldBatchSize && savings < wanted; {
-		first := items[units[lo].First].start
-		hi := lo + 1
-		for hi < len(units) && units[hi-1].Past == units[hi].First && items[units[hi].Past-1].end-first <= maximum {
-			hi++
+// Prioritize cited, settled evidence that pays for a batch on its own. Rank
+// by conservative net reclaim within a tier. Never split a tool pair.
+func summaryInputs(body []byte, items []item, units []archive.FoldOffer, p Policy, cfg SummarizerConfig, wanted int) ([]summaryInput, int) {
+	type candidate struct {
+		input summaryInput
+		gain  int
+	}
+	var best [autoFoldBatchSize]candidate
+	eligible := func(u archive.FoldOffer) bool {
+		if p.QuietReceipts && u.Weight == 0 {
+			return false
 		}
-		input := summarySource(body, items, units[lo:hi])
-		if size := len(input.source); size >= minimum && size <= maximum {
-			if gain := tokenWeight(input.source)/4 - outputTokens; gain > 0 {
-				inputs = append(inputs, input)
-				savings += gain
+		for _, it := range items[u.First:u.Past] {
+			if it.summaryCall {
+				return false
 			}
 		}
+		return true
+	}
+	for lo := 0; lo < len(units); {
+		if !eligible(units[lo]) || len(units[lo].Body) > cfg.MaxInputBytes {
+			lo++
+			continue
+		}
+		first := items[units[lo].First].start
+		hi := lo + 1
+		for hi < len(units) && units[hi-1].Past == units[hi].First && items[units[hi].Past-1].end-first <= cfg.MaxInputBytes && eligible(units[hi]) {
+			hi++
+		}
+		// If the next span would be stranded below the minimum, move a
+		// whole suffix across the cut only when both spans remain useful.
+		if hi-lo > 1 && hi < len(units) && units[hi-1].Past == units[hi].First && eligible(units[hi]) && len(units[hi].Body) < p.BlockBytes {
+			for split := hi - 1; split > lo; split-- {
+				left := items[units[split-1].Past-1].end - first
+				right := items[units[hi].Past-1].end - items[units[split].First].start
+				if left < p.BlockBytes || right > cfg.MaxInputBytes {
+					break
+				}
+				if right >= p.BlockBytes && min(left, right) > 4*cfg.MaxOutputTokens+summaryEnvelopeBytes {
+					hi = split
+					break
+				}
+			}
+		}
+		input := p.summarySource(body, items, units[lo:hi])
 		lo = hi
+		if len(input.source) < p.BlockBytes {
+			continue
+		}
+		gain := (tokenWeight(input.source)-summaryEnvelopeBytes)/4 - cfg.MaxOutputTokens
+		priority := input.settled && gain >= minAutoSavings
+		for i, c := range best {
+			otherPriority := c.input.settled && c.gain >= minAutoSavings
+			if priority && !otherPriority || priority == otherPriority && gain > c.gain {
+				copy(best[i+1:], best[i:])
+				best[i] = candidate{input, gain}
+				break
+			}
+		}
+	}
+	var inputs []summaryInput
+	savings := 0
+	for _, c := range best {
+		if c.gain == 0 || savings >= wanted {
+			break
+		}
+		inputs = append(inputs, c.input)
+		savings += c.gain
 	}
 	return inputs, savings
 }
@@ -252,7 +396,7 @@ func nextSummaryRange(units []archive.FoldOffer, items []item, minimum, maximum 
 	return nil
 }
 
-func replaceHistoryViews(ctx context.Context, body []byte, items []item, views []archive.FoldView) []byte {
+func replaceHistoryViews(ctx context.Context, body []byte, items []item, views []archive.FoldView, layer summaryLayer) []byte {
 	if len(views) == 0 {
 		return body
 	}
@@ -262,7 +406,7 @@ func replaceHistoryViews(ctx context.Context, body []byte, items []item, views [
 	for _, v := range views {
 		lo, hi := items[v.First].start, items[v.Past-1].end
 		out.Write(body[last:lo])
-		msg := authoredMessage(v.Ref, v.Topic, v.Summary)
+		msg := layer.Message(v)
 		out.Write(msg)
 		measureHistory(trace, body, items[v.First:v.Past], msg)
 		last = hi

@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"foldport/internal/native"
 )
 
 const foldGrantSchema = `
@@ -56,6 +58,7 @@ func (trace FoldOfferTrace) issued(ctx context.Context, session string, offers [
 	}
 	slog.InfoContext(ctx, "foldport history offers issued", "request_id", trace.RequestID, "batch_id", trace.RequestID,
 		"session", session, "profile", trace.Profile, "group", trace.Group, "offer_ids", ids)
+	native.Offers(ctx, len(offers))
 }
 
 // FoldOfferProof returns the authenticated end anchor at a position relative to the leading instructions.
@@ -289,6 +292,9 @@ func (s *Store) CommitHistoryOffer(ctx context.Context, session string, ttl time
 	}
 	if err := tx.Commit(); err != nil {
 		return "", err
+	}
+	if !submission.DeferApply {
+		native.Applied(ctx, 1, "immediate")
 	}
 	return ref, nil
 }

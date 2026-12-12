@@ -57,6 +57,8 @@ func IsSummarySubmission(name string) bool { return foldportTool(name, SummaryTo
 
 func IsCompression(name string) bool { return foldportTool(name, "compress") }
 
+func IsTaskCheckpoint(name string) bool { return foldportTool(name, "foldport_task_checkpoint") }
+
 // IsRecovery identifies calls that deliberately read original archive data.
 func IsRecovery(name string) bool {
 	if isFoldportRecovery(name) {

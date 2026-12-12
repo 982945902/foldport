@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"foldport/internal/native"
 )
 
 const foldSchema = `
@@ -58,6 +60,7 @@ type FoldView struct {
 	Ref, Topic, Summary string
 	OfferID             string
 	SubmittedAt         time.Time // nonzero until the saved summary is applied
+	Temporary           bool      // an index must never outlive its source
 	startRef, endRef    string
 }
 
@@ -116,7 +119,7 @@ func matchSummaries(ctx context.Context, db foldReader, session string, now int6
 	if len(units) == 0 {
 		return nil, nil
 	}
-	rows, err := db.QueryContext(ctx, `SELECT s.start_ref,s.end_ref,s.ref,s.topic,s.summary,p.submitted_at
+	rows, err := db.QueryContext(ctx, `SELECT s.start_ref,s.end_ref,s.ref,s.topic,s.summary,p.submitted_at,e.expires IS NOT NULL
 	    FROM history_summaries s JOIN archive_entries e ON e.session=s.session AND e.ref=s.ref
 	    LEFT JOIN history_pending_folds p ON p.session=s.session AND p.start_ref=s.start_ref AND p.end_ref=s.end_ref
 	    WHERE s.session=? AND e.kind='history_block' AND (e.expires IS NULL OR e.expires>?)`, session, now)
@@ -130,7 +133,7 @@ func matchSummaries(ctx context.Context, db foldReader, session string, now int6
 		var start, end string
 		var v FoldView
 		var submitted sql.NullInt64
-		if err := rows.Scan(&start, &end, &v.Ref, &v.Topic, &v.Summary, &submitted); err != nil {
+		if err := rows.Scan(&start, &end, &v.Ref, &v.Topic, &v.Summary, &submitted, &v.Temporary); err != nil {
 			return nil, err
 		}
 		if starts == nil {
@@ -367,22 +370,28 @@ type FoldSubmission struct {
 }
 
 // ApplySubmittedFolds clears the pending markers for placements proven by this
-// request. Other branches' unmatched folds stay queued.
-func (s *Store) ApplySubmittedFolds(ctx context.Context, session string, views []FoldView) error {
+// request and returns the number cleared. Another request can have already
+// applied the same placements since the projection read its views.
+func (s *Store) ApplySubmittedFolds(ctx context.Context, session string, views []FoldView) (int, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer tx.Rollback()
+	count := 0
 	for _, v := range views {
 		if !v.SubmittedAt.IsZero() {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM history_pending_folds WHERE session=? AND start_ref=? AND end_ref=? AND submitted_at=?`,
-				session, v.startRef, v.endRef, v.SubmittedAt.UnixMicro()); err != nil {
-				return err
+			result, err := tx.ExecContext(ctx, `DELETE FROM history_pending_folds WHERE session=? AND start_ref=? AND end_ref=? AND submitted_at=?`,
+				session, v.startRef, v.endRef, v.SubmittedAt.UnixMicro())
+			if err != nil {
+				return 0, err
+			}
+			if n, err := result.RowsAffected(); err == nil {
+				count += int(n)
 			}
 		}
 	}
-	return tx.Commit()
+	return count, tx.Commit()
 }
 
 type foldSelection struct {
@@ -432,6 +441,7 @@ func (s *Store) commitHistoryFolds(ctx context.Context, session string, ttl time
 	var scratch [8192]byte
 	h := sha256.New()
 	j := 0
+	immediate := 0
 	for i, f := range selections {
 		if i > 0 && selections[i-1].past > f.first {
 			return nil, errors.New("submitted fold ranges overlap")
@@ -484,6 +494,9 @@ func (s *Store) commitHistoryFolds(ctx context.Context, session string, ttl time
 		if err := coverFoldGrants(ctx, tx, session, f.first, f.past, f.StartRef, f.EndRef); err != nil {
 			return nil, err
 		}
+		if !f.DeferApply {
+			immediate++
+		}
 		refs[f.ordinal] = ref
 	}
 	if earliest != 0 && earliest <= time.Now().UnixMicro() {
@@ -492,6 +505,7 @@ func (s *Store) commitHistoryFolds(ctx context.Context, session string, ttl time
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	native.Applied(ctx, immediate, "immediate")
 	return refs, nil
 }
 

@@ -15,6 +15,12 @@ func TestRunReplaySuiteDeterministic(t *testing.T) {
 		t.Fatalf("expected 5 golden scenarios, got %d", rep.ScenariosTotal)
 	}
 	for _, sc := range rep.Scenarios {
+		if sc.RawInputBytes > 0 {
+			t.Logf("%s: %d -> %d input bytes, %.2f%% saved", sc.Name, sc.RawInputBytes, sc.ProjectedInputBytes, sc.CompressionSavings*100)
+			if sc.ProjectedInputBytes <= 0 || sc.CompressionSavings != float64(sc.RawInputBytes-sc.ProjectedInputBytes)/float64(sc.RawInputBytes) {
+				t.Errorf("inconsistent replay savings for %s", sc.Name)
+			}
+		}
 		if !sc.Passed {
 			t.Errorf("scenario %s failed: %v", sc.Name, sc.Failures)
 		}

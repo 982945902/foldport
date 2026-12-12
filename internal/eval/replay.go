@@ -46,6 +46,8 @@ type ReplayScenario struct {
 	Turns                  int      `json:"turns"`
 	PrefixStability        float64  `json:"prefixStability"`
 	CompressionSavings     float64  `json:"compressionSavings"`
+	RawInputBytes          int      `json:"rawInputBytes,omitempty"`
+	ProjectedInputBytes    int      `json:"projectedInputBytes,omitempty"`
 	UnplannedPrefixBreaks  int      `json:"unplannedPrefixBreaks"`
 	RestartByteIdentical   bool     `json:"restartByteIdentical"`
 	OfferBudgetFlushes     int      `json:"offerBudgetFlushes,omitempty"`
@@ -103,7 +105,7 @@ func RunReplaySuite(ctx context.Context, commitSHA string) (*ReplayReport, error
 			report.ScenariosPassed++
 		}
 		sumPrefix += sc.PrefixStability
-		if sc.CompressionSavings > 0 {
+		if sc.RawInputBytes > 0 {
 			sumSavings += sc.CompressionSavings
 			savingsCount++
 		}
@@ -202,7 +204,7 @@ func RenderReplayMarkdown(r *ReplayReport, diff *ReplayDiff) string {
 	if r.CommitSHA != "" {
 		fmt.Fprintf(&b, "- **Commit**: `%s`\n", r.CommitSHA)
 	}
-	b.WriteString("\n| Scenario | Status | Turns | Prefix Stability | Savings | Unplanned Breaks | Restart Identical | Invariants |\n")
+	b.WriteString("\n| Scenario | Status | Turns | Prefix Stability | Input byte savings | Unplanned Breaks | Restart Identical | Invariants |\n")
 	b.WriteString("|---|---|---:|---:|---:|---:|---|---:|\n")
 	for _, s := range r.Scenarios {
 		st := "PASS"
@@ -210,7 +212,7 @@ func RenderReplayMarkdown(r *ReplayReport, diff *ReplayDiff) string {
 			st = "FAIL"
 		}
 		sav := "—"
-		if s.CompressionSavings > 0 {
+		if s.RawInputBytes > 0 || s.CompressionSavings != 0 {
 			sav = fmt.Sprintf("%.1f%%", s.CompressionSavings*100)
 		}
 		fmt.Fprintf(&b, "| `%s` | %s | %d | %.1f%% | %s | %d | %v | %d/%d |\n",
@@ -764,8 +766,9 @@ func scenarioEvalScriptTrimAndRestart(_ context.Context) ReplayScenario {
 	for _, it := range w1.Input {
 		outboundInputBytes += len(it)
 	}
-	if rawInboundBytes > 0 {
-		sc.CompressionSavings = max(0, float64(rawInboundBytes-outboundInputBytes)/float64(rawInboundBytes))
+	if err == nil && rawInboundBytes > 0 && outboundInputBytes > 0 {
+		sc.RawInputBytes, sc.ProjectedInputBytes = rawInboundBytes, outboundInputBytes
+		sc.CompressionSavings = float64(rawInboundBytes-outboundInputBytes) / float64(rawInboundBytes)
 	}
 
 	// Turn 2: continuation preserves trimmed prefix byte-for-byte
@@ -867,7 +870,8 @@ func scenarioSubmittedSummaryBatchAndDeferral(_ context.Context) ReplayScenario 
 	for _, it := range wApplied.Input {
 		appliedBytes += len(it)
 	}
-	if rawBefore > 0 && appliedBytes < rawBefore {
+	if err == nil && rawBefore > 0 && appliedBytes > 0 {
+		sc.RawInputBytes, sc.ProjectedInputBytes = rawBefore, appliedBytes
 		sc.CompressionSavings = float64(rawBefore-appliedBytes) / float64(rawBefore)
 	}
 	check(sc.CompressionSavings >= 0.15, fmt.Sprintf("expected >=15%% compression savings after batch apply, got %.1f%%", sc.CompressionSavings*100))

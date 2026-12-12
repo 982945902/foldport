@@ -32,7 +32,7 @@ func TestMigratedOffersKeepTheForwardedPrefix(t *testing.T) {
 	state := t.TempDir()
 	config := filepath.Join(state, "config.json")
 	data := fmt.Sprintf(`{"upstream":%q,"default_profile":"migrated","profiles":{"migrated":{
-	  "plugins":[{"use":"responses","config":{"context_tokens":37000}},{"use":"archive","config":{"retention":"0s"}},{"use":"retrieve"},{"use":"history","config":{"author":"model","token_trigger":true,"keep_recent":3,"replay_offer_notices":true,"batch_apply_submitted":true}},{"use":"mcp"}],
+	  "plugins":[{"use":"responses","config":{"context_tokens":43000}},{"use":"archive","config":{"retention":"0s"}},{"use":"retrieve"},{"use":"history","config":{"author":"model","token_trigger":true,"keep_recent":3,"replay_offer_notices":true,"batch_apply_submitted":true}},{"use":"mcp"}],
 	  "workflows":{"manual":{"nodes":[{"id":"fold","op":"history.project"}],"output":"fold"}},
 	  "routes":{"POST /v1/responses":{"endpoint":"responses","workflow":"manual"},"POST /mcp":{"endpoint":"mcp"}}
 	}}}`, upstream.URL)

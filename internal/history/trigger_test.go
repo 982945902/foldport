@@ -156,7 +156,7 @@ func TestTokenNudgeStructuredGrantSurvivesQuietProjection(t *testing.T) {
 
 func TestPendingSubmittedFoldDoesNotReduceNudgePressure(t *testing.T) {
 	store := triggerStore(t)
-	p := DefaultPolicy().WithWindow(40000, &Nudges{})
+	p := DefaultPolicy().WithWindow(45000, &Nudges{})
 	p.Author, p.TokenTrigger, p.BatchApplySubmitted, p.KeepRecent = "model", true, true, 1
 	ctx := context.Background()
 	const session = "pending-pressure"
@@ -279,14 +279,15 @@ func TestPressureNudgeCadence(t *testing.T) {
 		tokens, pending int
 		want            bool
 	}{
-		{74_999, 5_000, false},
-		{75_000, 4_999, false},
-		{75_000, 5_000, true},
-		{75_000, 5_000, false},
-		{97_499, 5_000, false},
-		{97_500, 5_000, true},
-		{74_999, 5_000, false},
-		{75_000, 5_000, true},
+		{64_999, 5_000, false},
+		{65_000, 4_999, false},
+		{65_000, 5_000, true},
+		{65_000, 5_000, false},
+		{87_499, 5_000, false},
+		{87_500, 5_000, true},
+		{87_500, 5_000, false},
+		{64_999, 5_000, false},
+		{65_000, 5_000, true},
 	} {
 		if got := nudges.offer(owner, 100_000, step.tokens, step.pending); got != step.want {
 			t.Fatalf("tokens=%d pending=%d: nudge=%v, want %v", step.tokens, step.pending, got, step.want)

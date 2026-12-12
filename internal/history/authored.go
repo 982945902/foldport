@@ -298,7 +298,8 @@ func foldOffers(ctx context.Context, session string, body []byte, items []item, 
 
 func projectAuthored(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, p Policy, offered *bool) ([]byte, error) {
 	if p.TokenTrigger && p.window > 0 && p.nudges != nil && store != nil {
-		return projectTokenNudge(ctx, store, session, ttl, body, p, offered)
+		out, _, err := projectModelTurn(ctx, store, session, ttl, body, p, nil, offered)
+		return out, err
 	}
 	large := len(body) >= p.TriggerBytes
 	if p.QuietReceipts && !large {
@@ -388,7 +389,7 @@ func renderAuthored(ctx context.Context, body []byte, items []item, views []arch
 	var hint strings.Builder
 	trace := promptstats.From(ctx)
 	j, last, removed := 0, 0, 0
-	edits := summaryReplayEdits(body, items, views)
+	edits := summaryReplayEdits(body, items, views, p.layer)
 	notices := replay.notices
 	writeThrough := func(end int) {
 		for {
@@ -420,7 +421,7 @@ func renderAuthored(ctx context.Context, body []byte, items []item, views []arch
 			v := views[j]
 			lo, hi := items[v.First].start, items[v.Past-1].end
 			writeThrough(lo)
-			msg := authoredMessage(v.Ref, v.Topic, v.Summary)
+			msg := p.layer.Message(v)
 			out.Write(msg)
 			measureHistory(trace, body, items[v.First:v.Past], msg)
 			last = hi
@@ -438,9 +439,16 @@ func renderAuthored(ctx context.Context, body []byte, items []item, views []arch
 			} else {
 				fmt.Fprintf(&hint, "Use %s for consumed history. Copy the full start and end refs from the same offered line, including their hash suffixes. Submit one batched content string with a '<start-ref>–<end-ref> optional topic' header and a newline before each summary. Each line is a separate contiguous range; submit separate summaries for separate lines. Item numbers are only for locating the source. Preserve decisions, evidence, and outstanding work. Write at least %d UTF-16 units of summary across the batch and at most %d per summary.\n", tool, p.MinSummaryChars, p.MaxSummaryChars)
 			}
+			if guide := p.memoryGuide(); guide != "" {
+				hint.WriteString(strings.TrimSpace(guide))
+				hint.WriteByte('\n')
+			}
 		}
 		i++
 		if structured {
+			if p.settled(o.First, o.Past) {
+				fmt.Fprintf(&hint, "Prioritize the reviewed evidence in items %d–%d. Keep decisive values and caveats.\n", o.First+1-removed, o.Past-removed)
+			}
 			fmt.Fprintf(&hint, "%s (items %d–%d, budget %d bytes)\n", o.ID, o.First+1-removed, o.Past-removed, o.SourceBytes-summaryEnvelopeBytes-1)
 			continue
 		}
@@ -469,7 +477,7 @@ func renderAuthored(ctx context.Context, body []byte, items []item, views []arch
 				msg = nil
 			} else {
 				var err error
-				sent, err = replay.remember(ctx, len(items), msg)
+				sent, err = replay.remember(ctx, len(items), msg, offers)
 				if err != nil {
 					return nil, err
 				}

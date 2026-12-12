@@ -18,14 +18,25 @@ type searchReader interface {
 }
 
 type evidenceMatch struct {
-	terms       uint32
 	windowTerms int
 	start, end  int
 }
 
-type evidenceOccurrence struct {
-	start, end int
-	term       int
+// A cursor holds the next occurrence of a spelling. Alternate spellings
+// share the latest start on their term's first cursor.
+type matchCursor struct {
+	needle string
+	term   int
+	end    int
+	latest int
+}
+
+func (c *matchCursor) advance(lower string) {
+	if i := strings.Index(lower[c.end:], c.needle); i >= 0 {
+		c.end += i + len(c.needle)
+	} else {
+		c.end = -1
+	}
 }
 
 func evidenceTerms(query string) []string {
@@ -60,54 +71,93 @@ func evidenceCoverage(lower string, terms []string) uint32 {
 }
 
 func matchEvidence(lower string, terms []string, mask uint32) evidenceMatch {
-	var occurrences []evidenceOccurrence
+	// At most 32 distinct terms and one alternate spelling for OOM.
+	cursors := make([]matchCursor, 0, 33)
 	for i, term := range terms {
 		if mask&(1<<i) == 0 {
 			continue
 		}
+		group := len(cursors)
 		for _, needle := range evidenceNeedles(term) {
-			for offset := 0; offset < len(lower); {
-				index := strings.Index(lower[offset:], needle)
-				if index < 0 {
-					break
+			cursors = append(cursors, matchCursor{needle: needle, term: group})
+		}
+	}
+	return closestWindow(lower, cursors)
+}
+
+// Merge occurrences by end offset. For a fixed right edge only the latest
+// start of each distinct term can improve coverage or tighten the span.
+func closestWindow(lower string, cursors []matchCursor) evidenceMatch {
+	for i := range cursors {
+		cursors[i].latest = -1
+		cursors[i].advance(lower)
+	}
+	var best evidenceMatch
+	for {
+		var next *matchCursor
+		active := 0
+		for i := range cursors {
+			if end := cursors[i].end; end >= 0 {
+				active++
+				if next == nil || end < next.end {
+					next = &cursors[i]
 				}
-				start := offset + index
-				offset = start + len(needle)
-				occurrences = append(occurrences, evidenceOccurrence{start, offset, i})
 			}
 		}
-	}
-	slices.SortFunc(occurrences, func(a, b evidenceOccurrence) int { return cmp.Compare(a.end, b.end) })
-	best := evidenceMatch{terms: mask}
-	var positions [32]int
-	for i := range positions {
-		positions[i] = -1
-	}
-	for _, occurrence := range occurrences {
-		positions[occurrence.term] = max(positions[occurrence.term], occurrence.start)
-		bound := textunit.Start(lower, occurrence.end, contextWindow-30)
-		count, start := 0, occurrence.start
-		for _, position := range positions[:len(terms)] {
-			if position >= bound {
-				count++
-				start = min(start, position)
+		if next == nil {
+			return best
+		}
+		end := next.end
+		start := end - len(next.needle)
+		term := &cursors[next.term]
+		term.latest = max(term.latest, start)
+		count, bound := 0, -1
+		const width = contextWindow - 30
+		for _, c := range cursors {
+			// UTF-8 uses one to three bytes per UTF-16 unit. Decode only
+			// spans whose byte lengths don't settle the window test.
+			if c.latest < 0 || end-c.latest > 3*width {
+				continue
 			}
+			if end-c.latest > width {
+				if bound < 0 {
+					bound = textunit.Start(lower, end, width)
+				}
+				if c.latest < bound {
+					continue
+				}
+			}
+			count++
+			start = min(start, c.latest)
 		}
-		if count > best.windowTerms || count == best.windowTerms && occurrence.end-start < best.end-best.start {
-			best.windowTerms, best.start, best.end = count, start, occurrence.end
+		if count > best.windowTerms || count == best.windowTerms && end-start < best.end-best.start {
+			best = evidenceMatch{count, start, end}
 		}
+		// Once only this spelling remains, later occurrences can only
+		// move farther from the last occurrences of every other term.
+		if active == 1 {
+			return best
+		}
+		next.advance(lower)
 	}
-	return best
+}
+
+func (m evidenceMatch) bounds(body, lower string, before int) (int, int) {
+	if m.windowTerms == 0 {
+		return 0, textunit.End(body, 0, contextWindow)
+	}
+	a, b := originalSpan(body, lower, m.start, m.end)
+	start := textunit.Start(body, a, min(before, contextWindow-textunit.Len(body[a:b])))
+	return start, textunit.End(body, start, contextWindow)
 }
 
 func evidenceSnippet(body, lower string, match evidenceMatch) string {
-	start, end := 0, textunit.End(body, 0, contextWindow)
-	if match.windowTerms > 0 {
-		a, b := originalSpan(body, lower, match.start, match.end)
-		a = textunit.Start(body, a, min(80, contextWindow-textunit.Len(body[a:b])))
-		start, end = a, textunit.End(body, a, contextWindow)
+	start, end := match.bounds(body, lower, 80)
+	if start == 0 && end == len(body) {
+		return strings.TrimSpace(body)
 	}
-	return strings.TrimSpace(body[start:end])
+	// A retained hit must not keep the entire tool output alive.
+	return strings.Clone(strings.TrimSpace(body[start:end]))
 }
 
 const importedEvidence = `SELECT ref,

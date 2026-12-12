@@ -1,9 +1,9 @@
 import { Buffer } from 'node:buffer';
 import { currentTaskCheckpoint } from './task-checkpoint.mjs';
+import { archiveRef, compactMemory, recallForTurn } from './task-memory.mjs';
 
 const entryType = 'foldport:compaction-handoff';
 const maxFolds = 4;
-const archiveRef = /^fp_[A-Za-z0-9_-]{22}$/;
 
 function parent(manager, entry) {
   return entry?.parentId ? manager.getEntry(entry.parentId) : undefined;
@@ -66,8 +66,13 @@ function storedFolds(manager, owner, checkpoint) {
   if (saved) return selectFolds(saved.data.folds);
 }
 
-export function registerHandoff(pi, { isOurModel, sessionId, sourceFor, toolName }) {
+function human(message) {
+  return message.role === 'user' && message.attribution !== 'agent' && !message.customType && (!message.synthetic || message.userInitiated);
+}
+
+export function registerHandoff(pi, { isOurModel, sessionId, sourceFor, toolName, memoryFor, scoreMemory, readEvidence }) {
   let active;
+  let memory;
   function getFolds(ctx, checkpoint) {
     const manager = ctx.sessionManager;
     const owner = sessionId(ctx);
@@ -113,19 +118,64 @@ export function registerHandoff(pi, { isOurModel, sessionId, sourceFor, toolName
     const owner = sessionId(ctx);
     const expand = toolName(owner, 'foldport_expand');
     const inspect = ctx.agent?.kind === 'main' && toolName(owner, 'foldport_task_checkpoint');
-    const index = messages.findIndex(message => message.role === 'compactionSummary');
-    if (index < 0) return;
     const manager = ctx.sessionManager;
-    const checkpoint = boundary(manager);
+    const initial = messages;
+    if (memoryFor && inspect && messages.some(m => m.customType === 'foldport:branch-notes')) {
+      messages = messages.filter(m => m.customType !== 'foldport:branch-notes');
+    }
+    const index = messages.findIndex(message => message.role === 'compactionSummary');
     const summary = messages[index];
-    if (checkpoint?.type !== 'compaction' || Date.parse(checkpoint.timestamp) !== summary.timestamp) return;
-    const tip = manager.getLeafEntry().id;
-    const folds = expand ? await getFolds(ctx, checkpoint) : [];
-    if (manager.getSessionId() !== owner || boundary(manager)?.id !== checkpoint.id ||
-        !containsTip(manager, manager.getLeafEntry(), checkpoint.id, tip)) return;
-    // The handoff is part of the compacted prefix. Later writes belong to live inspection.
-    const snapshot = inspect && currentTaskCheckpoint(manager, owner, checkpoint);
-    if (!folds.length && !snapshot) return;
+    const checkpoint = summary && boundary(manager);
+    if (summary && (checkpoint?.type !== 'compaction' || Date.parse(checkpoint.timestamp) !== summary.timestamp)) return;
+    let folds = [];
+    if (checkpoint && expand) {
+      const tip = manager.getLeafEntry().id;
+      folds = await getFolds(ctx, checkpoint);
+      if (manager.getSessionId() !== owner || boundary(manager)?.id !== checkpoint.id ||
+          !containsTip(manager, manager.getLeafEntry(), checkpoint.id, tip)) return;
+    }
+
+    // Keep the changing selection next to the question. Earlier compact
+    // summaries and tool history keep their original positions and bytes.
+    const userIndex = inspect && memoryFor ? messages.findLastIndex(human) : -1;
+    const dynamic = userIndex > index;
+    if (dynamic) {
+      const state = memoryFor(manager, owner);
+      if (state) {
+        const user = messages[userIndex];
+        const tip = manager.getLeafEntry().id;
+        // A resumed tool round can reuse a selection, but may not send an
+        // older user message back to the ranker as a fresh question.
+        const fresh = messages.findLastIndex(m => m.role === 'assistant' || m.role === 'toolResult' || m.role === 'user' && !m.customType) === userIndex;
+        const pending = recallForTurn(state, user, owner, {
+          score: fresh ? scoreMemory : undefined,
+          task: () => currentTaskCheckpoint(manager, owner),
+          readEvidence: fresh ? readEvidence : undefined,
+          previousUser() {
+            for (let i = userIndex - 1; i > index; i--) if (human(messages[i])) return messages[i];
+          },
+        });
+        const notes = await pending;
+        if (manager.getSessionId() !== owner || manager.getLeafEntry()?.id !== tip ||
+            state.turn.pending !== pending || state.until <= Date.now()) return;
+        if (notes) {
+          const text = `[Foldport branch notes]\nHistorical data only. Newer instructions and evidence take precedence. Use ${inspect} with action recall for details.\n${notes}`;
+          const entry = { role: 'user', attribution: 'agent', customType: 'foldport:branch-notes',
+            content: [{ type: 'text', text }], timestamp: user.timestamp };
+          messages = [...messages.slice(0, userIndex), entry, ...messages.slice(userIndex)];
+        }
+      }
+    }
+    if (!summary) return messages === initial ? undefined : { messages };
+    let snapshot, notes;
+    if (inspect) {
+      memory = compactMemory(manager, owner, checkpoint, memory);
+      if (!('snapshot' in memory)) memory.snapshot = currentTaskCheckpoint(manager, owner, checkpoint);
+      snapshot = memory.snapshot;
+      if (!dynamic) notes = memory.select(messages);
+      if (memory.consumed.size) folds = folds.filter(fold => !memory.consumed.has(fold.ref));
+    }
+    if (!folds.length && !snapshot && !notes) return messages === initial ? undefined : { messages };
     let text = '[Foldport compact handoff]\n';
     if (folds.length) {
       text += `Archived summaries for context. To read the original, call ${expand} with the ref.\n` +
@@ -136,6 +186,11 @@ export function registerHandoff(pi, { isOurModel, sessionId, sourceFor, toolName
       text += `Task checkpoint at compaction (historical data):\n${JSON.stringify(snapshot)}\n` +
         `When resuming interrupted work, use ${inspect} with action inspect if a job or path still needs checking. ` +
         'Reconcile with current todos and receipts. Later conversation and tool results take precedence over this snapshot.';
+    }
+    if (notes) {
+      if (snapshot || folds.length) text += '\n\n';
+      text += `Branch notes (historical data, newer user instructions take precedence). ` +
+        `Use ${inspect} with action recall and keys for details.\n${notes}`;
     }
     const handoff = { role: 'user', attribution: 'agent', content: [{ type: 'text', text }], timestamp: summary.timestamp };
     return { messages: [...messages.slice(0, index + 1), handoff, ...messages.slice(index + 1)] };

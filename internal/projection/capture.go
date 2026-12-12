@@ -14,6 +14,7 @@ import (
 
 	"foldport/internal/archive"
 	"foldport/internal/frame"
+	"foldport/internal/ompwire"
 	"foldport/internal/pluginrt"
 )
 
@@ -90,6 +91,16 @@ func Capture(ctx context.Context, c *pluginrt.Call, store *archive.Store, ttl ti
 			}
 			log.Printf("archive in group %s: %v", c.Group, err)
 			return pluginrt.Errorf(http.StatusServiceUnavailable, "archive commit failed")
+		}
+		if f.Memory != nil && len(f.Memory.Evidence) > 0 && bytes.Equal(f.Body, f.Original) {
+			for _, source := range t.sources {
+				if kinds := f.Memory.For(source.ref); kinds != 0 && (source.kind == "tool" || source.kind == "assistant") {
+					if f.MemoryItems == nil {
+						f.MemoryItems = make(map[int]ompwire.NoteKinds)
+					}
+					f.MemoryItems[source.index] |= kinds
+				}
+			}
 		}
 	}
 	b := bound(c)

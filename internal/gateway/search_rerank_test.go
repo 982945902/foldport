@@ -100,7 +100,11 @@ func TestSearchRerankCanary(t *testing.T) {
 	}
 
 	profile := func(extra string) string {
-		return `{"plugins":[{"use":"archive","config":{"retention":"0s"}},{"use":"search"},{"use":"retrieve"},{"use":"mcp"}` + extra + `],"routes":{"POST /mcp":{"endpoint":"mcp"},"GET /search":{"endpoint":"archive.search"}}}`
+		routes := ""
+		if extra != "" {
+			routes = `,"POST /_foldport/omp/memory-rank":{"endpoint":"recall.memory_rank"}`
+		}
+		return `{"plugins":[{"use":"archive","config":{"retention":"0s"}},{"use":"search"},{"use":"retrieve"},{"use":"mcp"}` + extra + `],"routes":{"POST /mcp":{"endpoint":"mcp"},"GET /search":{"endpoint":"archive.search"}` + routes + `}}`
 	}
 	config := writeConfig("foldport.json", fmt.Sprintf(`{"default_provider":"test","default_profile":"control","storage_groups":["work"],
 		"providers":{"test":{"base_url":%q,"endpoints":{"relay":{"auth":"passthrough"},"system_one":{"path":"/v1/systemone","api_key_env":"FOLDPORT_TEST_JEV_KEY"}}}},
@@ -224,6 +228,42 @@ func TestSearchRerankCanary(t *testing.T) {
 		if calls.Load()-start != 2 || !slices.Equal(result.Results[0].Hits, local) ||
 			!slices.Equal(result.Results[1].Hits, contextHits) || !slices.Equal(result.Results[2].Hits, local) {
 			t.Fatalf("expected timeout fallback, scored hits, then budget fallback: %+v (%d calls)", result.Results, calls.Load()-start)
+		}
+	})
+
+	t.Run("branch note scores distinguish rejection from an unavailable ranker", func(t *testing.T) {
+		const path = "/_foldport/omp/memory-rank"
+		const query = `{"query":"why trim","passages":["unrelated", "retained the error lines"]}`
+		t.Setenv("FOLDPORT_TEST_JEV_KEY", "test-key")
+		if err := srv.Reload(); err != nil {
+			t.Fatal(err)
+		}
+		selectProfile("pilot")
+		start := calls.Load()
+		score := func(session, body, origin string) *httptest.ResponseRecorder {
+			r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1"+path, strings.NewReader(body))
+			r.RemoteAddr = "127.0.0.1:12345"
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("X-Foldport-Session", session)
+			r.Header.Set("Origin", origin)
+			w := httptest.NewRecorder()
+			srv.ServeHTTP(w, r)
+			return w
+		}
+		if score("control", query, "").Code != 404 || score("pilot", query, "http://localhost").Code != 403 ||
+			score("pilot", `{"query":"why trim","passages":[`+strings.Repeat(`"a",`, 12)+`"b"]}`, "").Code != 400 || calls.Load() != start {
+			t.Fatal("unmounted, cross-origin or over-budget input reached the scorer")
+		}
+		for body, want := range map[string]string{query: "[0.1,0.9]", strings.Replace(query, "retained the error lines", "noise", 1): "[0.1,0.1]"} {
+			w := score("pilot", body, "")
+			if w.Code != 200 || strings.TrimSpace(w.Body.String()) != want || w.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("wrong note scores: %d %s", w.Code, w.Body)
+			}
+		}
+		invalid.Store(true)
+		defer invalid.Store(false)
+		if w := score("pilot", query, ""); w.Code != 204 || w.Body.Len() != 0 {
+			t.Fatalf("partial scores must trigger local fallback: %d %s", w.Code, w.Body)
 		}
 	})
 }

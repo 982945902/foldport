@@ -56,6 +56,11 @@ func TestPairedReleaseAndCostLedger(t *testing.T) {
 	}
 	pair := report.Pairs[0]
 	candidate := pair.Arms[2]
+	c := report.Compression
+	if c.Status != "no_savings" || c.RecalledHits != 1 || c.VsOMP == nil || c.VsCurrent == nil ||
+		c.VsOMP.NetSavedTokens != -47 || c.VsCurrent.NetSavedTokens != -37 || c.VsCurrent.CandidateTokens != 247 {
+		t.Fatalf("recovery and auxiliary input must count against savings: %+v", c)
+	}
 	if report.Status != "pass" || report.PricedPairs != 1 || candidate.Outcome != "recalled_hit" || candidate.LookupCalls != 1 ||
 		candidate.BillableRequests != 2 || *candidate.Tokens.UncachedInput != 142 || *candidate.Tokens.CacheWrite != 5 || *candidate.Tokens.Output != 40 ||
 		candidate.TTFTSamples != 1 || candidate.TTFTP95MS != nil || candidate.CostUSD == nil || math.Abs(*candidate.CostUSD-0.000452) > 1e-9 ||
@@ -134,5 +139,103 @@ func TestPairedCountsDownstreamAndLocalFailuresWithoutChangingProviderUsage(t *t
 	if arm.Requests != 2 || arm.FailedRequests != 2 || arm.BillableRequests != 1 || arm.TTFTSamples != 0 ||
 		arm.CostUSD == nil || math.Abs(*arm.CostUSD-0.000012) > 1e-9 {
 		t.Fatalf("unexpected failure, latency, or billable usage accounting: %+v", arm)
+	}
+}
+
+func TestPairedCompressionEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+	}{
+		{"unpriced", "pass"},
+		{"cache discount only", "no_savings"},
+		{"missing auxiliary usage", "insufficient_data"},
+		{"missing lookup", "insufficient_data"},
+		{"failed lookup", "insufficient_data"},
+		{"missing second pair", "insufficient_data"},
+		{"current missed", "insufficient_data"},
+		{"wrong answer", "fail"},
+		{"broken replay", "fail"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := json.NewDecoder(pairedFixture(t, "recalled_hit", "", 200, false))
+			var raw bytes.Buffer
+			enc := json.NewEncoder(&raw)
+			for dec.More() {
+				var e pairedEvent
+				if err := dec.Decode(&e); err != nil {
+					t.Fatal(err)
+				}
+				switch {
+				case e.Arm == "candidate" && e.Operation == "main":
+					*e.Tokens.UncachedInput = 3
+					if tc.name == "cache discount only" {
+						*e.Tokens.CacheRead = 180
+					}
+				case e.Operation == "mcp:foldport_retrieve":
+					if tc.name == "missing lookup" {
+						continue
+					}
+					if tc.name == "failed lookup" {
+						e.ResponseStatus = "failed"
+					}
+				case e.Operation == "/v1/chat/completions" && tc.name == "missing auxiliary usage":
+					e.Tokens.CacheRead = nil
+				case e.Event == "suite_end" && tc.name == "missing second pair":
+					e.PairsPer = 2
+				case e.Event == "arm" && (e.Arm == "current" && tc.name == "current missed" || e.Arm == "candidate" && tc.name == "wrong answer"):
+					e.Outcome = "miss"
+				}
+				if err := enc.Encode(e); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var prices PairedPrices
+			if tc.name == "cache discount only" {
+				one, zero := 1.0, 0.0
+				prices = PairedPrices{"fixed-provider": {"fixed-model": {&one, &zero, &one, &one}}}
+			}
+			report, err := ParsePairedLedger(&raw, prices, &ReplayReport{Passed: tc.name != "broken replay"}, "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := report.Compression
+			if c.Status != tc.want {
+				t.Fatal(report.Summary)
+			}
+			switch tc.want {
+			case "pass":
+				if report.PricedPairs != 0 || c.VsOMP.SavedFraction != 0.35 || c.VsCurrent.NetSavedTokens != 80 {
+					t.Fatal(report.Summary)
+				}
+			case "no_savings":
+				if *report.Pairs[0].VsCurrentUSD >= 0 || c.VsCurrent.NetSavedTokens != 0 {
+					t.Fatal(report.Summary)
+				}
+			default:
+				if c.VsOMP != nil || c.VsCurrent != nil {
+					t.Fatalf("unsupported suite savings: %s", report.Summary)
+				}
+			}
+		})
+	}
+}
+
+func TestPairedAggregateInputWithoutCacheSplit(t *testing.T) {
+	main, zero, aux := int64(100), int64(0), int64(434)
+	rows := &armLedger{requests: []pairedEvent{
+		{Operation: "main", Status: 200, Tokens: PairedTokens{&main, &zero, &zero, &zero}},
+		{Operation: "/v1/systemone", Status: 200, InputTotal: &aux},
+	}}
+	arm := summarizeArm("candidate", rows, nil, "", " ")
+	if arm.InputTokens == nil || *arm.InputTokens != 534 || arm.CostUSD != nil || arm.Tokens.CacheRead != nil || arm.Tokens.UncachedInput != nil {
+		t.Fatalf("disclosed total must not imply pricing or cache hits: %+v", arm)
+	}
+	for _, e := range []pairedEvent{
+		{InputTotal: &main, Tokens: PairedTokens{CacheRead: &aux}},
+		{InputTotal: &aux, Tokens: PairedTokens{UncachedInput: &main, CacheRead: &zero, CacheWrite: &zero}},
+	} {
+		if e.validInputTotal() {
+			t.Fatal("accepted conflicting provider totals")
+		}
 	}
 }

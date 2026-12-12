@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 
+	"foldport/internal/native"
 	"foldport/internal/pluginrt"
 	"foldport/internal/tickets"
 )
@@ -21,6 +22,7 @@ type generation struct {
 	groups                       map[string]bool
 	defaultProfile, defaultGroup string
 	resources                    pluginrt.Resources
+	signals                      native.Client
 	active                       sync.WaitGroup
 	number                       uint64
 }
@@ -32,6 +34,7 @@ func (g *generation) close() {
 		}
 	}
 	g.resources.Close()
+	g.signals.Close()
 }
 
 type Server struct {
@@ -166,7 +169,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		call.Tickets = s.tickets
 	}
 	w = trackResponseFailures(w, r, call)
-	g.profiles[sel.Profile].ServeHTTP(w, r.WithContext(pluginrt.WithCall(r.Context(), call)))
+	ctx := g.signals.Request(r.Context(), call.RequestID, call.Session)
+	g.profiles[sel.Profile].ServeHTTP(w, r.WithContext(pluginrt.WithCall(ctx, call)))
 }
 
 func (s *Server) Close() {

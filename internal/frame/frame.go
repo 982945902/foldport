@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 
+	"foldport/internal/ompwire"
 	"foldport/internal/pluginrt"
 )
 
@@ -19,6 +20,9 @@ type Frame struct {
 	Body              []byte
 	ContextTokens     int
 	HistoryBudget     int // optional trigger window below the model context window
+	Memory            *ompwire.Memory
+	MemoryItems       map[int]ompwire.NoteKinds // exact matches against captured original input, before projection
+	ToolSavings       map[int]int               // original input index -> planned token reduction, zero reserves a conditional view
 	PreserveTools     bool
 	HistoryOffers     bool // the projection appended a structured history offer
 	StableHistoryTool bool // keep the structured declaration across offer transitions

@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"foldport/internal/history"
+	"foldport/internal/ompwire"
 )
 
 type source struct {
@@ -121,7 +122,7 @@ func (t *Turn) inspect(index int, raw json.RawMessage) {
 func (t *Turn) addMessage(index int, role string, texts []string) {
 	question := texts[:0]
 	for _, text := range texts {
-		if role == "user" && strings.HasPrefix(text, recallHeader) && t.recognizeRecall(text) {
+		if role == "user" && (strings.HasPrefix(text, ompwire.BranchNotesHeader) || strings.HasPrefix(text, recallHeader) && t.recognizeRecall(text)) {
 			continue
 		}
 		if text == "" {

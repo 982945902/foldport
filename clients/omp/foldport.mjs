@@ -8,9 +8,12 @@ import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { streamSimple } from '@oh-my-pi/pi-ai';
 import { buildModel } from '@oh-my-pi/pi-catalog/build';
+import { registerAutoMemory } from './auto-memory.mjs';
 import { registerHandoff, requestBranch } from './handoff.mjs';
 import { discoverModels } from './model-catalog.mjs';
 import { runTaskCheckpoint, taskCheckpointTool } from './task-checkpoint.mjs';
+import { branchMemoryReader } from './task-memory.mjs';
+import { loadTools, loadSchemas, projectToolCatalog } from './tool-discovery.mjs';
 
 const provider = 'foldport';
 const api = 'foldport-openai-responses'; // A custom stream must not replace the built-in Responses API.
@@ -201,7 +204,8 @@ export function loadFoldportClientConfig(filename) {
   const config = JSON.parse(readFileSync(filename, 'utf8'));
   if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('Foldport client config must be an object');
   const { base_url: baseUrl, profile, advisor_profile: advisorProfile, advisor_context_budget_tokens: advisorContextBudgetTokens,
-    models_file: modelsFile, model_routes: modelRoutes, model_refresh_seconds: modelRefreshSeconds } = config;
+    models_file: modelsFile, model_routes: modelRoutes, model_refresh_seconds: modelRefreshSeconds,
+    mcp_schema_threshold_bytes: mcpSchemaThresholdBytes, auto_memory: autoMemory, memory_recall: memoryRecall } = config;
   if (advisorProfile !== undefined && (typeof advisorProfile !== 'string' || !advisorProfile)) {
     throw new Error('advisor_profile must be a nonempty profile name');
   }
@@ -209,7 +213,7 @@ export function loadFoldportClientConfig(filename) {
     throw new Error('models_file must be a nonempty path');
   }
   const path = modelsFile === undefined ? undefined : resolve(dirname(filename), modelsFile);
-  const options = { baseUrl, profile, advisorProfile, advisorContextBudgetTokens, modelRoutes };
+  const options = { baseUrl, profile, advisorProfile, advisorContextBudgetTokens, modelRoutes, mcpSchemaThresholdBytes, autoMemory, memoryRecall };
   if (modelRefreshSeconds !== undefined) return { ...options, modelRefreshSeconds, modelCacheFile: path };
   return { ...options, models: path && JSON.parse(readFileSync(path, 'utf8')) };
 }
@@ -231,15 +235,22 @@ export function registerFoldport(pi, {
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   }],
   modelRoutes = {},
-  modelRefreshSeconds, modelCacheFile,
+  modelRefreshSeconds, modelCacheFile, mcpSchemaThresholdBytes = 0, autoMemory = false, memoryRecall = false,
 } = {}) {
+  if (typeof autoMemory !== 'boolean') throw new Error('auto_memory must be a boolean');
+  if (typeof memoryRecall !== 'boolean') throw new Error('memory_recall must be a boolean');
   if (!Number.isSafeInteger(advisorContextBudgetTokens) || advisorContextBudgetTokens <= 0 || advisorContextBudgetTokens > 2147483647) {
     throw new Error('advisor_context_budget_tokens must be a positive 32-bit integer');
+  }
+  if (!Number.isSafeInteger(mcpSchemaThresholdBytes) || mcpSchemaThresholdBytes < 0) {
+    throw new Error('mcp_schema_threshold_bytes must be a nonnegative integer');
   }
   const baseUrl = loopbackBase(address);
   const responsesUrl = `${baseUrl}/responses`;
   const mcpUrl = new URL('../mcp', `${baseUrl}/`);
   const handoffUrl = new URL('../_foldport/omp/handoff-source', `${baseUrl}/`);
+  const memoryUrl = new URL('../_foldport/omp/memory-rank', `${baseUrl}/`);
+  const evidenceUrl = new URL('../_foldport/omp/memory-evidence', `${baseUrl}/`);
   const apiKey = process.env.FOLDPORT_API_KEY || localKey;
   if (!Array.isArray(models) || !models.length || models.some(model => typeof model?.id !== 'string' || !model.id)) {
     throw new Error('Foldport requires a model catalog with nonempty model IDs');
@@ -251,7 +262,11 @@ export function registerFoldport(pi, {
   let modelIds = new Set(models.map(model => model.id));
   if (modelIds.size !== models.length) throw new Error('Duplicate Foldport model ID');
   if (!modelRoutes || typeof modelRoutes !== 'object' || Array.isArray(modelRoutes)) throw new Error('model_routes must be an object');
-  const { providers: routeProviders = [], aliases = {} } = modelRoutes;
+  const { providers: routeProviders = [], aliases = {}, context_windows: windows } = modelRoutes;
+  if (windows !== undefined && (!windows || typeof windows !== 'object' || Array.isArray(windows) ||
+      Object.entries(windows).some(([id, size]) => !id || !Number.isSafeInteger(size) || size <= 0))) {
+    throw new Error('model_routes.context_windows must map model IDs to positive token counts');
+  }
   if (!Array.isArray(routeProviders) || routeProviders.some(name => typeof name !== 'string' || !name || name === provider)) {
     throw new Error('model_routes.providers must list source providers other than foldport');
   }
@@ -375,8 +390,31 @@ export function registerFoldport(pi, {
     return headers;
   }
 
+  const branchMemory = branchMemoryReader();
+  async function memoryRequest(url, owner, body, timeout, signal) {
+    const deadline = AbortSignal.timeout(timeout);
+    try {
+      const response = await localFetch(url, {
+        method: 'POST', headers: headersFor(owner, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify(body), signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+        proxy: false, redirect: 'error',
+      });
+      if (response.status === 200) return await response.json();
+      await response.body?.cancel();
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (!deadline.aborted && !(error instanceof SyntaxError || error instanceof TypeError || error.code)) throw error;
+    }
+  }
+  const scoreMemory = memoryRecall ? (owner, query, passages, signal) =>
+    memoryRequest(memoryUrl, owner, { query, passages }, 1400, signal) : undefined;
+  const bindLearning = autoMemory ? registerAutoMemory(pi, {
+    isOurModel,
+    remoteName: (owner, name) => selection?.owner === owner ? selection.tools.get(name)?.remote : undefined,
+  }) : undefined;
   registerHandoff(pi, {
-    isOurModel, sessionId,
+    isOurModel, sessionId, memoryFor: memoryRecall ? branchMemory : undefined, scoreMemory,
+    readEvidence: (owner, items, hints) => memoryRequest(evidenceUrl, owner, { items, hints }, 400),
     async sourceFor(owner, boundary) {
       const url = new URL(handoffUrl);
       if (boundary) url.searchParams.set('boundary', boundary);
@@ -439,9 +477,12 @@ export function registerFoldport(pi, {
     const selected = selection?.owner === id ? selection : undefined;
     const turn = summaryTurn;
     const ui = ctx.hasUI ? ctx.ui : undefined;
+    const branch = binding.main ? requestBranch(ctx.sessionManager) : undefined;
     binding.owner = {
       id, profile, registered, selection: selected,
-      branch: binding.main ? requestBranch(ctx.sessionManager) : undefined,
+      branch,
+      memory: branch && ctx.agent?.kind === 'main' ? branchMemory(ctx.sessionManager, id)?.header : undefined,
+      learn: branch?.lineage && ctx.agent?.kind === 'main' ? bindLearning?.(id, branch) : undefined,
       showSummary: ui && (() => {
         if (turn !== summaryTurn || summaryVisible) return;
         summaryVisible = true;
@@ -484,7 +525,10 @@ export function registerFoldport(pi, {
           restoreKataRole(payload, omp?.marker);
           const prepared = await request.run(binding, () => options.onPayload?.(payload, model, signal)) ?? payload;
           const owner = binding.owner;
-          const body = filterTools(prepared, owner?.registered ?? registered, owner?.selection) ?? prepared;
+          let body = filterTools(prepared, owner?.registered ?? registered, owner?.selection) ?? prepared;
+          if (owner?.selection?.mcp && !owner.advisor) {
+            body = projectToolCatalog(body, owner.selection, binding.main ? mcpSchemaThresholdBytes : 0);
+          }
           // A co-loaded Bili extension can stamp its full-resend envelope in options.onPayload.
           // The native fetch bypasses its transport, so remove the fields that transport consumes.
           delete body.biliMsgIds;
@@ -504,6 +548,7 @@ export function registerFoldport(pi, {
           }
           if (binding.native) {
             body.biliJevHostSession = owner.id;
+            if (owner.learn) owner.items = body.input;
             if (process.env.BILI_JEV_CCR === '1') delete body.biliJevCcr;
             else body.biliJevCcr = false;
           } else {
@@ -539,6 +584,9 @@ export function registerFoldport(pi, {
           headers.delete('X-Foldport-Omp-Lineage');
           headers.delete('X-Foldport-History-Budget-Tokens');
           headers.delete('X-Foldport-Omp-Agent-Turn');
+          headers.delete('X-Foldport-Omp-Memory');
+          headers.delete('X-Foldport-Omp-Learn');
+          headers.delete('X-Foldport-Omp-Candidates');
           if (branch) {
             headers.set('X-Foldport-Omp-Tip', branch.tip);
             if (branch.boundary) headers.set('X-Foldport-Omp-Boundary', branch.boundary);
@@ -548,6 +596,8 @@ export function registerFoldport(pi, {
             headers.set('X-Bili-Plugin-Conversation', owner.id);
             headers.set('X-Bili-Host-Recovery-Owner', 'omp');
             if (branch?.lineage) headers.set('X-Foldport-Omp-Lineage', branch.lineage);
+            if (branch && owner.memory) headers.set('X-Foldport-Omp-Memory', owner.memory);
+            if (owner.learn && Array.isArray(owner.items)) headers.set('X-Foldport-Omp-Learn', 'v1');
             if (branch && omp?.agentTurn) headers.set('X-Foldport-Omp-Agent-Turn', '1');
             if (Number.isSafeInteger(model.contextWindow) && model.contextWindow > 0) {
               headers.set('X-Foldport-Context-Tokens', String(model.contextWindow));
@@ -556,6 +606,9 @@ export function registerFoldport(pi, {
           }
           if (headers.get('authorization') === `Bearer ${localKey}`) headers.delete('authorization');
           const response = await localFetch(input, { ...init, headers, proxy: false, redirect: 'error' });
+          if (owner?.learn && response.ok) {
+            owner.learn(response.headers.get('X-Foldport-Omp-Candidates'), owner.items);
+          }
           if (response.headers.get('X-Foldport-Summary') === 'started') {
             owner?.showSummary?.();
           }
@@ -614,9 +667,10 @@ export function registerFoldport(pi, {
       if (!isOurModel(ctx.model) || selection?.owner !== owner || selection.tools.get(name) !== entry) {
         throw new Error(`${name} is inactive for this conversation or profile`);
       }
+      if (tool === loadTools) return loadSchemas(pi, selection, args);
       if (tool === taskCheckpointTool) {
         if (ctx.agent?.kind !== 'main') throw new Error('Task checkpoints require the main OMP session');
-        return runTaskCheckpoint(pi, args, signal, ctx, owner);
+        return runTaskCheckpoint(pi, args, signal, ctx, owner, scoreMemory);
       }
       const run = ctx.agent?.kind === 'main' && feedbackRun?.owner === owner ? feedbackRun : undefined;
       const result = await executeTool(entry.remote, callId, args, signal, owner);
@@ -630,6 +684,15 @@ export function registerFoldport(pi, {
   async function applyTools(owner, declarations) {
     const catalog = new Map(pi.getAllTools().map(tool => [tool.name, tool]));
     const foreign = name => catalog.has(name) && !ownedTool(catalog.get(name));
+    let mcp;
+    if (owner && mcpSchemaThresholdBytes && !foreign(loadTools.name) && !declarations.some(t => t.name === loadTools.name)) {
+      for (const tool of catalog.values()) {
+        if (tool.mcpServerName && /^mcp__[a-zA-Z0-9_-]{1,59}$/.test(tool.name)) {
+          (mcp ??= new Set()).add(tool.name);
+        }
+      }
+      if (mcp) declarations = [...declarations, loadTools];
+    }
     const canonical = new Set(declarations.map(tool => tool.name));
     const tools = new Map();
     const conflicts = new Set();
@@ -654,7 +717,7 @@ export function registerFoldport(pi, {
     if (owner) {
       for (const remote of discovered) if (foreign(remote)) conflicts.add(remote);
     }
-    selection = { owner, tools, conflicts };
+    selection = { owner, tools, conflicts, mcp };
     const active = pi.getActiveTools();
     const keep = active.filter(name => {
       if (tools.has(name)) return true;
@@ -717,7 +780,13 @@ export function registerFoldport(pi, {
   pi.on('before_agent_start', selectTools);
   pi.on('turn_start', selectTools);
 
-  if (!dynamic) return pi.registerProvider(provider, { ...providerConfig, models });
+  // Keep the shared discovery cache independent of local window settings.
+  function registerModels(rows) {
+    const models = windows ? rows.map(row => Object.hasOwn(windows, row.id)
+      ? { ...row, contextWindow: windows[row.id] } : row) : rows;
+    return pi.registerProvider(provider, { ...providerConfig, models });
+  }
+  if (!dynamic) return registerModels(models);
   return discoverModels(pi, {
     cacheFile: modelCacheFile, interval: modelRefreshSeconds * 1000, fallback: models,
     async fetchModels(signal) {
@@ -731,7 +800,7 @@ export function registerFoldport(pi, {
       return response.json();
     },
     publish(next) {
-      pi.registerProvider(provider, { ...providerConfig, models: next });
+      registerModels(next);
       modelIds = new Set(next.map(model => model.id));
     },
   });

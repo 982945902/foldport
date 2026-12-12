@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"strings"
 	"sync"
 
 	"foldport/internal/provider"
@@ -16,6 +18,17 @@ import (
 )
 
 const APIVersion = 1
+
+// LocalRequest limits private endpoints to direct loopback clients.
+func LocalRequest(r *http.Request) bool {
+	remote, _, err := net.SplitHostPort(r.RemoteAddr)
+	host := r.Host
+	if name, _, splitErr := net.SplitHostPort(host); splitErr == nil {
+		host = name
+	}
+	return err == nil && net.ParseIP(remote).IsLoopback() &&
+		(host == "localhost" || net.ParseIP(strings.Trim(host, "[]")).IsLoopback()) && r.Header.Get("Origin") == ""
+}
 
 type Plugin struct {
 	ID           string

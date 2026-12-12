@@ -16,6 +16,7 @@ import (
 
 	"foldport/internal/external"
 	"foldport/internal/frame"
+	"foldport/internal/native"
 	"foldport/internal/pluginrt"
 	"foldport/internal/promptstats"
 	"foldport/internal/provider"
@@ -56,15 +57,18 @@ func newRelay(address, name string) (*httputil.ReverseProxy, error) {
 		},
 		ModifyResponse: func(r *http.Response) error {
 			r.Header.Del(frame.SummaryStatusHeader)
+			r.Header.Del("X-Foldport-Omp-Candidates")
 			r.Header.Del("X-Foldport-Ticket")
 			promptstats.ObserveResponse(r)
 			if r.Request != nil {
 				ctx := r.Request.Context()
 				slog.InfoContext(ctx, "foldport provider call", "operation", "relay", "provider", name, "model", provider.RelayModel(ctx), "status", r.StatusCode)
+				native.Relay(ctx, name, r.StatusCode)
 			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			native.Relay(r.Context(), name, 0)
 			if r.Context().Err() == nil {
 				log.Printf("upstream %s (%s), model %q: %v", name, target.Host, provider.RelayModel(r.Context()), err)
 				http.Error(w, "upstream unavailable", http.StatusBadGateway)
@@ -184,5 +188,6 @@ func build(path, stateDir string, builtins pluginrt.Registry) (_ *generation, er
 		}
 		g.profiles[name] = mounted
 	}
+	g.signals = native.New(data)
 	return g, nil
 }

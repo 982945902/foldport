@@ -78,7 +78,7 @@ func TestEvalReplayKeepsLegacyAndIsolatesUnverifiedOriginals(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		out, err := views.Render(ctx, body)
+		out, _, err := views.Render(ctx, body)
 		if err != nil {
 			t.Fatal(err)
 		}
