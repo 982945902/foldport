@@ -352,12 +352,17 @@ Or point `FOLDPORT_CLIENT_CONFIG` at a JSON file to map upstream providers and m
   "base_url": "http://127.0.0.1:18643/v1",
   "profile": "migrated",
   "models_file": "foldport-models.json",
+  "model_refresh_seconds": 60,
   "model_routes": {
     "providers": ["magpie"],
     "aliases": {"devin/swe-2-1": "auto/glm-5.3-flash"}
   }
 }
 ```
+
+Set `model_refresh_seconds` to fetch the gateway's `/v1/models` before OMP selects its startup model and refresh the picker in the background. In this mode `models_file` is a replaceable cache. Use a dedicated path. A failed, empty, duplicate or incomplete response keeps the last good list. If startup discovery fails, OMP uses the cache or the configured fallback model. Without `model_refresh_seconds`, `models_file` remains a read-only static list.
+
+Refreshes leave the active model alone. New Magpie selections route to matching Foldport models at startup or on the next user run. Aliases only route while their targets are available. Custom extension factories should `await registerFoldport(pi, options)` before returning.
 
 The OMP extension omits `prompt_cache_key` by default. Explicit keys supplied by clients are passed through to the upstream provider.
 OMP ephemeral requests use their own upstream conversation identity. A cache key on an ephemeral request is scoped to that identity. Foldport forwards these requests without session archiving.

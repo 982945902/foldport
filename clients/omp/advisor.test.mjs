@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { registerFoldport } from './foldport.mjs';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { loadFoldportClientConfig, registerFoldport } from './foldport.mjs';
 
 const advisorNames = ['foldport_retrieve', 'foldport_expand', 'foldport_submit_summary', 'foldport_search',
   'foldport_search_batch', 'search_context_batch', 'foldport_retrieve_batch'];
@@ -26,6 +29,95 @@ function extension() {
   };
   return { pi, registered, commands, events, entries, get wire() { return wire; } };
 }
+
+test('live models replace the picker without rerouting the active session, and survive offline startup', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'foldport-models-'));
+  const config = join(dir, 'client.json');
+  const cache = join(dir, 'models.json');
+  const first = { id: 'group/first', display_name: 'First', context_window: 272000, max_output_tokens: 128000,
+    modalities: { input: ['text', 'image', 'video'] }, reasoning: true, reasoning_levels: ['low', 'high', 'ultra'],
+    pricing: { prompt: '0.000008', completion: '0.00004', input_cache_read: '0.0000005', input_cache_write: '0.00001' } };
+  const second = { id: 'group/second' };
+  let result = { data: [first, second] };
+  const requests = [];
+  const server = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    fetch(request) {
+      if (new URL(request.url).pathname === '/mcp') return Response.json({ jsonrpc: '2.0', id: 'profile-tools', result: { tools: [] } });
+      requests.push([request.method, new URL(request.url).pathname, request.headers.get('x-foldport-profile'), request.headers.get('x-foldport-session')]);
+      return result ? Response.json(result) : new Response('offline', { status: 503 });
+    },
+  });
+  try {
+    const options = { base_url: `http://127.0.0.1:${server.port}/v1`, profile: 'custom', models_file: 'models.json',
+      model_routes: { providers: ['magpie'], aliases: { legacy: first.id } } };
+    await writeFile(config, JSON.stringify({ ...options, model_refresh_seconds: 60 }));
+    const client = extension();
+    const routes = [];
+    let tick;
+    const ctx = {
+      agent: { kind: 'main' }, sessionManager: { getSessionId: () => 'catalog-test' },
+      model: { provider: 'magpie', id: 'legacy' },
+      setInterval(handler) { tick = handler; },
+      modelRegistry: { find(provider, id) {
+        const model = client.wire.models.find(m => m.id === id);
+        return model && { ...model, provider, api: client.wire.api, baseUrl: client.wire.baseUrl };
+      } },
+    };
+    client.pi.setModel = async model => { routes.push(model.id); ctx.model = model; return true; };
+    async function emit(name) {
+      for (const callback of client.events.get(name)) await callback({ reason: 'prompt' }, ctx);
+    }
+    await registerFoldport(client.pi, loadFoldportClientConfig(config));
+    assert.deepEqual(requests, [['GET', '/v1/models', 'custom', null]]);
+    await emit('session_start');
+    assert.deepEqual(routes, [first.id]);
+    const active = ctx.model;
+    assert.equal(active.contextWindow, 272000);
+    assert.equal(active.maxTokens, 128000);
+    assert.deepEqual(active.cost, { input: 8, output: 40, cacheRead: 0.5, cacheWrite: 10 });
+    assert.deepEqual(active.input, ['text', 'image']);
+    assert.deepEqual(active.thinking.efforts, ['low', 'high']);
+    const original = client.wire;
+    const saved = await readFile(cache, 'utf8');
+    for (result of [result, { data: [] }, { data: [first, first] }, { data: [null] }, { data: [second], has_more: true }, null]) {
+      await tick();
+      assert.equal(client.wire, original);
+      assert.equal(await readFile(cache, 'utf8'), saved);
+    }
+    const fresh = { id: 'group/fresh' };
+    result = { data: [{ ...second, context_length: 8192, max_output_tokens: 1024 }, fresh] };
+    await tick();
+    await emit('before_agent_start');
+    assert.equal(ctx.model, active);
+    assert.ok(client.pi.getActiveTools().includes('foldport_task_checkpoint'));
+    assert.deepEqual(client.wire.models.map(m => m.id), [second.id, fresh.id]);
+    assert.equal(client.wire.models[0].contextWindow, 8192);
+    assert.equal(client.wire.models[0].maxTokens, 1024);
+    ctx.model = { provider: 'magpie', id: 'legacy' };
+    await emit('before_agent_start');
+    assert.deepEqual(routes, [first.id]);
+    ctx.model = { provider: 'magpie', id: fresh.id };
+    await emit('before_agent_start');
+    assert.deepEqual(routes, [first.id, fresh.id]);
+    await emit('session_shutdown');
+    result = { data: [first] };
+    await tick();
+    result = null;
+    const offline = extension();
+    await registerFoldport(offline.pi, loadFoldportClientConfig(config));
+    assert.deepEqual(offline.wire.models.map(m => m.id), [second.id, fresh.id]);
+    await writeFile(config, JSON.stringify({ ...options, model_routes: {} }));
+    const count = requests.length;
+    const fixed = extension();
+    registerFoldport(fixed.pi, loadFoldportClientConfig(config));
+    assert.deepEqual(fixed.wire.models, offline.wire.models);
+    assert.equal(requests.length, count);
+  } finally {
+    await server.stop(true);
+    await rm(dir, { recursive: true });
+  }
+});
 
 test('Advisor requests and executable tools keep distinct owners across reviews, siblings and a reset', async () => {
   const responses = new Map();

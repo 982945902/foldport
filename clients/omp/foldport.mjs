@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { streamSimple } from '@oh-my-pi/pi-ai';
 import { buildModel } from '@oh-my-pi/pi-catalog/build';
 import { registerHandoff, requestBranch } from './handoff.mjs';
+import { discoverModels } from './model-catalog.mjs';
 import { runTaskCheckpoint, taskCheckpointTool } from './task-checkpoint.mjs';
 
 const provider = 'foldport';
@@ -200,20 +201,22 @@ export function loadFoldportClientConfig(filename) {
   const config = JSON.parse(readFileSync(filename, 'utf8'));
   if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('Foldport client config must be an object');
   const { base_url: baseUrl, profile, advisor_profile: advisorProfile, advisor_context_budget_tokens: advisorContextBudgetTokens,
-    models_file: modelsFile, model_routes: modelRoutes } = config;
+    models_file: modelsFile, model_routes: modelRoutes, model_refresh_seconds: modelRefreshSeconds } = config;
   if (advisorProfile !== undefined && (typeof advisorProfile !== 'string' || !advisorProfile)) {
     throw new Error('advisor_profile must be a nonempty profile name');
   }
   if (modelsFile !== undefined && (typeof modelsFile !== 'string' || !modelsFile)) {
     throw new Error('models_file must be a nonempty path');
   }
-  const models = modelsFile === undefined ? undefined : JSON.parse(readFileSync(resolve(dirname(filename), modelsFile), 'utf8'));
-  return { baseUrl, profile, advisorProfile, advisorContextBudgetTokens, models, modelRoutes };
+  const path = modelsFile === undefined ? undefined : resolve(dirname(filename), modelsFile);
+  const options = { baseUrl, profile, advisorProfile, advisorContextBudgetTokens, modelRoutes };
+  if (modelRefreshSeconds !== undefined) return { ...options, modelRefreshSeconds, modelCacheFile: path };
+  return { ...options, models: path && JSON.parse(readFileSync(path, 'utf8')) };
 }
 
 export default function foldport(pi) {
   const filename = process.env.FOLDPORT_CLIENT_CONFIG;
-  registerFoldport(pi, filename ? loadFoldportClientConfig(filename) : undefined);
+  return registerFoldport(pi, filename ? loadFoldportClientConfig(filename) : undefined);
 }
 
 export function registerFoldport(pi, {
@@ -228,6 +231,7 @@ export function registerFoldport(pi, {
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   }],
   modelRoutes = {},
+  modelRefreshSeconds, modelCacheFile,
 } = {}) {
   if (!Number.isSafeInteger(advisorContextBudgetTokens) || advisorContextBudgetTokens <= 0 || advisorContextBudgetTokens > 2147483647) {
     throw new Error('advisor_context_budget_tokens must be a positive 32-bit integer');
@@ -240,7 +244,11 @@ export function registerFoldport(pi, {
   if (!Array.isArray(models) || !models.length || models.some(model => typeof model?.id !== 'string' || !model.id)) {
     throw new Error('Foldport requires a model catalog with nonempty model IDs');
   }
-  const modelIds = new Set(models.map(model => model.id));
+  const dynamic = modelRefreshSeconds !== undefined;
+  if (dynamic && (!Number.isSafeInteger(modelRefreshSeconds) || modelRefreshSeconds < 1 || modelRefreshSeconds > 2147483)) {
+    throw new Error('model_refresh_seconds must be a positive integer within the timer range');
+  }
+  let modelIds = new Set(models.map(model => model.id));
   if (modelIds.size !== models.length) throw new Error('Duplicate Foldport model ID');
   if (!modelRoutes || typeof modelRoutes !== 'object' || Array.isArray(modelRoutes)) throw new Error('model_routes must be an object');
   const { providers: routeProviders = [], aliases = {} } = modelRoutes;
@@ -248,12 +256,14 @@ export function registerFoldport(pi, {
     throw new Error('model_routes.providers must list source providers other than foldport');
   }
   if (!aliases || typeof aliases !== 'object' || Array.isArray(aliases) ||
-      Object.entries(aliases).some(([from, to]) => !from || !modelIds.has(to))) {
+      Object.entries(aliases).some(([from, to]) => !from || typeof to !== 'string' || !to || (!dynamic && !modelIds.has(to)))) {
     throw new Error('model_routes.aliases must map model IDs to entries in the Foldport catalog');
   }
   const routedProviders = new Set(routeProviders);
   const modelAliases = new Map(Object.entries(aliases));
-  const isOurModel = model => model?.provider === provider && model.api === api && model.baseUrl === baseUrl && modelIds.has(model.id);
+  // A removed model can still own an in-flight request. Only new routes require current membership.
+  const isOurModel = model => model?.provider === provider && model.api === api && model.baseUrl === baseUrl &&
+    (dynamic || modelIds.has(model.id));
   const registered = new Map(); // Native name -> last definition registered with OMP.
   const discovered = new Set();
   const advisorSelections = new WeakMap();
@@ -441,9 +451,8 @@ export function registerFoldport(pi, {
     return filterTools(payload, registered, selected);
   });
 
-  pi.registerProvider(provider, {
+  const providerConfig = {
     api, baseUrl, apiKey,
-    models,
     streamSimple(model, context, options = {}) {
       if (model.provider !== provider || model.api !== api || model.baseUrl !== baseUrl) {
         throw new Error('Foldport provider endpoint mismatch');
@@ -554,7 +563,7 @@ export function registerFoldport(pi, {
         },
       });
     },
-  });
+  };
 
   async function mcp(id, method, params, signal, owner, requestProfile) {
     const headers = headersFor(owner, { 'Content-Type': 'application/json', Accept: 'application/json' }, requestProfile);
@@ -689,17 +698,41 @@ export function registerFoldport(pi, {
     if (current === revision) await applyTools(owner, declarations);
   }
   if (routedProviders.size || modelAliases.size) {
-    pi.on('session_start', async (_event, ctx) => {
+    let lastModel;
+    async function routeModel(_event, ctx) {
       const model = ctx.model;
-      if (!model) return;
+      if (!model || (lastModel?.provider === model.provider && lastModel.id === model.id)) return;
+      lastModel = model;
       const replacement = modelAliases.get(model.id) ?? model.id;
       const shouldRoute = routedProviders.has(model.provider) || (model.provider === provider && replacement !== model.id);
       if (!shouldRoute || !modelIds.has(replacement)) return;
       const target = ctx.modelRegistry.find(provider, replacement);
       if (!isOurModel(target) || !await pi.setModel(target)) throw new Error(`Could not route ${replacement} through Foldport`);
-    });
+      lastModel = target;
+    }
+    pi.on('session_start', routeModel);
+    if (dynamic) pi.on('before_agent_start', routeModel);
   }
   pi.on('session_start', selectTools);
   pi.on('before_agent_start', selectTools);
   pi.on('turn_start', selectTools);
+
+  if (!dynamic) return pi.registerProvider(provider, { ...providerConfig, models });
+  return discoverModels(pi, {
+    cacheFile: modelCacheFile, interval: modelRefreshSeconds * 1000, fallback: models,
+    async fetchModels(signal) {
+      const headers = headersFor(undefined, { Accept: 'application/json' });
+      if (apiKey !== localKey) headers.set('Authorization', `Bearer ${apiKey}`);
+      const response = await localFetch(`${baseUrl}/models`, { headers, signal, proxy: false, redirect: 'error' });
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error(`Foldport models returned HTTP ${response.status}`);
+      }
+      return response.json();
+    },
+    publish(next) {
+      pi.registerProvider(provider, { ...providerConfig, models: next });
+      modelIds = new Set(next.map(model => model.id));
+    },
+  });
 }
