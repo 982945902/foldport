@@ -159,6 +159,7 @@ func TestSearchByRef(t *testing.T) {
 		{session, strings.ToUpper(ref), "reference not found in this conversation"},
 		{session, expired, "reference not found in this conversation"},
 		{session, "local://1.log", "OMP artifact URI"},
+		{session, "/", "Omit ref"},
 	} {
 		if r := search(tc.owner, tc.ref, second, 10); !r.IsError || !strings.Contains(r.Content[0].Text, tc.message) {
 			t.Fatalf("unexpected result for %s: %+v", tc.ref, r)
@@ -225,6 +226,15 @@ func TestSearchByRef(t *testing.T) {
 		if len(found) != 3 || found[0].Error != "" || json.Unmarshal(found[0].Hits, &locations) != nil || !slices.Equal(locations, hits[:1]) ||
 			!strings.Contains(found[1].Error, "reference not found in this conversation") || string(found[2].Hits) != "[]" || found[2].Truncated {
 			t.Fatalf("expected source offsets, isolated foreign error, and a separate empty match: %+v", found)
+		}
+		paths := batch("foldport_search_batch", fmt.Sprintf(`{"items":[{"ref":"/","query":"diagnostic"},{"ref":%q,"query":%q,"limit":1},{"ref":"/Users/example/repo","query":"diagnostic"}]}`, ref, second))
+		if len(paths) != 3 || string(paths[1].Hits) != string(found[0].Hits) || found[1].Code != "archive_ref_not_found" {
+			t.Fatalf("path errors changed valid hits or missing-ref semantics: %+v", paths)
+		}
+		for _, result := range []item{paths[0], paths[2]} {
+			if result.Code != "path_as_archive_ref" || !strings.Contains(result.Error, "Omit ref") || len(result.Hits) != 0 || result.TicketID != 0 {
+				t.Fatalf("expected path correction without widening search: %+v", result)
+			}
 		}
 		mixed := batch("foldport_search_batch", fmt.Sprintf(`{"items":[{"query":"diagnostic","limit":2},{"ref":%q,"query":%q,"limit":1},{"query":"zznomatchzz"},{"query":"   "}]}`, ref, second))
 		var diagnostic []archive.Hit

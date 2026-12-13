@@ -9,6 +9,8 @@ import (
 	"time"
 )
 
+var ErrFoldCursor = errors.New("invalid fold inventory cursor. Omit cursor for the first page, then copy next_cursor exactly. Do not supply a page number or offset.")
+
 type FoldRecord struct {
 	Ref         string `json:"ref"`
 	Source      string `json:"source"`
@@ -32,7 +34,7 @@ func (s *Store) ListFolds(ctx context.Context, session, cursor string, limit int
 	if cursor != "" {
 		id, err := strconv.ParseInt(cursor, 10, 64)
 		if err != nil || id < 1 || strconv.FormatInt(id, 10) != cursor {
-			return FoldPage{}, errors.New("invalid fold inventory cursor; copy next_cursor from the previous page")
+			return FoldPage{}, ErrFoldCursor
 		}
 		ceiling = id - 1
 	}

@@ -29,13 +29,13 @@ func mountSearch(h pluginrt.Host, raw json.RawMessage) error {
 	if err := registerOperation(h, raw, a, "recall.search", "Search this session's archive. query defaults to the latest user text; limit defaults to 5 (1–20). Returns ranked hits with refs and short snippets. A retrieve node can consume hits using needs. Rerankers receive {operation, hits:[{ref,kind,snippet},...]} and can emit an ordered refs array for recall.retrieve. Empty searches omit hits.", rank.search); err != nil {
 		return err
 	}
-	tool := pluginrt.Tool{Name: "foldport_search", Description: "Search conversation archives for original evidence and matching excerpts. Enclose a phrase or path in double quotes for an exact match. Pass an exact archive ref (original_ref when present) to search only that entry for a case-insensitive literal and return snippets with 1-based lines and 0-based UTF-8 byte offsets. To read a hit, use original_ref when present, otherwise use ref. source=summary_only means the original is unavailable. No matches returns an empty list with a separate notice.", InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","minLength":1},"ref":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["query"],"additionalProperties":false}`), Target: "archive.search.tool"}
+	tool := pluginrt.Tool{Name: "foldport_search", Description: "Search conversation archives for original evidence and matching excerpts. Enclose a phrase or path in double quotes for an exact match. Omit ref for conversation search. Only set ref to an exact returned archive ID, never a path. This searches one entry for a case-insensitive literal with 1-based lines and 0-based UTF-8 byte offsets. To read a hit, use original_ref when present, otherwise use ref. source=summary_only means the original is unavailable. No matches returns an empty list with a separate notice.", InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","minLength":1},"ref":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["query"],"additionalProperties":false}`), Target: "archive.search.tool"}
 	if err := registerTool(h, a, tool, rank.searchTool); err != nil {
 		return err
 	}
 	if err := registerTool(h, a, pluginrt.Tool{
 		Name: "foldport_search_batch", Target: "archive.search.batch",
-		Description: "Search this conversation for up to 8 independent queries in one call. Each item accepts query, optional exact archive ref, and limit. Use original_ref when available. Results follow item order and contain hits or an item error. max_bytes caps combined hit arrays, default 16 KiB. truncated indicates omitted hits.",
+		Description: "Search this conversation for up to 8 independent queries. Each item takes query and optional limit. Omit ref for conversation search. To search one entry, copy its original_ref or ref exactly. Never put a path or / in ref. Results follow item order with hits or errors. max_bytes caps combined hit arrays, default 16 KiB. truncated indicates omitted hits.",
 		InputSchema: batchSchema(archiveQuerySchema),
 	}, rank.searchArchiveBatch); err != nil {
 		return err
@@ -145,7 +145,12 @@ func searchRef(ctx context.Context, store *archive.Store, session string, a arch
 	}
 	hits, err := store.SearchRef(ctx, session, a.Ref, a.Query, a.Limit)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, archiveRefNotFound(store, session, a.Ref)
+		missing := archiveRefNotFound(store, session, a.Ref)
+		if !missing.Incident && strings.HasPrefix(a.Ref, "/") {
+			missing.Code = "path_as_archive_ref"
+			missing.Message = "ref is an archive ID. Omit ref to search this conversation. To find a path in archived text, put it in query. For local files use grep with path."
+		}
+		return nil, missing
 	}
 	if err != nil && (len(a.Query) > 8192 || strings.TrimSpace(a.Query) == "" || strings.TrimSpace(a.Query) == `""`) {
 		return nil, archiveQueryError(err)

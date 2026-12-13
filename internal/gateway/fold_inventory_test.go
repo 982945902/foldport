@@ -161,7 +161,26 @@ func TestFoldInventoryMCP(t *testing.T) {
 			t.Fatalf("page with %s has %d folds and cursor %q", tc.args, len(p.Folds), p.NextCursor)
 		}
 	}
-	for _, args := range []string{`{"limit":0}`, `{"limit":51}`, `{"cursor":"bad"}`, `{"session":"other"}`} {
+	for _, cursor := range []string{"0", "01", "-1", "bad", "9223372036854775808"} {
+		text, failed := call("current", inventory, fmt.Sprintf(`{"cursor":%q,"limit":2}`, cursor))
+		_, raw, _ := strings.Cut(text, "\n")
+		var receipt struct {
+			Code     string
+			Recovery struct {
+				Action, Tool string
+				Arguments    json.RawMessage
+			}
+		}
+		if !failed || json.Unmarshal([]byte(raw), &receipt) != nil || receipt.Code != "invalid_fold_cursor" ||
+			receipt.Recovery.Action != "restart_pagination" || receipt.Recovery.Tool != inventory {
+			t.Fatalf("expected a cursor correction without a service ticket for %q, got %s", cursor, text)
+		}
+		restarted := page("current", string(receipt.Recovery.Arguments))
+		if len(restarted.Folds) != 2 || restarted.Folds[0].Ref != "b5" || restarted.NextCursor == "" {
+			t.Fatalf("expected a fresh first page with the requested limit, got %+v", restarted)
+		}
+	}
+	for _, args := range []string{`{"limit":0}`, `{"limit":51}`, `{"session":"other"}`} {
 		if got, failed := call("current", inventory, args); !failed {
 			t.Fatalf("accepted invalid inventory args %s: %s", args, got)
 		}
