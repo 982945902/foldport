@@ -39,7 +39,7 @@ func TestNativeBackgroundRetry(t *testing.T) {
 	c := New([]byte("private-config"))
 	type privateKey struct{}
 	parent, cancel := context.WithCancel(context.WithValue(context.Background(), privateKey{}, "private-input"))
-	child := Background(c.Request(parent, "request-1", "session-1"), context.Background())
+	child := Background(c.Request(parent, "request-1", "session-1", "run-1"), context.Background())
 	cancel()
 	if child.Err() != nil || child.Value(privateKey{}) != nil {
 		t.Error("worker inherited request cancellation or unrelated context values")
@@ -52,10 +52,10 @@ func TestNativeBackgroundRetry(t *testing.T) {
 		t.Fatalf("expected two identical attempts, got %d attempts", len(attempts))
 	}
 	data := attempts[0]
-	if bytes.Contains(data, []byte("private")) || bytes.Contains(data, []byte("agent.run.id")) {
-		t.Fatal("export contained private data or an invented run ID")
+	if bytes.Contains(data, []byte("private")) {
+		t.Fatal("export contained private data")
 	}
-	for _, value := range []string{"request-1", "session-1", "history_summary", "generated", `"intValue":"24"`} {
+	for _, value := range []string{"request-1", "session-1", `"agent.run.id","value":{"stringValue":"run-1"}`, "history_summary", "generated", `"intValue":"24"`} {
 		if !bytes.Contains(data, []byte(value)) {
 			t.Errorf("missing %s", value)
 		}
@@ -85,7 +85,7 @@ func TestNativeSaturatedAndRefused(t *testing.T) {
 	defer c.Close()
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
-	ctx := c.Request(context.Background(), "request-2", "")
+	ctx := c.Request(context.Background(), "request-2", "", "")
 	Offers(ctx, 1)
 	select {
 	case <-started:
@@ -109,7 +109,7 @@ func TestNativeOffline(t *testing.T) {
 	t.Setenv("AGENT_TELEMETRY_ENDPOINT", receiver.URL+"/v1/logs")
 	c := New([]byte("config"))
 	defer c.Close()
-	Relay(c.Request(context.Background(), "", ""), "inline", 200)
+	Relay(c.Request(context.Background(), "", "", ""), "inline", 200)
 	if err := c.sdk.Flush(context.Background()); err != telemetry.ErrExport || c.sdk.Dropped() != 1 {
 		t.Fatalf("offline: %v, lost %d", err, c.sdk.Dropped())
 	}

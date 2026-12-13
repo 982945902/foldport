@@ -98,6 +98,7 @@ go build -o bin/foldport ./cmd/foldport
 - **Hot Reload**: Send `SIGHUP` after updating configs or key files — the new generation takes traffic after route, capability, and static-graph validation; in-flight streams stay on their original generation and release resources via `OnDispose` in reverse order once finished
 - **Graceful Shutdown**: Send `SIGTERM` to drain requests and close storage cleanly
 - Optional Agent Telemetry builds use `go build -tags agent_telemetry ./cmd/foldport` with both Foldport and the `agent-telemetry` SDK module in a Go workspace. Set `AGENT_TELEMETRY_ENDPOINT` to a loopback OTLP logs URL to enable asynchronous `foldport.native` events. Compare this shadow source separately from log-derived metrics. The configuration fingerprint is comparable across reloads within the same process.
+- Load the Agent Telemetry OMP adapter alongside the Foldport extension to correlate `foldport.native` events with `run.started` by `session_id` and `run_id`. Each main Responses request keeps the run active at dispatch, including for background work it starts. Side requests, Advisor, and requests without a single matching run omit `run_id`. The local gateway consumes the run header before forwarding.
 - Match `experimental.foldport.cache` to `foldport.provider_call` by `trace_id` when available. Foldport left-pads the gateway request ID with zeros to 32 hex digits. A missing cache observation leaves the hit status unknown.
 
 ### Send Your First Session Request

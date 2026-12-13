@@ -12,7 +12,7 @@ type Client struct{}
 
 func New([]byte) Client { return Client{} }
 func (Client) Close()   {}
-func (Client) Request(ctx context.Context, _, _ string) context.Context {
+func (Client) Request(ctx context.Context, _, _, _ string) context.Context {
 	return ctx
 }
 func Background(_, child context.Context) context.Context { return child }

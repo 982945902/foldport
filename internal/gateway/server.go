@@ -156,6 +156,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if sel.Exclusive {
 		w.Header().Set("X-Foldport-Storage-Strategy", "exclusive")
 	}
+	runID := takeOMPRunID(r, sel.Session)
 	call := &pluginrt.Call{Session: sel.Session, Profile: sel.Profile, Group: sel.Group, ExclusiveArchive: sel.Exclusive, Header: r.Header}
 	if sel.Session != "" {
 		var requestID [12]byte
@@ -169,8 +170,33 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		call.Tickets = s.tickets
 	}
 	w = trackResponseFailures(w, r, call)
-	ctx := g.signals.Request(r.Context(), call.RequestID, call.Session)
+	ctx := g.signals.Request(r.Context(), call.RequestID, call.Session, runID)
 	g.profiles[sel.Profile].ServeHTTP(w, r.WithContext(pluginrt.WithCall(ctx, call)))
+}
+
+// Consume the private header before plugins and relay, even on builds without
+// telemetry. Upstream session and cache keys do not identify an OMP session.
+func takeOMPRunID(r *http.Request, session string) string {
+	const header = "X-Foldport-Omp-Run-Id"
+	h := r.Header
+	runs := h.Values(header)
+	if len(runs) == 0 {
+		return ""
+	}
+	h.Del(header)
+	if len(runs) != 1 || session == "" || r.Method != http.MethodPost || r.URL.Path != "/v1/responses" || !pluginrt.LocalRequest(r) {
+		return ""
+	}
+	owners, kinds := h.Values("X-Foldport-Session"), h.Values("X-Foldport-Request-Kind")
+	if len(owners) != 1 || owners[0] != session || len(kinds) != 1 || kinds[0] != "main" ||
+		len(h.Values("X-Foldport-Stateless")) != 0 || len(h.Values("X-Foldport-Parent-Session")) != 0 ||
+		strings.HasPrefix(session, "omp-side-") || strings.HasPrefix(session, "omp-advisor-") {
+		return ""
+	}
+	if host := h.Values("X-Bili-Plugin-Conversation"); len(host) != 0 && (len(host) != 1 || host[0] != session) {
+		return ""
+	}
+	return runs[0]
 }
 
 func (s *Server) Close() {

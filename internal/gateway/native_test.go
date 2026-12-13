@@ -56,6 +56,9 @@ func TestNativeRequestReload(t *testing.T) {
 	offer := make(chan string, 1)
 	resume := make(chan struct{})
 	old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Foldport-Omp-Run-Id") != "" {
+			t.Error("private run reached the old provider")
+		}
 		body, _ := io.ReadAll(r.Body)
 		offer <- string(regexp.MustCompile(`o_[A-Za-z0-9_-]{11}`).Find(body))
 		<-resume
@@ -65,6 +68,9 @@ func TestNativeRequestReload(t *testing.T) {
 	}))
 	defer old.Close()
 	next := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Foldport-Omp-Run-Id") != "" {
+			t.Error("private run reached the new provider")
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		io.WriteString(w, "event: response.failed\ndata: {\"error\":\"private-failure\"}\n\n")
 	}))
@@ -92,6 +98,10 @@ func TestNativeRequestReload(t *testing.T) {
 	defer unblock()
 	request := func(path, session, body string) string {
 		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		r.Host = "localhost"
+		r.RemoteAddr = "127.0.0.1:12345"
+		r.Header.Set("X-Foldport-Request-Kind", "main")
+		r.Header.Set("X-Foldport-Omp-Run-Id", "run-"+session)
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("X-Foldport-Session", session)
 		r.Header.Set("Authorization", "Bearer private-key")
@@ -150,6 +160,15 @@ func TestNativeRequestReload(t *testing.T) {
 				a := values(event.Attributes)
 				id := a["agent.data.request_id"]
 				session := a["agent.session.id"]
+				wantRun := ""
+				if event.TraceID == "00000000"+before {
+					wantRun = "run-before"
+				} else if event.TraceID == "00000000"+after {
+					wantRun = "run-after"
+				}
+				if a["agent.run.id"] != wantRun {
+					t.Fatalf("%s run = %q, want %q", event.EventName, a["agent.run.id"], wantRun)
+				}
 				if event.EventName == "experimental.foldport.cache" {
 					if hitHash != "" || session != "before" || event.TraceID != "00000000"+before || a["agent.data.hit"] != "true" {
 						t.Fatal("unexpected cache observation")
@@ -160,7 +179,7 @@ func TestNativeRequestReload(t *testing.T) {
 				if event.TraceID != "00000000"+id {
 					t.Fatal("request events cannot be joined to their cache observations")
 				}
-				if (id == after && session != "after") || (id != after && session != "before") || id == "" || a["agent.run.id"] != "" {
+				if (id == after && session != "after") || (id != after && session != "before") || id == "" {
 					t.Fatal("incorrect request correlation")
 				}
 				if prior := hashes[id]; prior != "" && prior != hash {

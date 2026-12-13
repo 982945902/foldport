@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { EventBus } from '@oh-my-pi/pi-coding-agent/utils/event-bus';
 import { loadFoldportClientConfig, registerFoldport } from './foldport.mjs';
 
 const advisorNames = ['foldport_retrieve', 'foldport_expand', 'foldport_submit_summary', 'foldport_search',
@@ -213,6 +214,74 @@ test('live models replace the picker without rerouting the active session, and s
   }
 });
 
+test('the submitting OMP session snapshots an unambiguous run before async dispatch', async () => {
+  const received = [];
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
+    received.push({ run: request.headers.get('x-foldport-omp-run-id'), body: await request.json() });
+    return completedResponse();
+  } });
+  try {
+    const local = extension(), shared = extension();
+    const bus = local.pi.events = new EventBus();
+    const emit = (phase, runId, sessionId = 'local') => bus.emit('agent-telemetry:run:v1', { phase, sessionId, runId });
+    for (const { pi } of [local, shared]) registerFoldport(pi, { baseUrl: `http://127.0.0.1:${server.port}/v1` });
+    const { wire } = shared;
+    const model = { ...wire.models[0], provider: wire.name, api: wire.api, baseUrl: wire.baseUrl };
+    const [bind] = local.events.get('before_provider_request');
+    async function send(afterBind, kind = 'main', headers) {
+      const ctx = { model, sessionManager: { getSessionId: () => 'local', getLeafEntry: () => undefined }, agent: { kind } };
+      const stream = await wire.streamSimple(model, { messages: [{ role: 'user', content: 'same', timestamp: 0 }] }, {
+        apiKey: wire.apiKey, sessionId: 'provider-route', promptCacheKey: 'same-cache', headers,
+        transformContext: messages => messages,
+        async onPayload(payload) {
+          const result = bind({ payload }, ctx);
+          await afterBind?.();
+          return result;
+        },
+      });
+      const result = await stream.result();
+      assert.equal(result.stopReason, 'stop', result.errorMessage);
+      return received.at(-1);
+    }
+    emit('start', 'foreign', 'another');
+    const baseline = await send();
+    assert.equal(baseline.run, null);
+    emit('start', 'a');
+    let release, ready;
+    const pending = new Promise(resolve => { release = resolve; });
+    const captured = new Promise(resolve => { ready = resolve; });
+    const delayed = send(() => { ready(); return pending; });
+    await captured;
+    emit('end', 'a');
+    emit('start', 'b');
+    emit('end', 'a');
+    const second = await send();
+    release();
+    const first = await delayed;
+    assert.equal(first.run, 'a');
+    assert.equal(second.run, 'b');
+    assert.deepEqual(first.body, baseline.body);
+    assert.deepEqual(second.body, baseline.body);
+    assert.equal((await send(undefined, 'task')).run, null);
+    assert.equal((await send(undefined, 'main', { 'X-Foldport-Omp-Run-Id': 'inherited' })).run, null);
+    emit('start', 'c');
+    assert.equal((await send()).run, null);
+    emit('end', 'b');
+    assert.equal((await send()).run, 'c');
+    emit('end', 'c');
+    emit('start', 'invalid/id');
+    assert.equal((await send()).run, null);
+    emit('start', 'd');
+    for (const fn of local.events.get('session_switch')) await fn({}, { agent: { kind: 'main' }, hasUI: false });
+    assert.equal((await send()).run, null);
+    for (const fn of local.events.get('session_shutdown')) await fn({}, { agent: { kind: 'main' } });
+    emit('start', 'late');
+    assert.equal((await send()).run, null);
+  } finally {
+    server.stop(true);
+  }
+});
+
 test('Advisor requests and executable tools keep distinct owners across reviews, siblings and a reset', async () => {
   const responses = new Map();
   const calls = [];
@@ -234,6 +303,7 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
   });
   try {
     const client = extension();
+    client.pi.events = new EventBus();
     registerFoldport(client.pi, {
       baseUrl: `http://127.0.0.1:${server.port}/v1`, profile: 'primary', advisorProfile: 'advisor-only', advisorContextBudgetTokens: 24000, autoMemory: true,
     });
@@ -242,6 +312,7 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
     const sessionManager = { getSessionId: () => 'parent-session', getLeafEntry: () => ({ id: 'parent-tip' }), getChildren: () => [] };
     const ctx = { model, sessionManager, agent: { kind: 'main' } };
     for (const callback of events.get('session_start')) await callback({}, ctx);
+    client.pi.events.emit('agent-telemetry:run:v1', { phase: 'start', sessionId: 'parent-session', runId: 'run-main' });
     const [guard] = events.get('tool_call');
     for (const [toolName, key, prefix, label, executable] of [
       ['eval', 'code', '//', 'eval script', 'print(42);'],
@@ -305,6 +376,7 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
     assert.equal(main.owner, 'parent-session');
     assert.equal(main.profile, 'primary');
     assert.equal(main.headers.get('x-foldport-request-kind'), 'main');
+    assert.equal(main.headers.get('x-foldport-omp-run-id'), 'run-main');
     assert.equal(main.headers.get('x-foldport-history-budget-tokens'), null);
     assert.equal(main.headers.get('x-foldport-omp-lineage'), 'parent-tip');
     assert.equal(main.headers.get('x-foldport-omp-memory'), 'v1 parent-tip constraint');
@@ -346,6 +418,7 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
       assert.match(response.owner, /^omp-advisor-[a-f0-9]{64}$/);
       assert.equal(response.profile, 'advisor-only');
       assert.equal(response.headers.get('x-foldport-request-kind'), 'advisor');
+      assert.equal(response.headers.get('x-foldport-omp-run-id'), null);
       assert.equal(response.headers.get('x-session-id'), response.owner);
       assert.equal(response.headers.get('session_id'), response.owner);
       assert.equal(response.headers.get('x-foldport-history-budget-tokens'), '24000');
@@ -370,6 +443,7 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
     const stateless = await send('side-request', [], undefined, false);
     assert.equal(stateless.owner, null);
     assert.equal(stateless.headers.get('x-foldport-stateless'), '1');
+    assert.equal(stateless.headers.get('x-foldport-omp-run-id'), null);
     assert.equal(stateless.headers.get('x-foldport-omp-lineage'), null);
     assert.equal(stateless.headers.get('x-foldport-omp-memory'), null);
     assert.equal(stateless.headers.get('x-foldport-omp-learn'), null);
@@ -399,6 +473,7 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
     for (const auxiliary of [side, sideReplay, otherSide]) {
       assert.equal(auxiliary.headers.get('x-session-id'), auxiliary.headers.get('session_id'));
       assert.equal(auxiliary.headers.get('x-foldport-stateless'), '1');
+      assert.equal(auxiliary.headers.get('x-foldport-omp-run-id'), null);
       assert.equal(auxiliary.owner, null);
       assert.equal(auxiliary.headers.get('x-foldport-parent-session'), 'parent-session');
       assert.equal(auxiliary.body.biliJevHostSession, undefined);

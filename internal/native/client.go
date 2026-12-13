@@ -107,7 +107,7 @@ type request struct {
 	id  string
 }
 
-func (c Client) Request(ctx context.Context, id, session string) context.Context {
+func (c Client) Request(ctx context.Context, id, session, run string) context.Context {
 	if c.sdk == nil {
 		return ctx
 	}
@@ -118,7 +118,10 @@ func (c Client) Request(ctx context.Context, id, session string) context.Context
 		ids = telemetry.WithTrace(ids, "00000000"+id, "")
 	}
 	if token.MatchString(session) {
-		ids = telemetry.WithRun(ids, "", session)
+		if run != "" && !token.MatchString(run) {
+			run = ""
+		}
+		ids = telemetry.WithRun(ids, run, session)
 	}
 	return context.WithValue(ctx, requestKey{}, &request{c.sdk, ids, id})
 }

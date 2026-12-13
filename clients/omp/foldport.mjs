@@ -21,6 +21,7 @@ const api = 'foldport-openai-responses'; // A custom stream must not replace the
 // Share only the async handoff across extension copies; the hook owns session state.
 const requestKey = Symbol.for('foldport.omp.responses.request.v1');
 const request = globalThis[requestKey] ??= new AsyncLocalStorage();
+const runHeader = 'X-Foldport-Omp-Run-Id';
 const toolPrefix = '[Foldport] ';
 const advisorToolNames = new Set([
   'foldport_submit_summary', 'foldport_expand', 'foldport_retrieve', 'foldport_search',
@@ -123,6 +124,33 @@ function sessionId(ctx) {
 function advisorSessionId({ parentSessionId, slug, generation }) {
   const key = JSON.stringify([parentSessionId, slug, generation]);
   return `omp-advisor-${createHash('sha256').update(key).digest('hex')}`;
+}
+
+// The OMP event bus belongs to this extension instance. A provider registration
+// can be shared, so only the request hook may snapshot the local run.
+function trackRuns(pi) {
+  if (!pi.events?.on) return;
+  const active = new Map();
+  const valid = value => typeof value === 'string' && /^[a-zA-Z0-9_][a-zA-Z0-9._:-]{0,127}$/.test(value);
+  const unsubscribe = pi.events.on('agent-telemetry:run:v1', event => {
+    if (!valid(event?.sessionId)) return;
+    const { phase, sessionId, runId } = event;
+    const runs = active.get(sessionId);
+    if (phase === 'start') {
+      if (!valid(runId)) active.delete(sessionId);
+      else if (runs) runs.add(runId);
+      else active.set(sessionId, new Set([runId]));
+    } else if (phase === 'end' && runs?.delete(runId) && !runs.size) active.delete(sessionId);
+  });
+  for (const name of ['session_switch', 'session_clear', 'session_tree']) pi.on(name, () => active.clear());
+  pi.on('session_shutdown', () => {
+    active.clear();
+    unsubscribe?.();
+  });
+  return session => {
+    const runs = active.get(session);
+    if (runs?.size === 1) return runs.values().next().value;
+  };
 }
 
 // A per-request fallback can use the selected model's tool snapshot without a new agent-start event.
@@ -282,6 +310,7 @@ export function registerFoldport(pi, {
   const registered = new Map(); // Native name -> last definition registered with OMP.
   const discovered = new Set();
   const advisorSelections = new WeakMap();
+  const currentRun = trackRuns(pi);
   let selection;
   let catalog;
   let revision = 0;
@@ -478,6 +507,10 @@ export function registerFoldport(pi, {
     const turn = summaryTurn;
     const ui = ctx.hasUI ? ctx.ui : undefined;
     const branch = binding.main ? requestBranch(ctx.sessionManager) : undefined;
+    // A retry can re-enter onPayload after the next run has already started.
+    if (binding.main && ctx.agent?.kind === 'main' && currentRun) {
+      binding.run ??= { session: id, id: currentRun(id) };
+    }
     binding.owner = {
       id, profile, registered, selection: selected,
       branch,
@@ -564,6 +597,8 @@ export function registerFoldport(pi, {
           }
           const owner = binding.owner;
           const headers = headersFor(owner?.id, init.headers, owner?.profile);
+          const inheritedRun = headers.has(runHeader);
+          headers.delete(runHeader);
           headers.delete('X-Foldport-Request-Kind');
           headers.delete('X-Foldport-Parent-Session');
           if (!owner && sideSession) {
@@ -577,6 +612,7 @@ export function registerFoldport(pi, {
             headers.set('session_id', owner.id);
           } else if (owner && binding.main) {
             headers.set('X-Foldport-Request-Kind', 'main');
+            if (!inheritedRun && binding.run?.session === owner.id && binding.run.id) headers.set(runHeader, binding.run.id);
           }
           const branch = owner?.branch;
           headers.delete('X-Foldport-Omp-Tip');
