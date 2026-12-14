@@ -83,9 +83,15 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 			if original {
 				policy.ToolSavings = f.ToolSavings
 				policy.MemoryItems = f.MemoryItems
+				policy.EarlyOffers = f.EarlyOffers
 			}
 			if p.Author == "model" {
 				branch, valid := ompwire.HandoffBranch(c.Header, c.Session)
+				if valid && branch.Lineage != "" && original && f.Memory != nil {
+					if values := c.Header.Values(ompwire.BranchNoteHeader); len(values) == 1 {
+						policy.BranchNote = values[0]
+					}
+				}
 				if valid && summarizer != nil && original {
 					policy.Learning = ompwire.From(c).LearningFor(c.Header, c.Session, branch)
 				}

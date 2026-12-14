@@ -22,6 +22,7 @@ const api = 'foldport-openai-responses'; // A custom stream must not replace the
 const requestKey = Symbol.for('foldport.omp.responses.request.v1');
 const request = globalThis[requestKey] ??= new AsyncLocalStorage();
 const runHeader = 'X-Foldport-Omp-Run-Id';
+const noteHeader = 'X-Foldport-Omp-Branch-Note';
 const toolPrefix = '[Foldport] ';
 const advisorToolNames = new Set([
   'foldport_submit_summary', 'foldport_expand', 'foldport_retrieve', 'foldport_search',
@@ -200,11 +201,13 @@ function prepareOMPContext(context) {
       messages[i] = { ...m, role: 'developer' };
       continue;
     }
-    // OMP's Responses SDK sends developer messages as user items. Carry a
-    // request-local marker through encoding so user text cannot claim this role.
-    const text = m.role === 'developer' && m.attribution === 'agent' && textOf(m);
-    if (!text || !text.startsWith('<kata_todo>\n')) continue;
-    marker ??= `foldport-kata-${randomUUID()}:`;
+    // The SDK drops customType and sends developer messages as user items.
+    // Carry provenance through encoding without trusting user-provided text.
+    if (m.attribution !== 'agent') continue;
+    const text = textOf(m);
+    if (!(m.role === 'developer' && text?.startsWith('<kata_todo>\n')) &&
+        !(m.role === 'user' && m.customType === 'foldport:branch-notes' && text?.startsWith('[Foldport branch notes]\n'))) continue;
+    marker ??= `foldport-context-${randomUUID()}:`;
     messages ??= source.slice();
     messages[i] = { ...m, content: [{ type: 'text', text: marker + text }] };
   }
@@ -218,14 +221,19 @@ function prepareOMPContext(context) {
   return { context: messages ? { ...context, messages } : context, marker, agentTurn };
 }
 
-function restoreKataRole(payload, marker) {
+function restoreOMPContext(payload, marker) {
   if (!marker || !Array.isArray(payload.input)) return;
+  let note;
   for (let i = 0; i < payload.input.length; i++) {
     const item = payload.input[i];
     const part = item.content?.[0];
     if ((item.role !== 'user' && item.role !== 'developer') || item.content?.length !== 1 || part?.type !== 'input_text' || !part.text?.startsWith(marker)) continue;
-    payload.input[i] = { ...item, role: 'developer', content: [{ ...part, text: part.text.slice(marker.length) }] };
+    const text = part.text.slice(marker.length);
+    const role = text.startsWith('<kata_todo>\n') ? 'developer' : 'user';
+    payload.input[i] = { ...item, role, content: [{ ...part, text }] };
+    if (role === 'user') note = note === undefined ? payload.input[i] : null;
   }
+  return note;
 }
 
 export function loadFoldportClientConfig(filename) {
@@ -555,7 +563,7 @@ export function registerFoldport(pi, {
         maxInFlightRequests: {}, beforeDispatch: undefined,
         async onPayload(payload, _wireModel, signal) {
           binding.owner = undefined;
-          restoreKataRole(payload, omp?.marker);
+          const note = restoreOMPContext(payload, omp?.marker);
           const prepared = await request.run(binding, () => options.onPayload?.(payload, model, signal)) ?? payload;
           const owner = binding.owner;
           let body = filterTools(prepared, owner?.registered ?? registered, owner?.selection) ?? prepared;
@@ -581,6 +589,10 @@ export function registerFoldport(pi, {
           }
           if (binding.native) {
             body.biliJevHostSession = owner.id;
+            if (owner.memory && note && Array.isArray(body.input)) {
+              const index = body.input.indexOf(note);
+              if (index >= 0) owner.note = `${index}:${createHash('sha256').update(JSON.stringify(note)).digest('hex')}`;
+            }
             if (owner.learn) owner.items = body.input;
             if (process.env.BILI_JEV_CCR === '1') delete body.biliJevCcr;
             else body.biliJevCcr = false;
@@ -621,6 +633,7 @@ export function registerFoldport(pi, {
           headers.delete('X-Foldport-History-Budget-Tokens');
           headers.delete('X-Foldport-Omp-Agent-Turn');
           headers.delete('X-Foldport-Omp-Memory');
+          headers.delete(noteHeader);
           headers.delete('X-Foldport-Omp-Learn');
           headers.delete('X-Foldport-Omp-Candidates');
           if (branch) {
@@ -633,6 +646,7 @@ export function registerFoldport(pi, {
             headers.set('X-Bili-Host-Recovery-Owner', 'omp');
             if (branch?.lineage) headers.set('X-Foldport-Omp-Lineage', branch.lineage);
             if (branch && owner.memory) headers.set('X-Foldport-Omp-Memory', owner.memory);
+            if (branch?.lineage && owner.note) headers.set(noteHeader, owner.note);
             if (owner.learn && Array.isArray(owner.items)) headers.set('X-Foldport-Omp-Learn', 'v1');
             if (branch && omp?.agentTurn) headers.set('X-Foldport-Omp-Agent-Turn', '1');
             if (Number.isSafeInteger(model.contextWindow) && model.contextWindow > 0) {

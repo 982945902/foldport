@@ -27,6 +27,7 @@ type Nudges struct {
 type nudgeState struct {
 	window, baseline, shown int
 	pressureShown           bool
+	earlyPressureShown      bool
 }
 
 func (p Policy) WithWindow(window int, nudges *Nudges) Policy {
@@ -40,7 +41,7 @@ func (n *Nudges) Reset(store *archive.Store, session string) {
 	delete(n.byOwner, summaryOwner{store, session})
 }
 
-func (n *Nudges) offer(owner summaryOwner, window, tokens, pending int) bool {
+func (n *Nudges) offer(owner summaryOwner, window, tokens, pending int, early bool) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	state := n.byOwner[owner]
@@ -51,10 +52,19 @@ func (n *Nudges) offer(owner summaryOwner, window, tokens, pending int) bool {
 		state.baseline = min(state.baseline, tokens)
 		state.shown = min(state.shown, tokens)
 	}
+	growth, cadence := nudgeGrowth, nudgeCadence
+	if early {
+		growth, cadence = 20000, 10000
+	}
 	pressure := tokens >= window*nudgePressure/100
-	grown := tokens-max(state.baseline, state.shown) >= nudgeCadence
-	show := pressure && pending >= max(5000, (window+50)/100) && (!state.pressureShown || grown) ||
-		!pressure && pending >= nudgeGrowth && (grown || fresh)
+	earlyZone := tokens >= window/2
+	grown := tokens-max(state.baseline, state.shown) >= cadence
+	// Keep the 65% safety reminder independent of earlier offers. A change
+	// in retrieval quality alone must not reissue the same pressure notice.
+	show := pending >= max(5000, (window+50)/100) && (pressure && (!state.pressureShown || grown) ||
+		!pressure && early && earlyZone && (!state.earlyPressureShown || grown)) ||
+		!pressure && pending >= growth && (grown || fresh || early && state.shown == 0)
+	state.earlyPressureShown = earlyZone && (state.earlyPressureShown || show)
 	state.pressureShown = pressure && (state.pressureShown || show)
 	if show {
 		state.shown = tokens

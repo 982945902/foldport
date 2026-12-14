@@ -3,6 +3,7 @@ package history
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -263,12 +264,36 @@ func TestNudgeCadenceAndColdHistory(t *testing.T) {
 		{107499, 65000, false},
 		{107500, 65000, true},
 	} {
-		if got := n.offer(owner, 250000, c.tokens, c.pending); got != c.want {
+		if got := n.offer(owner, 250000, c.tokens, c.pending, false); got != c.want {
 			t.Fatalf("tokens=%d pending=%d: nudge=%v, want %v", c.tokens, c.pending, got, c.want)
 		}
 	}
-	if !n.offer(summaryOwner{session: "recovered"}, 1000000, 90000, 50000) {
+	if !n.offer(summaryOwner{session: "recovered"}, 1000000, 90000, 50000, false) {
 		t.Fatal("a restored session with enough eligible history should get an offer")
+	}
+}
+
+func TestAdaptiveOfferCadence(t *testing.T) {
+	var nudges Nudges
+	owner := summaryOwner{session: "adaptive"}
+	for i, step := range []struct {
+		tokens, pending int
+		early, want     bool
+	}{
+		{30000, 20000, false, false},
+		{30000, 19999, true, false},
+		{30000, 20000, true, true},
+		{39999, 20000, true, false},
+		{40000, 20000, true, true},
+		{50000, 5000, true, true},
+		{51000, 5000, false, false},
+		{51000, 5000, true, false},
+		{60000, 5000, true, true},
+		{65000, 5000, false, true},
+	} {
+		if got := nudges.offer(owner, 100000, step.tokens, step.pending, step.early); got != step.want {
+			t.Fatalf("step %d: got offer %t, want %t", i, got, step.want)
+		}
 	}
 }
 
@@ -289,7 +314,7 @@ func TestPressureNudgeCadence(t *testing.T) {
 		{64_999, 5_000, false},
 		{65_000, 5_000, true},
 	} {
-		if got := nudges.offer(owner, 100_000, step.tokens, step.pending); got != step.want {
+		if got := nudges.offer(owner, 100_000, step.tokens, step.pending, false); got != step.want {
 			t.Fatalf("tokens=%d pending=%d: nudge=%v, want %v", step.tokens, step.pending, got, step.want)
 		}
 	}
@@ -392,6 +417,58 @@ func TestLeadingDeveloperInstructionChangePreservesFoldAnchors(t *testing.T) {
 		}
 		if !bytes.Contains(projected, []byte(saved)) || bytes.Contains(projected, []byte(oldBody)) {
 			t.Fatalf("%s: expected committed summary to remain projected, got %s", tc.name, projected)
+		}
+	}
+}
+
+func TestBranchNoteMovesWithoutInvalidatingHistory(t *testing.T) {
+	store := triggerStore(t)
+	ctx := context.Background()
+	const session = "moving-note"
+	const summary = "The confirmed findings are preserved here for the next investigation."
+	const tool = `{"type":"function","name":"foldport_submit_summary","description":"Foldport history"}`
+	const start = `{"role":"user","content":"start"}`
+	const question = `{"role":"user","content":"continue"}`
+	old := strings.Repeat("evidence ", 2400)
+	block := fmt.Sprintf(`{"role":"assistant","content":%q}`, old)
+	tail := fmt.Sprintf(`{"role":"user","content":%q},{"role":"assistant","content":"keep"},`+question, strings.Repeat("new ", 32000))
+	p := DefaultPolicy()
+	p.Author, p.TokenTrigger, p.KeepRecent, p.ReplayOfferNotices = "model", true, 3, true
+	p = p.WithWindow(50000, &Nudges{})
+	project := func(declaration, text string, index int) []byte {
+		t.Helper()
+		parts := []string{start, question, block, tail}
+		p.BranchNote = ""
+		if index >= 0 {
+			note := fmt.Sprintf(`{"role":"user","content":[{"type":"input_text","text":%q}]}`, "[Foldport branch notes]\n"+text)
+			p.BranchNote = fmt.Sprintf("%d:%x", index, sha256.Sum256([]byte(note)))
+			parts[index] = note + "," + parts[index]
+		}
+		body := fmt.Appendf(nil, `{"tools":[%s],"input":[%s]}`, declaration, strings.Join(parts, ","))
+		out, err := Project(ctx, store, session, 0, body, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if index >= 0 && !bytes.Contains(out, []byte(parts[index])) {
+			t.Fatal("note lost or moved in the model input")
+		}
+		return out
+	}
+	pattern := regexp.MustCompile(`o_[A-Za-z0-9_-]{11}`)
+	issued := project(tool, "first", 1)
+	id := pattern.Find(issued)
+	if id == nil || !bytes.Contains(issued, []byte("items 4–4,")) {
+		t.Fatal("expected the physical position of the offered block")
+	}
+	project("", "revised", 1)
+	project("", "next turn", 3)
+	if _, err := SubmitSummary(ctx, store, session, 0, p, string(id), "", summary); err != nil {
+		t.Fatal(err)
+	}
+	for _, index := range []int{1, 3, 0, -1} {
+		out := project(tool, "updated", index)
+		if bytes.Count(out, []byte(summary)) != 1 || bytes.Contains(out, []byte(old)) || pattern.Match(out) {
+			t.Fatalf("note at %d changed the fold or reissued its offer", index)
 		}
 	}
 }

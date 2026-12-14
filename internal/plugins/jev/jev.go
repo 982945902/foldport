@@ -21,12 +21,13 @@ import (
 
 var Plugin = pluginrt.Plugin{
 	ID: "jev", API: pluginrt.APIVersion,
-	Requires: []string{scoped.Service, "archive.retrieve", "tools.mcp"}, Optional: []string{toolresult.TrimService}, Provides: []string{"jev.native"}, Setup: setup,
+	Requires: []string{scoped.Service, "archive.retrieve", "tools.mcp"}, Optional: []string{toolresult.TrimService, adaptiveService}, Provides: []string{"jev.native"}, Setup: setup,
 }
 
 type policy struct {
-	archive *scoped.Archive
-	policy  firstview.Policy
+	archive  *scoped.Archive
+	policy   firstview.Policy
+	adaptive bool
 }
 
 func setup(h pluginrt.Host, raw json.RawMessage) error {
@@ -52,7 +53,7 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 			return err
 		}
 	}
-	j := policy{archive: a, policy: p}
+	j := policy{archive: a, policy: p, adaptive: h.Service(adaptiveService) != nil}
 	if err := h.Provide("jev.native", true); err != nil {
 		return err
 	}
@@ -152,6 +153,9 @@ func (j policy) prepare(ctx context.Context, c *pluginrt.Call, _ json.RawMessage
 	f.OnDone(leave)
 	policy := j.policy
 	policy.Memory = f.Memory
+	if j.adaptive && adaptiveOwner(c) {
+		policy.Feedback = new(firstview.RetrievalFeedback)
+	}
 	views, prepareErr := firstview.Prepare(ctx, store, c.Session, j.archive.TTL, f.Original, policy, host.OptedIn(c.Header))
 	d.Armed = views.Armed()
 	f.Recover = func(ctx context.Context, cause error) bool {
@@ -179,6 +183,9 @@ func (j policy) prepare(ctx context.Context, c *pluginrt.Call, _ json.RawMessage
 	}
 	f.PreserveTools = d.Armed
 	f.ToolSavings = views.ToolSavings
+	if d.Armed && policy.Feedback != nil {
+		applyFeedback(f, policy.Feedback)
+	}
 	if !d.Armed {
 		f.Header.Set("X-Foldport-Jev", "bypass")
 	}

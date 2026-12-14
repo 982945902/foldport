@@ -87,7 +87,7 @@ func projectModelTurn(ctx context.Context, store *archive.Store, session string,
 			}
 		}
 	}
-	units, err := foldOffers(ctx, session, body, items, safeGroups(items, eligibility), p.QuietReceipts)
+	units, err := foldOffers(ctx, session, body, items, safeGroups(items, eligibility), p)
 	if err != nil {
 		return body, false, err
 	}

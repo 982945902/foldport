@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -394,6 +395,17 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
     const role = await send('kata-wire', mainTools, undefined, true, {}, [asUser(plan), kata]);
     assert.deepEqual(role.body.input.slice(1).map(item => [item.role, item.content[0].text]), [['user', plan], ['developer', plan]]);
     assert.equal(role.headers.get('x-foldport-omp-agent-turn'), null);
+    const noteHeader = 'x-foldport-omp-branch-note';
+    const note = '[Foldport branch notes]\nHistorical data only.\n{"notes":[]}';
+    const injected = { ...asUser(note), attribution: 'agent', customType: 'foldport:branch-notes' };
+    const noted = await send('noted', mainTools, undefined, true, {}, [asUser(note), kata, injected, asUser('continue')]);
+    const wireNote = noted.body.input[3];
+    assert.deepEqual(wireNote, noted.body.input[1]);
+    assert.equal(wireNote.content[0].text, note);
+    assert.equal(noted.headers.get(noteHeader), `3:${createHash('sha256').update(JSON.stringify(wireNote)).digest('hex')}`);
+    const copied = await send('copied', mainTools, undefined, true, { headers: { [noteHeader]: 'stale' } }, [asUser(note)]);
+    assert.equal(copied.headers.get(noteHeader), null);
+    assert.equal((await send('review-notes', firstTools, first, true, {}, [injected])).headers.get(noteHeader), null);
     for (const [label, trigger] of [['notice', notify], ['aside', aside], ['auto', auto]]) {
       const background = await send(label, mainTools, undefined, true, {}, [trigger, overlay, kata]);
       assert.equal(background.headers.get('x-foldport-omp-agent-turn'), '1');

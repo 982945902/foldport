@@ -2,6 +2,7 @@ package gateway_test
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -29,6 +30,9 @@ func TestOMPSummarySubmissionReplay(t *testing.T) {
 	old := fmt.Sprintf(`{"type":"message","role":"assistant","content":[{"type":"output_text","text":%q,"annotations":[]}],"status":"completed"}`, original)
 	offer := regexp.MustCompile(`(o_[A-Za-z0-9_-]{11}) \(items `)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Foldport-Omp-Branch-Note") != "" {
+			t.Error("internal branch-note identity leaked upstream")
+		}
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -62,11 +66,22 @@ func TestOMPSummarySubmissionReplay(t *testing.T) {
 		}
 		return srv
 	}
+	var noteProof string
 	request := func(srv *gateway.Server, path, body string) []byte {
 		t.Helper()
 		r := httptest.NewRequest(http.MethodPost, "http://localhost"+path, strings.NewReader(body))
 		r.Header.Set("X-Foldport-Session", owner)
 		r.Header.Set("Content-Type", "application/json")
+		if noteProof != "" {
+			r.Header.Set("X-Bili-Plugin", "omp")
+			r.Header.Set("X-Bili-Plugin-Conversation", owner)
+			r.Header.Set("X-Bili-Host-Recovery-Owner", "omp")
+			r.Header.Set("X-Foldport-Request-Kind", "main")
+			r.Header.Set("X-Foldport-Omp-Tip", "tip")
+			r.Header.Set("X-Foldport-Omp-Lineage", "root")
+			r.Header.Set("X-Foldport-Omp-Memory", "v1 note-a constraint")
+			r.Header.Set("X-Foldport-Omp-Branch-Note", noteProof)
+		}
 		w := httptest.NewRecorder()
 		srv.ServeHTTP(w, r)
 		if w.Code != http.StatusOK {
@@ -117,5 +132,17 @@ func TestOMPSummarySubmissionReplay(t *testing.T) {
 	srv = open()
 	if after := request(srv, "/v1/responses", resend); !bytes.Equal(before, after) {
 		t.Fatal("the complete projected request changed after reopening the same state")
+	}
+	const note = `{"role":"user","content":[{"type":"input_text","text":"[Foldport branch notes]\nchanged goal"}]}`
+	noteProof = fmt.Sprintf("0:%x", sha256.Sum256([]byte(note)))
+	marked := strings.Replace(resend, start, note+","+start, 1)
+	native := strings.Replace(marked, `{`, `{"biliJevHostSession":"`+owner+`",`, 1)
+	if got := request(srv, "/v1/responses", native); !bytes.Equal(got, bytes.Replace(before, []byte(start), []byte(note+","+start), 1)) {
+		t.Fatalf("changed note disturbed the replay or receipt: %.360s", got)
+	}
+	for _, input := range []string{marked, strings.Replace(native, "changed goal", "user copy", 1), strings.Replace(native, "Investigate", "Fork", 1)} {
+		if got := request(srv, "/v1/responses", input); !bytes.Contains(got, []byte(`"id":"resp_offer"`)) {
+			t.Fatalf("unverified note or changed user history borrowed a summary: %.300s", got)
+		}
 	}
 }

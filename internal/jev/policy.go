@@ -21,6 +21,7 @@ type Policy struct {
 	CompactJSONHistory   bool               `json:"compact_json_history,omitempty"`
 	TrimScripts          bool               `json:"-"` // enable script previews independently of an output model
 	Memory               *ompwire.Memory    `json:"-"`
+	Feedback             *RetrievalFeedback `json:"-"` // optional, request-local output
 	Judge                provider.Model     `json:"-"`
 	Trim                 toolresult.Trimmer `json:"-"`
 }

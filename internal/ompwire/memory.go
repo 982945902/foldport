@@ -8,6 +8,7 @@ import (
 )
 
 const MemoryHeader = "X-Foldport-Omp-Memory"
+const BranchNoteHeader = "X-Foldport-Omp-Branch-Note"
 const BranchNotesHeader = "[Foldport branch notes]\n"
 
 // Only categories and exact archive identities cross the transport boundary.

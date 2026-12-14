@@ -32,8 +32,10 @@ type Policy struct {
 	ReplayOfferNotices  bool                      `json:"replay_offer_notices,omitempty"`
 	BatchApplySubmitted bool                      `json:"batch_apply_submitted,omitempty"`
 	QuietReceipts       bool                      `json:"-"` // enabled by the optional quiet_history plugin
+	EarlyOffers         bool                      `json:"-"` // opt-in adaptive_history decision for this request
 	ToolSavings         map[int]int               `json:"-"` // original input positions reserved by a later tool projection
 	Memory              *ompwire.Memory           `json:"-"`
+	BranchNote          string                    `json:"-"` // native input index and digest of one transient note
 	Learning            *ompwire.Learning         `json:"-"`
 	MemoryItems         map[int]ompwire.NoteKinds `json:"-"`
 	window              int

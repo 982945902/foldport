@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"foldport/internal/archive"
+	"foldport/internal/ompwire"
 	"foldport/internal/promptstats"
 	"foldport/internal/textunit"
 	"foldport/internal/toolresult"
@@ -179,7 +181,35 @@ func leadingInstructions(items []item) int {
 	return base
 }
 
-func foldAnchors(ctx context.Context, session string, body []byte, items []item, base int) func(int) (string, error) {
+// Only a native, request-bound note may be omitted. All other items, including
+// user copies of the note, retain their original bytes in the rolling digest.
+func (p Policy) anchorLayout(body []byte, items []item) (base, skip int) {
+	base = leadingInstructions(items)
+	index, digest, ok := strings.Cut(p.BranchNote, ":")
+	if !ok || len(digest) != sha256.Size*2 {
+		return base, -1
+	}
+	i, err := strconv.Atoi(index)
+	if err != nil || i < base || i >= len(items) || !items[i].user {
+		return base, -1
+	}
+	raw := body[items[i].start:items[i].end]
+	sum := sha256.Sum256(raw)
+	if hex.EncodeToString(sum[:]) != digest {
+		return base, -1
+	}
+	var note struct{ Content []struct{ Type, Text string } }
+	if json.Unmarshal(raw, &note) != nil || len(note.Content) != 1 || note.Content[0].Type != "input_text" ||
+		!strings.HasPrefix(note.Content[0].Text, ompwire.BranchNotesHeader) {
+		return base, -1
+	}
+	if i == base {
+		return i + 1 + leadingInstructions(items[i+1:]), -1
+	}
+	return base, i
+}
+
+func foldAnchors(ctx context.Context, session string, body []byte, items []item, base, skip int) func(int) (string, error) {
 	h := sha256.New()
 	fmt.Fprintf(h, "%d:%s:", len(session), session)
 	last := 0
@@ -195,17 +225,26 @@ func foldAnchors(ctx context.Context, session string, body []byte, items []item,
 			return "", nil
 		}
 		end := items[past-1].end
+		position := past - base
+		if skip >= 0 && past > skip {
+			position--
+			if last < items[skip].end {
+				// Omit the note and its preceding comma, keeping the next separator.
+				h.Write(body[last:items[skip-1].end])
+				last = items[skip].end
+			}
+		}
 		if end > last {
 			h.Write(body[last:end])
 			last = end
 		}
-		return fmt.Sprintf("m%05d_%s", past-base, hex.EncodeToString(h.Sum(digest[:0])[:12])), nil
+		return fmt.Sprintf("m%05d_%s", position, hex.EncodeToString(h.Sum(digest[:0])[:12])), nil
 	}
 }
 
 func grantProof(ctx context.Context, session string, body []byte, items []item, p Policy) archive.FoldOfferProof {
 	var anchor func(int) (string, error)
-	var base, limit int
+	var base, skip, limit int
 	initialized := false
 	return func(past int) (string, error) {
 		if !initialized {
@@ -222,25 +261,33 @@ func grantProof(ctx context.Context, session string, body []byte, items []item, 
 					}
 				}
 			}
-			base = leadingInstructions(items)
-			limit = len(items) - base - p.KeepRecent
-			if limit > 0 {
-				anchor = foldAnchors(ctx, session, body, items, base)
+			base, skip = p.anchorLayout(body, items)
+			limit = len(items) - p.KeepRecent
+			if limit > base {
+				anchor = foldAnchors(ctx, session, body, items, base, skip)
 			}
 		}
-		if past <= 0 || past > limit {
+		// Grant IDs use history positions. Eligibility and rendering use wire positions.
+		if past <= 0 || past > limit-base {
 			return "", nil
 		}
-		return anchor(base + past)
+		past += base
+		if skip >= 0 && past > skip {
+			past++
+		}
+		if past > limit {
+			return "", nil
+		}
+		return anchor(past)
 	}
 }
 
-func foldOffers(ctx context.Context, session string, body []byte, items []item, groups []block, quiet bool) ([]archive.FoldOffer, error) {
+func foldOffers(ctx context.Context, session string, body []byte, items []item, groups []block, p Policy) ([]archive.FoldOffer, error) {
 	if len(groups) == 0 {
 		return nil, ctx.Err()
 	}
-	// The rolling digest authenticates the wire prefix, including the endpoint.
-	anchor := foldAnchors(ctx, session, body, items, leadingInstructions(items))
+	base, skip := p.anchorLayout(body, items)
+	anchor := foldAnchors(ctx, session, body, items, base, skip)
 	offers := make([]archive.FoldOffer, len(groups))
 	for i, g := range groups {
 		start, err := anchor(g.first + 1)
@@ -259,7 +306,7 @@ func foldOffers(ctx context.Context, session string, body []byte, items []item, 
 			Separator: body[items[g.first-1].end:items[g.first].start],
 			Body:      body[items[g.first].start:items[g.past-1].end],
 		}
-		if !quiet {
+		if !p.QuietReceipts {
 			continue
 		}
 		// Recovery pairs remain literal even in a parallel group. Ordinary
@@ -274,7 +321,7 @@ func foldOffers(ctx context.Context, session string, body []byte, items []item, 
 			}
 		}
 	}
-	if !quiet {
+	if !p.QuietReceipts {
 		return offers, nil
 	}
 	// Adjacent small groups can be combined into a single smaller summary.
@@ -334,7 +381,7 @@ func projectAuthored(ctx context.Context, store *archive.Store, session string, 
 		if err != nil {
 			return nil, err
 		}
-		groups, err = foldOffers(ctx, session, body, items, safeGroups(items, p), p.QuietReceipts)
+		groups, err = foldOffers(ctx, session, body, items, safeGroups(items, p), p)
 		if err != nil {
 			return nil, err
 		}

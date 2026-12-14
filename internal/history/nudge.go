@@ -38,7 +38,7 @@ func (t *modelTurn) offer(ctx context.Context, p Policy, offered *bool, s *Summa
 			prior.available = replay.remaining(t)
 			started = s.schedule(ctx, &prior, p, tokens, summaryReady{})
 		}
-		if !started && !(structured && replay.full) && p.nudges.offer(t.owner, p.window, tokens, pending) {
+		if !started && !(structured && replay.full) && p.nudges.offer(t.owner, p.window, tokens, pending, p.EarlyOffers) {
 			_, offers, err := syncAuthoredOffers(ctx, store, session, ttl, available, true, 0, structured, proof, p)
 			if err != nil {
 				return nil, false, err

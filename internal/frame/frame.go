@@ -24,6 +24,7 @@ type Frame struct {
 	MemoryItems       map[int]ompwire.NoteKinds // exact matches against captured original input, before projection
 	ToolSavings       map[int]int               // original input index -> planned token reduction, zero reserves a conditional view
 	PreserveTools     bool
+	EarlyOffers       bool // validated retrieval evidence on this input branch
 	HistoryOffers     bool // the projection appended a structured history offer
 	StableHistoryTool bool // keep the structured declaration across offer transitions
 	Header            http.Header

@@ -215,6 +215,9 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 		return Views{}, err
 	}
 	v := Views{armed: armed && r.ready, tool: policy.ToolName}
+	if v.armed && policy.Feedback != nil {
+		*policy.Feedback = r.retrievalFeedback(ctx, store, session)
+	}
 	if r.continuation || len(r.results) == 0 {
 		return v, nil
 	}
