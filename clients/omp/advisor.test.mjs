@@ -48,6 +48,75 @@ function completedResponse() {
   });
 }
 
+test('provider advertises configuration updates only for exact opted-in non-pro reasoning models', () => {
+  const client = extension();
+  const id = 'group/6.3-astra';
+  const compat = { supportsStore: false, supportsConfigurationUpdate: false };
+  const models = [
+    { id, reasoning: true, compat },
+    { id: `${id}-other`, reasoning: true, compat },
+    { id: 'group/pro', reasoning: true, reasoningMode: 'pro' },
+    { id: 'group/plain', reasoning: false },
+  ];
+  registerFoldport(client.pi, { models, modelRoutes: {
+    configuration_update: [id, 'group/pro', 'group/plain'],
+  } });
+  assert.deepEqual(client.wire.models, [
+    { id, reasoning: true, compat: { supportsStore: false, supportsConfigurationUpdate: true } },
+    ...models.slice(1),
+  ]);
+  assert.equal(models[0].compat, compat);
+  assert.equal(compat.supportsConfigurationUpdate, false);
+});
+
+test('an explicit alias preserves the Responses effort prefix and replays previous transitions', async () => {
+  const id = 'group/6.3-astra';
+  assert.throws(() => registerFoldport(extension().pi, { modelRoutes: { configuration_update: true } }), /configuration_update/);
+  const seen = [];
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
+    seen.push(await request.json());
+    return completedResponse();
+  } });
+  try {
+    for (const variant of ['unlisted', 'registered', 'normalized', 'pro']) {
+      seen.length = 0;
+      const enabled = variant === 'registered' || variant === 'normalized';
+      const client = extension();
+      const spec = { id, name: 'Effort fixture', reasoning: true, input: ['text'], contextWindow: 128000, maxTokens: 4096,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+      if (variant === 'pro') spec.reasoningMode = 'pro';
+      registerFoldport(client.pi, { baseUrl: `http://127.0.0.1:${server.port}/v1`, models: [spec],
+        modelRoutes: { configuration_update: [variant === 'unlisted' ? `${id}-other` : id] } });
+      const { wire } = client;
+      const model = { ...wire.models[0], provider: wire.name, api: wire.api, baseUrl: wire.baseUrl,
+        compatConfig: { supportsConfigurationUpdate: false }, thinking: { mode: 'effort', efforts: ['medium', 'high'] } };
+      if (variant === 'normalized' || variant === 'pro') {
+        // OMP moves explicit compatibility into compatConfig and drops reasoningMode.
+        model.compatConfig = model.compat;
+        delete model.compat;
+        delete model.reasoningMode;
+      }
+      const providerSessionState = new Map();
+      const messages = [];
+      for (const reasoning of ['high', 'medium', 'high']) {
+        messages.push({ role: 'user', content: `question ${messages.length}`, timestamp: 0 });
+        const stream = await wire.streamSimple(model, { messages }, { apiKey: wire.apiKey, reasoning,
+          sessionId: 'effort-fixture', providerSessionState, transformContext: m => m });
+        const result = await stream.result();
+        assert.equal(result.stopReason, 'stop', result.errorMessage);
+        messages.push(result);
+      }
+      assert.deepEqual(seen.map(body => body.reasoning.effort), enabled ? ['high', 'high', 'high'] : ['high', 'medium', 'high']);
+      const updates = seen.map(body => body.input.filter(item => item.type === 'configuration_update').map(item => item.reasoning.effort));
+      assert.deepEqual(updates, enabled ? [[], ['medium'], ['medium', 'high']] : [[], [], []]);
+      for (let i = 1; i < seen.length; i++) {
+        assert.deepEqual(seen[i].input.slice(0, seen[i - 1].input.length), seen[i - 1].input);
+      }
+      assert.ok(seen.every(body => !body.prompt_cache_key));
+    }
+  } finally { server.stop(true); }
+});
+
 test('MCP catalogs stay callable through a session-scoped read-only schema lookup', async () => {
   const client = extension();
   const { pi, registered, events } = client;
@@ -139,6 +208,7 @@ test('live models replace the picker without rerouting the active session, and s
   try {
     const options = { base_url: `http://127.0.0.1:${server.port}/v1`, profile: 'custom', models_file: 'models.json',
       model_routes: { providers: ['magpie'], aliases: { legacy: first.id },
+        configuration_update: [first.id],
         context_windows: { [first.id]: 872000, 'group/fresh': 400000 } } };
     assert.throws(() => registerFoldport(extension().pi, { modelRoutes: { context_windows: { bad: -1 } } }), /context_windows/);
     assert.throws(() => registerFoldport(extension().pi, { autoMemory: 'false' }), /auto_memory/);
@@ -166,13 +236,16 @@ test('live models replace the picker without rerouting the active session, and s
     assert.deepEqual(routes, [first.id]);
     const active = ctx.model;
     assert.equal(active.contextWindow, 872000);
+    assert.equal(active.compat.supportsConfigurationUpdate, true);
     assert.equal(active.maxTokens, 128000);
     assert.deepEqual(active.cost, { input: 8, output: 40, cacheRead: 0.5, cacheWrite: 10 });
     assert.deepEqual(active.input, ['text', 'image']);
     assert.deepEqual(active.thinking.efforts, ['low', 'high']);
     const original = client.wire;
     const saved = await readFile(cache, 'utf8');
-    assert.equal(JSON.parse(saved)[0].contextWindow, 272000);
+    const [cached] = JSON.parse(saved);
+    assert.equal(cached.contextWindow, 272000);
+    assert.equal(cached.compat?.supportsConfigurationUpdate, undefined);
     for (result of [result, { data: [] }, { data: [first, first] }, { data: [null] }, { data: [second], has_more: true }, null]) {
       await tick();
       assert.equal(client.wire, original);

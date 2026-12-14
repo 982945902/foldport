@@ -298,6 +298,11 @@ export function registerFoldport(pi, {
   let modelIds = new Set(models.map(model => model.id));
   if (modelIds.size !== models.length) throw new Error('Duplicate Foldport model ID');
   if (!modelRoutes || typeof modelRoutes !== 'object' || Array.isArray(modelRoutes)) throw new Error('model_routes must be an object');
+  const updateModels = modelRoutes.configuration_update ?? [];
+  if (!Array.isArray(updateModels) || updateModels.some(id => typeof id !== 'string' || !id.trim())) {
+    throw new Error('model_routes.configuration_update must list exact Foldport model IDs');
+  }
+  const usesConfigurationUpdate = model => updateModels.includes(model.id) && model.reasoning === true && model.reasoningMode !== 'pro';
   const { providers: routeProviders = [], aliases = {}, context_windows: windows } = modelRoutes;
   if (windows !== undefined && (!windows || typeof windows !== 'object' || Array.isArray(windows) ||
       Object.entries(windows).some(([id, size]) => !id || !Number.isSafeInteger(size) || size <= 0))) {
@@ -539,7 +544,11 @@ export function registerFoldport(pi, {
       if (model.provider !== provider || model.api !== api || model.baseUrl !== baseUrl) {
         throw new Error('Foldport provider endpoint mismatch');
       }
-      const wireModel = buildModel({ ...model, api: 'openai-responses', compat: model.compatConfig });
+      // OMP custom model overlays retain compatConfig but can drop reasoningMode.
+      // Never infer opt-in from the normalized ID alone. The SDK owns effort replay.
+      const compat = model.compat?.supportsConfigurationUpdate === true && usesConfigurationUpdate(model)
+        ? { ...model.compatConfig, supportsConfigurationUpdate: true } : model.compatConfig;
+      const wireModel = buildModel({ ...model, api: 'openai-responses', compat });
       const childIdentity = options.parentSessionId && options.sessionId && options.sessionId !== options.parentSessionId;
       const ephemeral = childIdentity && options.sessionId.startsWith(`${options.parentSessionId}:side:`);
       // Ordinary agent turns, including subagents, carry the transform hook.
@@ -830,10 +839,17 @@ export function registerFoldport(pi, {
   pi.on('before_agent_start', selectTools);
   pi.on('turn_start', selectTools);
 
-  // Keep the shared discovery cache independent of local window settings.
+  // Keep local route overrides out of the shared discovery cache.
   function registerModels(rows) {
-    const models = windows ? rows.map(row => Object.hasOwn(windows, row.id)
-      ? { ...row, contextWindow: windows[row.id] } : row) : rows;
+    const models = windows || updateModels.length ? rows.map(row => {
+      const overrideWindow = windows && Object.hasOwn(windows, row.id);
+      const update = usesConfigurationUpdate(row);
+      if (!overrideWindow && !update) return row;
+      const spec = { ...row };
+      if (overrideWindow) spec.contextWindow = windows[row.id];
+      if (update) spec.compat = { ...row.compat, supportsConfigurationUpdate: true };
+      return spec;
+    }) : rows;
     return pi.registerProvider(provider, { ...providerConfig, models });
   }
   if (!dynamic) return registerModels(models);
