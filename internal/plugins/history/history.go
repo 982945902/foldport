@@ -27,6 +27,10 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 	cfg := struct {
 		folds.Policy
 		Summarizer *folds.SummarizerConfig `json:"summarizer,omitempty"`
+		Snapshot   *struct {
+			Journal     string `json:"journal"`
+			SessionsDir string `json:"sessions_dir"`
+		} `json:"omp_snapshot,omitempty"`
 	}{Policy: folds.DefaultPolicy()}
 	if err := pluginrt.Decode(raw, &cfg); err != nil {
 		return err
@@ -35,6 +39,15 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 	p.QuietReceipts = h.Service(toolresult.QuietService) != nil
 	if err := p.Validate(); err != nil {
 		return err
+	}
+	var snapshots ompwire.RecentSessions[folds.BranchSnapshot]
+	if cfg.Snapshot != nil {
+		if (cfg.Snapshot.Journal == "") == (cfg.Snapshot.SessionsDir == "") {
+			return errors.New("omp_snapshot requires exactly one of journal or sessions_dir")
+		}
+		if !p.TokenTrigger || p.BatchApplySubmitted || p.Author != "model" {
+			return errors.New("omp_snapshot requires token_trigger and immediate submission")
+		}
 	}
 	a, err := scoped.Resolve(h)
 	if err != nil {
@@ -87,6 +100,13 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 			}
 			if p.Author == "model" {
 				branch, valid := ompwire.HandoffBranch(c.Header, c.Session)
+				if cfg.Snapshot != nil && valid && original && branch.Lineage != "" && ompwire.From(c).OptedIn(c.Header) &&
+					ompwire.MainRequest(c.Header) && ompwire.From(c).Owns(c.Header, c.Session) {
+					snapshot := snapshots.Get(c.Group, c.Session)
+					policy = policy.WithBranchSnapshot(snapshot, branch)
+					policy.SnapshotJournal = cfg.Snapshot.Journal
+					policy.SnapshotDir = cfg.Snapshot.SessionsDir
+				}
 				if valid && branch.Lineage != "" && original && f.Memory != nil {
 					if values := c.Header.Values(ompwire.BranchNoteHeader); len(values) == 1 {
 						policy.BranchNote = values[0]

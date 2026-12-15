@@ -35,6 +35,8 @@ type Completion struct {
 	usage                         providerUsage
 	jsonSuccessful                bool
 	onSuccess                     func()
+	// OnResponseID is opt-in; ordinary calls never decode provider IDs.
+	OnResponseID func(string)
 }
 
 type streamEvent uint8
@@ -200,26 +202,37 @@ func (c *Completion) readUsage() {
 	if c.stream {
 		var event struct {
 			Response struct {
-				Usage providerUsage `json:"usage"`
+				ID    json.RawMessage `json:"id"`
+				Usage providerUsage   `json:"usage"`
 			} `json:"response"`
 		}
 		if json.Unmarshal(c.capture, &event) == nil {
 			c.usage = event.Response.Usage
+			c.identify(event.Response.ID)
 		}
 		return
 	}
 	var response struct {
+		ID     json.RawMessage `json:"id"`
 		Status json.RawMessage `json:"status"`
 		Error  json.RawMessage `json:"error"`
 		Usage  providerUsage   `json:"usage"`
 	}
 	if json.Unmarshal(c.capture, &response) == nil {
 		c.usage = response.Usage
+		c.identify(response.ID)
 		var status string
 		statusOK := len(response.Status) == 0 || json.Unmarshal(response.Status, &status) == nil
 		noError := len(response.Error) == 0 || bytes.Equal(response.Error, []byte("null"))
 		c.jsonSuccessful = statusOK && noError && (status == "" || status == "completed") &&
 			bytes.HasPrefix(bytes.TrimSpace(c.capture), []byte{'{'})
+	}
+}
+
+func (c *Completion) identify(raw json.RawMessage) {
+	var id string
+	if c.OnResponseID != nil && len(raw) != 0 && json.Unmarshal(raw, &id) == nil {
+		c.OnResponseID(id)
 	}
 }
 

@@ -1,0 +1,444 @@
+package history
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"foldport/internal/archive"
+	"foldport/internal/ompwire"
+)
+
+// BranchSnapshot belongs to one profile generation. The path comes only from
+// local configuration. Never take a filename or replacement from a prompt.
+type BranchSnapshot struct {
+	Journal    string
+	retryAfter time.Time
+
+	mu         sync.Mutex
+	file       os.FileInfo
+	session    string
+	offset     int64
+	entries    map[string]journalNode
+	branch     ompwire.Branch
+	placements map[string]snapshotSpan
+}
+
+type journalNode struct {
+	parent   string
+	boundary bool
+	call     string
+	source   [32]byte
+	ops      []shakeOp
+}
+
+type shakeOp struct {
+	Kind, Level, EntryID, ToolCallID, Replacement string
+}
+
+type snapshotSpan struct {
+	start, end, ref        string
+	length, offset, shaken int
+	prefix, content        [32]byte
+}
+
+func (p Policy) WithBranchSnapshot(s *BranchSnapshot, branch ompwire.Branch) Policy {
+	p.snapshot, p.branch = s, branch
+	return p
+}
+
+// Only discover native top-level journals under configured project folders.
+// A missing, duplicated or symlinked filename cannot establish ownership.
+func sessionJournal(dir, session string) string {
+	if !ompwire.ValidEntryID(session) {
+		return ""
+	}
+	projects, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	var path string
+	suffix := "_" + session + ".jsonl"
+	for _, project := range projects {
+		if !project.IsDir() {
+			continue
+		}
+		dirname := filepath.Join(dir, project.Name())
+		files, err := os.ReadDir(dirname)
+		if err != nil {
+			return ""
+		}
+		for _, f := range files {
+			if !strings.HasSuffix(f.Name(), suffix) {
+				continue
+			}
+			if path != "" || !f.Type().IsRegular() {
+				return ""
+			}
+			path = filepath.Join(dirname, f.Name())
+		}
+	}
+	return path
+}
+
+// Only index the current compact epoch. Read appended records once, including
+// custom entries between a tool result and the tip. Never cache tool text.
+func (s *BranchSnapshot) Open() error {
+	f, err := os.Open(s.Journal)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	s.offset, s.session, s.placements, s.branch = 0, "", nil, ompwire.Branch{}
+	s.file, err = f.Stat()
+	if err != nil {
+		return err
+	}
+	if !s.file.Mode().IsRegular() {
+		return errors.New("omp_snapshot requires a regular journal")
+	}
+	r := bufio.NewReader(f)
+	for i := 0; i < 2; i++ {
+		line, err := r.ReadBytes('\n')
+		if err != nil {
+			return err
+		}
+		s.offset += int64(len(line))
+		var header struct{ Type, ID string }
+		if err := json.Unmarshal(line, &header); err != nil {
+			return err
+		}
+		if header.Type == "session" && header.ID != "" {
+			s.session = header.ID
+			break
+		}
+		if header.Type != "title" {
+			break
+		}
+	}
+	if s.session == "" {
+		return errors.New("missing OMP session header")
+	}
+	// Find the last native boundary without decoding cold epochs.
+	buf := make([]byte, 256<<10)
+	for end := s.file.Size(); end > s.offset; {
+		start := max(s.offset, end-int64(len(buf)))
+		chunk := buf[:end-start]
+		if _, err := f.ReadAt(chunk, start); err != nil {
+			return err
+		}
+		i := max(bytes.LastIndex(chunk, []byte("\n{\"type\":\"compaction\"")), bytes.LastIndex(chunk, []byte("\n{\"type\":\"reset_boundary\"")))
+		if i >= 0 {
+			s.offset = start + int64(i) + 1
+			break
+		}
+		if start == s.offset {
+			break
+		}
+		end = start + 32
+	}
+	s.entries = make(map[string]journalNode)
+	return s.read(f)
+}
+
+func (s *BranchSnapshot) read(f *os.File) error {
+	if _, err := f.Seek(s.offset, 0); err != nil {
+		return err
+	}
+	r := bufio.NewReaderSize(f, 64<<10)
+	for {
+		line, err := r.ReadSlice('\n')
+		if err == bufio.ErrBufferFull {
+			first := bytes.Clone(line)
+			line, err = r.ReadBytes('\n')
+			line = append(first, line...)
+		}
+		if err == io.EOF {
+			return nil
+		} // Retry an incomplete last record after the next append.
+		if err != nil {
+			return err
+		}
+		var e struct {
+			Type, ID, ParentID, CustomType string
+			Message                        struct {
+				Role, ToolCallID string
+				Content          json.RawMessage
+			}
+			Data json.RawMessage
+		}
+		if err := json.Unmarshal(line, &e); err != nil {
+			return err
+		}
+		if e.ID == "" {
+			return errors.New("missing OMP entry ID")
+		}
+		if _, exists := s.entries[e.ID]; exists {
+			return errors.New("ambiguous OMP entry ID")
+		}
+		n := journalNode{parent: e.ParentID, boundary: e.Type == "compaction" || e.Type == "reset_boundary"}
+		if n.boundary {
+			clear(s.entries)
+			s.placements = nil
+		}
+		if e.Type == "message" && e.Message.Role == "toolResult" {
+			var parts []struct{ Type, Text string }
+			if json.Unmarshal(e.Message.Content, &parts) == nil && len(parts) == 1 && parts[0].Type == "text" {
+				n.call = e.Message.ToolCallID
+				n.source = sha256.Sum256([]byte(parts[0].Text))
+			}
+		}
+		if e.Type == "custom" && e.CustomType == "shake-delta-v1" {
+			var data struct{ Ops []shakeOp }
+			if err := json.Unmarshal(e.Data, &data); err != nil {
+				return err
+			}
+			for _, op := range data.Ops {
+				if op.Kind == "toolResult" && op.Level == "elide" && op.Replacement != "" && op.ToolCallID != "" {
+					n.ops = append(n.ops, op)
+				}
+			}
+		}
+		s.entries[e.ID] = n
+		s.offset += int64(len(line))
+	}
+}
+
+type resultProof struct {
+	entry                 string
+	original, replacement [32]byte
+}
+
+// Walk parents, not file order. A sibling's delta never attests a rewrite.
+func (s *BranchSnapshot) proofs(b ompwire.Branch) (map[string]resultProof, bool) {
+	info, err := os.Stat(s.Journal)
+	if err != nil || !os.SameFile(info, s.file) || info.Size() < s.offset ||
+		info.Size() == s.offset && !info.ModTime().Equal(s.file.ModTime()) {
+		s.file, s.entries, s.placements = nil, nil, nil
+		return nil, false
+	}
+	if info.Size() > s.offset {
+		f, err := os.Open(s.Journal)
+		if err != nil {
+			return nil, false
+		}
+		defer f.Close()
+		opened, err := f.Stat()
+		if err != nil || !os.SameFile(opened, s.file) || s.read(f) != nil {
+			s.file, s.entries, s.placements = nil, nil, nil
+			s.retryAfter = time.Now().Add(time.Minute)
+			return nil, false
+		}
+		s.file = opened
+	}
+	seen := make(map[string]bool)
+	ops := make(map[string]shakeOp)
+	proofs := make(map[string]resultProof)
+	boundary := ""
+	for id := b.Tip; id != ""; {
+		n, ok := s.entries[id]
+		if !ok || seen[id] {
+			return nil, false
+		}
+		seen[id] = true
+		if n.boundary {
+			boundary = id
+			break
+		}
+		for _, op := range n.ops {
+			if _, exists := ops[op.EntryID]; !exists {
+				ops[op.EntryID] = op
+			}
+		}
+		if n.call != "" {
+			call, _, _ := strings.Cut(n.call, "|")
+			proof := resultProof{entry: id, original: n.source}
+			if op, ok := ops[id]; ok && op.ToolCallID == n.call {
+				proof.replacement = sha256.Sum256([]byte(op.Replacement))
+			}
+			if _, exists := proofs[call]; exists {
+				proof = resultProof{}
+			}
+			proofs[call] = proof
+		}
+		id = n.parent
+	}
+	if boundary != b.Boundary {
+		return nil, false
+	}
+	if b.Lineage != s.branch.Lineage || !seen[s.branch.Tip] {
+		s.placements = nil
+	}
+	s.branch = b
+	return proofs, true
+}
+
+// Accept exactly the native serializer's text result, including its call ID.
+// An altered status, additional fields, or an invented pointer stays literal.
+func resultIdentity(raw []byte, id string, proof resultProof) ([32]byte, bool) {
+	prefix := `{"type":"function_call_output","call_id":"` + id + `","output":`
+	if proof.entry != "" && bytes.HasPrefix(raw, []byte(prefix)) && raw[len(raw)-1] == '}' {
+		var text string
+		if json.Unmarshal(raw[len(prefix):len(raw)-1], &text) == nil && raw[len(prefix)] == '"' {
+			sum := sha256.Sum256([]byte(text))
+			if sum == proof.original || sum == proof.replacement {
+				return sha256.Sum256(append([]byte(proof.entry+"\x00"+id+"\x00"), proof.original[:]...)), sum != proof.original
+			}
+		}
+	}
+	return sha256.Sum256(raw), false
+}
+
+// Capture only strict placements. Rebind a complete, contiguous span by its
+// first call, user/call prefix and every item in the span. Physical positions
+// may shift when OMP drops old thinking. Never use these aliases for grants.
+func (p Policy) replaySnapshot(ctx context.Context, store *archive.Store, session string, body []byte, items []item, units []archive.FoldOffer, strict []archive.FoldView) []archive.FoldView {
+	s := p.snapshot
+	if len(units) == 0 {
+		return strict
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(strict) == 0 && len(s.placements) == 0 {
+		return strict
+	}
+	if s.file == nil {
+		if time.Now().Before(s.retryAfter) {
+			return strict
+		}
+		s.Journal = p.SnapshotJournal
+		if p.SnapshotDir != "" {
+			s.Journal = sessionJournal(p.SnapshotDir, session)
+		}
+		if s.Journal == "" || s.Open() != nil || s.session != session {
+			s.entries, s.file = nil, nil
+			s.retryAfter = time.Now().Add(time.Minute)
+			return strict
+		}
+	}
+	if s.session != session {
+		return strict
+	}
+	proofs, ok := s.proofs(p.branch)
+	if !ok {
+		return strict
+	}
+	base, skip := p.anchorLayout(body, items)
+	prefix := sha256.New()
+	positions := make(map[string]int)
+	starts := make(map[int]int, len(units))
+	ends := make(map[int]int, len(units))
+	for i, u := range units {
+		starts[u.First] = i
+		ends[u.Past] = i
+	}
+	digests := make([][32]byte, len(items))
+	before := make(map[int][32]byte)
+	shaken := make([]int, len(items)+1)
+	for i := base; i < units[len(units)-1].Past; i++ {
+		it := items[i]
+		shaken[i+1] = shaken[i]
+		if i == skip {
+			continue
+		}
+		raw := body[it.start:it.end]
+		if it.kind == "result" {
+			var replaced bool
+			digests[i], replaced = resultIdentity(raw, it.callID, proofs[it.callID])
+			if replaced {
+				shaken[i+1]++
+			}
+		} else {
+			digests[i] = sha256.Sum256(raw)
+		}
+		if it.kind == "call" {
+			positions[it.callID] = i
+			before[i] = [32]byte(prefix.Sum(nil))
+		}
+		if it.kind != "assistant" && !bytes.HasPrefix(raw, []byte(`{"type":"reasoning",`)) {
+			prefix.Write(digests[i][:])
+		}
+	}
+	spanHash := func(first, past int) [32]byte {
+		h := sha256.New()
+		for _, d := range digests[first:past] {
+			h.Write(d[:])
+		}
+		return [32]byte(h.Sum(nil))
+	}
+	if s.placements == nil {
+		s.placements = make(map[string]snapshotSpan)
+	}
+	for _, v := range strict {
+		for i := v.First; i < v.Past; i++ {
+			if items[i].kind != "call" {
+				continue
+			}
+			key := items[i].callID
+			s.placements[key] = snapshotSpan{
+				start: units[starts[v.First]].StartRef, end: units[ends[v.Past]].EndRef, ref: v.Ref,
+				length: v.Past - v.First, prefix: before[i], content: spanHash(v.First, v.Past), offset: i - v.First, shaken: shaken[v.Past],
+			}
+			break
+		}
+	}
+	var aliases []archive.FoldOffer
+	wanted := make(map[int]snapshotSpan)
+	for key, span := range s.placements {
+		i, ok := positions[key]
+		if !ok || before[i] != span.prefix {
+			continue
+		}
+		first := i - span.offset
+		past := first + span.length
+		lo, left := starts[first]
+		hi, right := ends[past]
+		if !left || !right || lo > hi || shaken[past] <= span.shaken || units[lo].StartRef == span.start && units[hi].EndRef == span.end {
+			continue
+		}
+		if spanHash(first, past) != span.content {
+			continue
+		}
+		j, _ := slices.BinarySearchFunc(strict, first, func(v archive.FoldView, n int) int { return v.Past - 1 - n })
+		if j < len(strict) && strict[j].First < past {
+			continue
+		}
+		if aliases == nil {
+			aliases = slices.Clone(units)
+		}
+		aliases[lo].StartRef = span.start
+		aliases[hi].EndRef = span.end
+		wanted[first] = span
+	}
+	if aliases == nil {
+		return strict
+	}
+	// Recheck liveness, pending state and group continuity in the archive.
+	more, err := store.MatchHistoryFolds(ctx, session, aliases)
+	if err != nil {
+		return strict
+	}
+	old := len(strict)
+	for _, v := range more {
+		span, ok := wanted[v.First]
+		if ok && span.ref == v.Ref && span.length == v.Past-v.First && v.SubmittedAt.IsZero() {
+			strict = append(strict, v)
+		}
+	}
+	if len(strict) > old {
+		slices.SortFunc(strict, func(a, b archive.FoldView) int { return a.First - b.First })
+		slog.InfoContext(ctx, "foldport snapshot replay", "session", session, "request_id", p.offerTrace.RequestID, "reused", len(strict)-old)
+	}
+	return strict
+}

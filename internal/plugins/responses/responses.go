@@ -30,13 +30,15 @@ type handler struct {
 	contextTokens int
 	maxBodyBytes  int64
 	metrics       *promptstats.Store
+	prefix        *prefixTrace
 }
 
 func setup(h pluginrt.Host, raw json.RawMessage) error {
 	cfg := struct {
-		ContextTokens int   `json:"context_tokens"`
-		MaxBodyBytes  int64 `json:"max_body_bytes"`
-	}{131072, 64 << 20}
+		ContextTokens int    `json:"context_tokens"`
+		MaxBodyBytes  int64  `json:"max_body_bytes"`
+		PrefixSession string `json:"prefix_trace_session"`
+	}{ContextTokens: 131072, MaxBodyBytes: 64 << 20}
 	if err := pluginrt.Decode(raw, &cfg); err != nil {
 		return err
 	}
@@ -52,8 +54,15 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 	} else {
 		metrics = shared.(*promptstats.Store)
 	}
+	var prefix *prefixTrace
+	if cfg.PrefixSession != "" {
+		if cfg.PrefixSession != "*" && !ompwire.ValidEntryID(cfg.PrefixSession) {
+			return errors.New("prefix_trace_session requires an OMP session ID or *")
+		}
+		prefix = &prefixTrace{session: cfg.PrefixSession}
+	}
 	return h.Endpoint("responses", func(route pluginrt.Route) (http.Handler, error) {
-		return &handler{route, cfg.ContextTokens, cfg.MaxBodyBytes, metrics}, nil
+		return &handler{route, cfg.ContextTokens, cfg.MaxBodyBytes, metrics, prefix}, nil
 	})
 }
 
@@ -109,6 +118,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var lineage string
 	owned := !stateless && call != nil && host.Owns(r.Header, call.Session)
 	var trace *promptstats.Trace
+	var sample *prefixSample
+	if h.prefix != nil && owned && (h.prefix.session == "*" || call.Session == h.prefix.session) && ompwire.MainRequest(r.Header) && host.OptedIn(r.Header) {
+		sample = &prefixSample{before: fingerprint(body), request: call.RequestID}
+	}
 	original := body
 	if h.metrics != nil && !stateless && call != nil && call.Session != "" {
 		branch, captureFolds = ompwire.HandoffBranch(r.Header, call.Session)
@@ -200,6 +213,15 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	ctx, completion := promptstats.WithCompletion(provider.WithRelayModel(ctx, snapshot.Model), onSuccess)
+	if sample != nil {
+		sample.sent = sample.before
+		if len(original) != len(body) || len(body) != 0 && &original[0] != &body[0] {
+			sample.sent = fingerprint(body)
+		}
+		sample.branch = branch
+		sample.at = snapshot.At
+		completion.OnResponseID = sample.identify
+	}
 	// ReverseProxy can abort when a client closes after the terminal event.
 	// Preserve a completed sample even if stream cleanup panics with ErrAbortHandler.
 	defer func() {
@@ -209,6 +231,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		snapshot.ProviderInputTokens, snapshot.ProviderCachedTokens = completion.ProviderUsage()
 		native.Finished(ctx, completion.Attributable(), snapshot.ProviderCachedTokens)
+		if sample != nil && completion.Attributable() {
+			h.prefix.record(call.Group, call.Session, sample, snapshot)
+		}
 		if !completion.Attributable() {
 			trace = nil
 		}

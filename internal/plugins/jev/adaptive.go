@@ -23,10 +23,8 @@ var AdaptiveHistory = pluginrt.Plugin{
 }
 
 func adaptiveOwner(c *pluginrt.Call) bool {
-	kinds := c.Header.Values("X-Foldport-Request-Kind")
 	branch, ok := ompwire.HandoffBranch(c.Header, c.Session)
-	return ok && branch.Lineage != "" && len(kinds) == 1 && kinds[0] == "main" &&
-		len(c.Header.Values("X-Foldport-Stateless")) == 0 && len(c.Header.Values("X-Foldport-Parent-Session")) == 0
+	return ok && branch.Lineage != "" && ompwire.MainRequest(c.Header)
 }
 
 func applyFeedback(f *frame.Frame, feedback *firstview.RetrievalFeedback) {

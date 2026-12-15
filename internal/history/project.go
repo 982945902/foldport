@@ -44,6 +44,10 @@ type Policy struct {
 	compactionBoundary  string
 	ompAgentTurn        bool
 	layer               summaryLayer
+	SnapshotJournal     string `json:"-"`
+	SnapshotDir         string `json:"-"`
+	snapshot            *BranchSnapshot
+	branch              ompwire.Branch
 }
 
 func DefaultPolicy() Policy {

@@ -87,13 +87,22 @@ func projectModelTurn(ctx context.Context, store *archive.Store, session string,
 			}
 		}
 	}
-	units, err := foldOffers(ctx, session, body, items, safeGroups(items, eligibility), p)
+	placement := eligibility
+	if p.snapshot != nil {
+		// A shaken group can shrink below the offer threshold. Keep its
+		// endpoints for replay, without lowering the new-offer threshold.
+		placement.QuietReceipts = true
+	}
+	units, err := foldOffers(ctx, session, body, items, safeGroups(items, placement), p)
 	if err != nil {
 		return body, false, err
 	}
 	views, err := store.MatchHistoryFolds(ctx, session, units)
 	if err != nil {
 		return body, false, err
+	}
+	if p.snapshot != nil {
+		views = p.replaySnapshot(ctx, store, session, body, items, units, views)
 	}
 	committed := views
 	views, err = applySubmittedFolds(ctx, store, session, body, items, p.visibleFolds(committed), p, now)
