@@ -191,3 +191,154 @@ func TestSnapshotReplaysOnlyAttestedShake(t *testing.T) {
 	b.Tip, b.Boundary = "compact", "compact"
 	check(run(marker), false)
 }
+
+func TestSnapshotReplaysAcrossModelReasoningChanges(t *testing.T) {
+	const owner = "native"
+	const toolSummary = "Parallel build and status checks both finished, and the assistant reported a successful build."
+	const answerSummary = "The follow-up answer described the retained validation and the related status evidence."
+	const reasoning = `{"type":"reasoning","id":"rs_old","summary":[{"type":"summary_text","text":"internal checkpoint"}]},`
+	const reserialized = `{"id":"rs_new","summary":[],"type":"reasoning"},`
+	const added = `{"type":"reasoning","id":"rs_extra","summary":[]},`
+	build := strings.Repeat("original build evidence ", 900)
+	answer := strings.Repeat("follow-up verification detail ", 2000)
+	journalData := fmt.Sprintf(`{"type":"session","id":"native"}
+{"type":"message","id":"root","message":{"role":"user","content":"build this project"}}
+{"type":"message","id":"calls","parentId":"root","message":{"role":"assistant","content":[{"type":"toolCall","id":"build|fc","name":"bash","arguments":{"command":"make"}},{"type":"toolCall","id":"status|fc","name":"bash","arguments":{"command":"git status"}}]}}
+{"type":"message","id":"status","parentId":"calls","message":{"role":"toolResult","toolCallId":"status|fc","content":[{"type":"text","text":"status result"}]}}
+{"type":"message","id":"build","parentId":"status","message":{"role":"toolResult","toolCallId":"build|fc","content":[{"type":"text","text":%q}]}}
+{"type":"message","id":"report","parentId":"build","message":{"role":"assistant","content":[{"type":"text","text":"both tools finished"}]}}
+{"type":"message","id":"followup","parentId":"report","message":{"role":"user","content":"explain the verification"}}
+{"type":"message","id":"answer","parentId":"followup","message":{"role":"assistant","content":[{"type":"text","text":%q}]}}
+{"type":"message","id":"tip","parentId":"answer"}
+{"type":"message","id":"next","parentId":"tip"}
+{"type":"message","id":"fork","parentId":"answer"}
+`, build, answer)
+	journal := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(journal, []byte(journalData), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, store := context.Background(), triggerStore(t)
+	p := DefaultPolicy().WithWindow(50000, &Nudges{})
+	p.Author, p.TokenTrigger, p.KeepRecent, p.SnapshotJournal = "model", true, 1, journal
+	s := &BranchSnapshot{}
+	b := ompwire.Branch{Tip: "tip", Lineage: "root"}
+	tail := strings.Repeat("active request ", 20000)
+	body := func(model, thought string) []byte {
+		return fmt.Appendf(nil, `{"tools":[{"type":"function","name":"foldport_submit_summary","description":"Foldport history"}],"input":[{"role":"user","content":"build this project"},{"role":"assistant","content":"I will run both checks"},%s{"type":"function_call","call_id":"build","name":"bash","arguments":"{\"command\":\"make\"}"},{"type":"function_call","call_id":"status","name":"bash","arguments":"{\"command\":\"git status\"}"},{"type":"function_call_output","call_id":"status","output":"status result"},{"type":"function_call_output","call_id":"build","output":%q},{"role":"assistant","content":"both tools finished"},{"role":"user","content":"explain the verification"},{"role":"assistant","content":%q},{"role":"user","content":%q}],"model":%q}`, thought, build, answer, tail, model)
+	}
+	project := func(raw []byte, policy Policy) []byte {
+		t.Helper()
+		out, err := Project(ctx, store, owner, 0, raw, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	run := func(raw []byte) []byte {
+		t.Helper()
+		return project(raw, p.WithBranchSnapshot(s, b))
+	}
+	check := func(out []byte, tools, followup bool) {
+		t.Helper()
+		if bytes.Contains(out, []byte(toolSummary)) != tools || bytes.Contains(out, []byte(answerSummary)) != followup ||
+			bytes.Contains(out, []byte(build)) == tools || bytes.Contains(out, []byte(answer)) == followup ||
+			tools && (bytes.Contains(out, []byte(`"call_id":"status"`)) || bytes.Contains(out, []byte(`"content":"both tools finished"`))) {
+			t.Fatalf("expected tool fold=%t and answer fold=%t, got %.400s", tools, followup, out)
+		}
+	}
+	original := body("model-a", reasoning)
+	pattern := regexp.MustCompile(`o_[A-Za-z0-9_-]{11}`)
+	ids := pattern.FindAll(run(original), -1)
+	if len(ids) != 2 {
+		t.Fatalf("want two offers, got %q", ids)
+	}
+	for i, summary := range []string{toolSummary, answerSummary} {
+		if _, err := SubmitSummary(ctx, store, owner, 0, p, string(ids[i]), "", summary); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(run(original), true, true)
+	check(run(body("model-a", "")), false, false)
+	check(run(body("model-a", reserialized)), false, false)
+	check(project(body("model-b", ""), p), false, false)
+	for _, thought := range []string{"", reserialized, reasoning + added} {
+		out := run(body("model-b", thought))
+		check(out, true, true)
+		if thought != "" && !bytes.Contains(out, []byte(thought)) {
+			t.Fatal("original reasoning items were rewritten")
+		}
+	}
+	for _, edit := range [][2]string{
+		{"build this project", "build another project"},
+		{"I will run both checks", "I will omit one check"},
+		{`\"make\"`, `\"make test\"`},
+		{"status result", "changed status result"},
+		{`"call_id":"status"`, `"call_id":"different"`},
+		{"both tools finished", "one tool is still running"},
+	} {
+		for _, thought := range []string{reasoning, reserialized} {
+			changed := bytes.ReplaceAll(body("model-b", thought), []byte(edit[0]), []byte(edit[1]))
+			check(run(changed), false, false)
+		}
+	}
+	for _, edit := range [][2]string{
+		{"explain the verification", "explain the build"},
+		{"follow-up verification detail", "modified verification detail"},
+	} {
+		changed := bytes.Replace(body("model-b", ""), []byte(edit[0]), []byte(edit[1]), 1)
+		out := run(changed)
+		if !bytes.Contains(out, []byte(toolSummary)) || bytes.Contains(out, []byte(answerSummary)) || !bytes.Contains(out, []byte(edit[1])) {
+			t.Fatalf("edit to the follow-up should preserve only the tool fold, got %.400s", out)
+		}
+	}
+	b.Tip = "next"
+	later := bytes.Replace(body("model-b", ""), []byte(`],"model"`), []byte(`,{"role":"assistant","content":"recent answer"},{"role":"user","content":"next request"}],"model"`), 1)
+	check(run(later), true, true)
+	b.Tip = "fork"
+	check(run(body("model-b", "")), false, false)
+}
+
+func TestSnapshotPendingReasoningAliasUsesBatchGate(t *testing.T) {
+	const owner = "native"
+	const summary = "The retained answer documents how to verify the ordering regression and interpret the result."
+	const reasoning = `{"type":"reasoning","id":"rs_old","summary":[]},`
+	journal := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(journal, []byte(`{"type":"session","id":"native"}
+{"type":"message","id":"root"}
+{"type":"message","id":"tip","parentId":"root"}
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, store := context.Background(), triggerStore(t)
+	p := DefaultPolicy().WithWindow(50000, &Nudges{})
+	p.Author, p.TokenTrigger, p.BatchApplySubmitted, p.KeepRecent, p.SnapshotJournal = "model", true, true, 1, journal
+	p = p.WithBranchSnapshot(&BranchSnapshot{}, ompwire.Branch{Tip: "tip", Lineage: "root"})
+	original := strings.Repeat("old ", 12000)
+	project := func(model, thought string, activeTokens int) []byte {
+		t.Helper()
+		body := fmt.Appendf(nil, `{"model":%q,"tools":[{"type":"function","name":"foldport_submit_summary","description":"Foldport history"}],"input":[{"role":"user","content":"start"},%s{"role":"assistant","content":%q},{"role":"user","content":%q}]}`, model, thought, original, strings.Repeat("now ", activeTokens))
+		out, err := Project(ctx, store, owner, 0, body, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	pattern := regexp.MustCompile(`o_[A-Za-z0-9_-]{11}`)
+	id := pattern.Find(project("model-a", reasoning, 23000))
+	if id == nil {
+		t.Fatal("missing offer")
+	}
+	if _, err := SubmitSummary(ctx, store, owner, 0, p, string(id), "", summary); err != nil {
+		t.Fatal(err)
+	}
+	if out := project("model-a", reasoning, 23000); !bytes.Contains(out, []byte(original)) || bytes.Contains(out, []byte(summary)) {
+		t.Fatal("expected a strictly matched pending fold below batch pressure")
+	}
+	p = p.WithWindow(50000, &Nudges{})
+	if out := project("model-b", "", 23000); !bytes.Contains(out, []byte(original)) || bytes.Contains(out, []byte(summary)) || pattern.Match(out) {
+		t.Fatal("pending alias was published or offered again below batch pressure")
+	}
+	if out := project("model-b", "", 36000); bytes.Contains(out, []byte(original)) || bytes.Count(out, []byte(summary)) != 1 || pattern.Match(out) {
+		t.Fatal("verified pending alias did not apply at batch pressure")
+	}
+}

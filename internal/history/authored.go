@@ -430,7 +430,7 @@ func projectAuthored(ctx context.Context, store *archive.Store, session string, 
 	if err != nil {
 		return nil, err
 	}
-	views, err = applySubmittedFolds(ctx, store, session, body, items, views, p, time.Now())
+	views, err = applySubmittedFolds(ctx, store, session, body, items, views, p, time.Now(), false)
 	if err != nil {
 		return nil, err
 	}

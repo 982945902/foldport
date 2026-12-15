@@ -180,5 +180,11 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 	}); err != nil {
 		return err
 	}
-	return registerSummaryTool(h, a, p, &nudges)
+	// Only structured offers in assisted profiles get the short publication
+	// window. Legacy compress and explicit manual-only batching stay separate.
+	submit := p
+	if cfg.Summarizer != nil && cfg.Summarizer.FallbackAfterOffer && a.TTL == 0 {
+		submit.BatchApplySubmitted = true
+	}
+	return registerSummaryTool(h, a, submit, &nudges)
 }

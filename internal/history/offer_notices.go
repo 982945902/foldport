@@ -38,7 +38,6 @@ type offerNoticeReplay struct {
 	full             bool
 	historyChanged   bool
 	unanswered       [][2]int
-	trackRanges      bool
 }
 
 // Offer notices are prompt history, separate from the grants that decide whether
@@ -68,19 +67,26 @@ func loadOfferNotices(ctx context.Context, store *archive.Store, session string,
 	if !sameContext || !slices.Equal(saved.Folds, replay.log.Folds) {
 		// A partial submission changes the projected history. Discard its
 		// stale prompt, retaining only proof of the remaining work this turn.
+		partial := false
 		if sameContext && len(saved.Ranges) != 0 && len(saved.Notices) != 0 {
 			last := saved.Notices[len(saved.Notices)-1]
-			if last.After > 0 && last.After < len(items)-base {
+			if last.After > 0 && last.After <= len(items)-base {
 				proof, err := foldAnchors(ctx, session, body, items, base, nil)(base + last.After)
 				if err != nil {
 					return replay, err
 				}
 				if proof == last.Proof {
-					replay.unanswered = saved.Ranges
+					partial = partialCoverage(saved.Ranges, base, views)
+					if last.After < len(items)-base {
+						replay.unanswered = saved.Ranges
+					}
 				}
 			}
 		}
-		replay.historyChanged, err = store.DiscardOfferNotices(ctx, session, replay.profile, raw)
+		discarded, err := store.DiscardOfferNotices(ctx, session, replay.profile, raw)
+		// Discard stale instructions without treating a partial response as
+		// a fresh conversation. Growth and pressure still trigger normally.
+		replay.historyChanged = discarded && !partial
 		return replay, err
 	}
 	last := 0
@@ -114,11 +120,9 @@ func (r *offerNoticeReplay) remember(ctx context.Context, past int, message []by
 		return false, err
 	}
 	r.log.Notices = append(r.notices, offerNotice{After: past - r.base, Proof: proof, Message: message})
-	if r.trackRanges {
-		r.log.Ranges = make([][2]int, len(offers))
-		for i, o := range offers {
-			r.log.Ranges[i] = [2]int{o.First - r.base, o.Past - r.base}
-		}
+	r.log.Ranges = make([][2]int, len(offers))
+	for i, o := range offers {
+		r.log.Ranges[i] = [2]int{o.First - r.base, o.Past - r.base}
 	}
 	body, err := json.Marshal(r.log)
 	if err != nil {
@@ -129,6 +133,21 @@ func (r *offerNoticeReplay) remember(ctx context.Context, past int, message []by
 	}
 	err = r.store.SaveOfferNotices(ctx, r.session, r.profile, body, r.ttl)
 	return err == nil, err
+}
+
+// Advertised ranges and matched folds are ordered, non-overlapping intervals.
+func partialCoverage(ranges [][2]int, base int, views []archive.FoldView) bool {
+	covered, j := 0, 0
+	for _, span := range ranges {
+		lo, hi := base+span[0], base+span[1]
+		for j < len(views) && views[j].Past <= lo {
+			j++
+		}
+		if j < len(views) && views[j].First <= lo && views[j].Past >= hi {
+			covered++
+		}
+	}
+	return covered > 0 && covered < len(ranges)
 }
 
 // Let the primary model keep control when it already addressed at least

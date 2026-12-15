@@ -22,7 +22,6 @@ func (t *modelTurn) offer(ctx context.Context, p Policy, offered *bool, s *Summa
 		if err != nil {
 			return nil, false, err
 		}
-		replay.trackRanges = s != nil
 		if replay.historyChanged {
 			p.nudges.Reset(store, session)
 		}
@@ -122,7 +121,6 @@ func (t *modelTurn) holdForAssistedFollowup(ctx context.Context, p Policy, batch
 	if err != nil {
 		return nil, false, err
 	}
-	replay.trackRanges = true
 	sent := false
 	out, err := renderAuthored(ctx, t.body, t.items, t.views, offers, tool, p, true, &sent, replay)
 	if err != nil || !sent {
@@ -152,8 +150,24 @@ func toolContinuation(items []item) bool {
 	return false
 }
 
-func applySubmittedFolds(ctx context.Context, store *archive.Store, session string, body []byte, items []item, views []archive.FoldView, p Policy, now time.Time) ([]archive.FoldView, error) {
-	if !p.BatchApplySubmitted {
+// The first submitted range owns the deadline, even if more arrive or the
+// gateway restarts. A real user turn or a worker publication can share the rewrite.
+func (p Policy) foregroundReason(age time.Duration, tokens, savings int, items []item) string {
+	switch {
+	case p.window <= 0 || tokens >= p.window*summaryPressure/100:
+		return "pressure"
+	case age >= time.Minute:
+		return "max_delay"
+	case savings >= 32000 || savings*summarySavingsDivisor >= tokens:
+		return "savings"
+	case !p.ompAgentTurn && newUserTurn(items):
+		return "turn_boundary"
+	}
+	return ""
+}
+
+func applySubmittedFolds(ctx context.Context, store *archive.Store, session string, body []byte, items []item, views []archive.FoldView, p Policy, now time.Time, assisted bool) ([]archive.FoldView, error) {
+	if !p.BatchApplySubmitted && !assisted {
 		for _, view := range views {
 			if !view.SubmittedAt.IsZero() {
 				applied, err := store.ApplySubmittedFolds(ctx, session, views)
@@ -190,7 +204,12 @@ func applySubmittedFolds(ctx context.Context, store *archive.Store, session stri
 		}
 	}
 	tokens := p.tokensForView(body, items, applied)
-	reason := p.foldBatchReason(now.Sub(oldest), tokens, savings, items)
+	var reason string
+	if assisted {
+		reason = p.foregroundReason(now.Sub(oldest), tokens, savings, items)
+	} else {
+		reason = p.foldBatchReason(now.Sub(oldest), tokens, savings, items)
+	}
 	if reason == "" {
 		return applied, nil
 	}

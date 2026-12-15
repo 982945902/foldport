@@ -232,7 +232,10 @@ func TestOfferCadenceAfterReplayInvalidation(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			baseline := project("auto", true)
+			baseline := project("auto", transition == "omp compaction")
+			if transition == "committed fold" && bytes.Contains(baseline, []byte(notice)) {
+				t.Fatal("partially answering an offer must discard its stale notice without immediately issuing another")
+			}
 			if transition == "committed fold" && !bytes.Contains(baseline, []byte(summary)) {
 				t.Fatal("expected the committed summary to replace the offered range")
 			}
@@ -244,6 +247,32 @@ func TestOfferCadenceAfterReplayInvalidation(t *testing.T) {
 				t.Fatalf("offer returned at %d tokens, want below 45%% of the window", tokens)
 			}
 		})
+	}
+}
+
+func TestForegroundBatchBounds(t *testing.T) {
+	p := DefaultPolicy().WithWindow(500000, &Nudges{})
+	for _, tc := range []struct {
+		name          string
+		age           time.Duration
+		tokens, saved int
+		want          string
+	}{
+		{"small", 59 * time.Second, 300000, 29999, ""},
+		{"fraction", 0, 300000, 30000, "savings"},
+		{"absolute", 0, 360000, 32000, "savings"},
+		{"pressure", 0, 375000, 1, "pressure"},
+		{"deadline", time.Minute, 300000, 1, "max_delay"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := p.foregroundReason(tc.age, tc.tokens, tc.saved, []item{{kind: "result"}}); got != tc.want {
+				t.Fatalf("got %q want %q", got, tc.want)
+			}
+		})
+	}
+	turn := []item{{user: true}, {kind: "instruction"}}
+	if p.foregroundReason(0, 300000, 500, turn) != "turn_boundary" || p.WithOMPAgentTurn().foregroundReason(0, 300000, 500, turn) != "" {
+		t.Fatal("automatic continuation must not masquerade as user input")
 	}
 }
 

@@ -118,7 +118,9 @@ func registerSummaryTool(h pluginrt.Host, a *scoped.Archive, p folds.Policy, nud
 			if committed && !rejectedItem {
 				c.RecordToolRecovery(ctx, toolresult.SummaryTool)
 			}
-			if p.TokenTrigger && committed {
+			// With notice replay the next verified projection knows whether
+			// the submitted ranges cover the batch. An MCP receipt alone can't.
+			if p.TokenTrigger && committed && !p.ReplayOfferNotices {
 				nudges.Reset(store, c.Session)
 			}
 			return json.Marshal(struct {

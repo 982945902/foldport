@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -33,6 +34,7 @@ type BranchSnapshot struct {
 	entries    map[string]journalNode
 	branch     ompwire.Branch
 	placements map[string]snapshotSpan
+	reasoning  map[int]reasoningSpan // one strict placement per visible end in this compact epoch
 	frames     *compactFrames
 }
 
@@ -52,6 +54,11 @@ type snapshotSpan struct {
 	start, end, ref        string
 	length, offset, shaken int
 	prefix, content        [32]byte
+}
+
+type reasoningSpan struct {
+	snapshotSpan
+	model [32]byte
 }
 
 func (p Policy) WithBranchSnapshot(s *BranchSnapshot, branch ompwire.Branch) Policy {
@@ -102,7 +109,7 @@ func (s *BranchSnapshot) Open() error {
 	}
 	defer f.Close()
 	s.offset, s.session, s.placements, s.branch = 0, "", nil, ompwire.Branch{}
-	s.frames = nil
+	s.reasoning, s.frames = nil, nil
 	s.file, err = f.Stat()
 	if err != nil {
 		return err
@@ -192,8 +199,7 @@ func (s *BranchSnapshot) read(f *os.File) error {
 		n := journalNode{parent: e.ParentID, boundary: e.Type == "compaction" || e.Type == "reset_boundary"}
 		if n.boundary {
 			clear(s.entries)
-			s.placements = nil
-			s.frames = nil
+			s.placements, s.reasoning, s.frames = nil, nil, nil
 			if e.Type == "compaction" {
 				s.frames = readCompactFrames(line)
 			}
@@ -231,7 +237,7 @@ func (s *BranchSnapshot) proofs(b ompwire.Branch) (map[string]resultProof, bool)
 	info, err := os.Stat(s.Journal)
 	if err != nil || !os.SameFile(info, s.file) || info.Size() < s.offset ||
 		info.Size() == s.offset && !info.ModTime().Equal(s.file.ModTime()) {
-		s.file, s.entries, s.placements = nil, nil, nil
+		s.file, s.entries, s.placements, s.reasoning = nil, nil, nil, nil
 		return nil, false
 	}
 	if info.Size() > s.offset {
@@ -242,7 +248,7 @@ func (s *BranchSnapshot) proofs(b ompwire.Branch) (map[string]resultProof, bool)
 		defer f.Close()
 		opened, err := f.Stat()
 		if err != nil || !os.SameFile(opened, s.file) || s.read(f) != nil {
-			s.file, s.entries, s.placements = nil, nil, nil
+			s.file, s.entries, s.placements, s.reasoning = nil, nil, nil, nil
 			s.retryAfter = time.Now().Add(time.Minute)
 			return nil, false
 		}
@@ -283,8 +289,8 @@ func (s *BranchSnapshot) proofs(b ompwire.Branch) (map[string]resultProof, bool)
 	if boundary != b.Boundary {
 		return nil, false
 	}
-	if b.Lineage != s.branch.Lineage || !seen[s.branch.Tip] {
-		s.placements = nil
+	if b.Lineage != s.branch.Lineage || b.Boundary != s.branch.Boundary || !seen[s.branch.Tip] {
+		s.placements, s.reasoning = nil, nil
 		if s.frames != nil {
 			s.frames.spans = nil
 		}
@@ -309,9 +315,8 @@ func resultIdentity(raw []byte, id string, proof resultProof) ([32]byte, bool) {
 	return sha256.Sum256(raw), false
 }
 
-// Capture only strict placements. Rebind a complete, contiguous span by its
-// first call, user/call prefix and every item in the span. Physical positions
-// may shift when OMP drops old thinking. Never use these aliases for grants.
+// Capture only strict placements. An alias retains the archive's pending state
+// for normal batch gating. Grants always use the original request anchors.
 func (p Policy) replaySnapshot(ctx context.Context, store *archive.Store, session string, body []byte, items []item, units []archive.FoldOffer, strict []archive.FoldView) []archive.FoldView {
 	s := p.snapshot
 	if len(units) == 0 {
@@ -319,7 +324,7 @@ func (p Policy) replaySnapshot(ctx context.Context, store *archive.Store, sessio
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(strict) == 0 && len(s.placements) == 0 && (s.frames == nil || len(s.frames.spans) == 0) {
+	if len(strict) == 0 && len(s.placements) == 0 && len(s.reasoning) == 0 && (s.frames == nil || len(s.frames.spans) == 0) {
 		return strict
 	}
 	if s.file == nil {
@@ -376,7 +381,7 @@ func (p Policy) replaySnapshot(ctx context.Context, store *archive.Store, sessio
 			positions[it.callID] = i
 			before[i] = [32]byte(prefix.Sum(nil))
 		}
-		if it.kind != "assistant" && !bytes.HasPrefix(raw, []byte(`{"type":"reasoning",`)) {
+		if !bytes.HasPrefix(raw, []byte(`{"type":"reasoning",`)) {
 			prefix.Write(digests[i][:])
 		}
 	}
@@ -403,8 +408,11 @@ func (p Policy) replaySnapshot(ctx context.Context, store *archive.Store, sessio
 			break
 		}
 	}
-	var aliases []archive.FoldOffer
-	wanted := make(map[int]snapshotSpan)
+	type binding struct {
+		lo, hi int
+		span   snapshotSpan
+	}
+	var candidates []binding
 	bind := func(first int, span snapshotSpan) {
 		past := first + span.length
 		lo, left := starts[first]
@@ -416,12 +424,10 @@ func (p Policy) replaySnapshot(ctx context.Context, store *archive.Store, sessio
 		if j < len(strict) && strict[j].First < past {
 			return
 		}
-		if aliases == nil {
-			aliases = slices.Clone(units)
-		}
-		aliases[lo].StartRef = span.start
-		aliases[hi].EndRef = span.end
-		wanted[first] = span
+		candidates = append(candidates, binding{lo, hi, span})
+	}
+	if p.branch.Lineage != "" {
+		s.replayReasoning(body, items, units, strict, digests, starts, ends, bind)
 	}
 	for key, span := range s.placements {
 		i, ok := positions[key]
@@ -438,8 +444,27 @@ func (p Policy) replaySnapshot(ctx context.Context, store *archive.Store, sessio
 		root := items[base]
 		s.frames.replay(body[root.start:root.end], base, digests, units, starts, ends, strict, bind)
 	}
-	if aliases == nil {
+	if len(candidates) == 0 {
 		return strict
+	}
+	slices.SortStableFunc(candidates, func(a, b binding) int {
+		if a.lo == b.lo {
+			return b.hi - a.hi
+		}
+		return a.lo - b.lo
+	})
+	aliases := slices.Clone(units)
+	wanted := make(map[int]snapshotSpan, len(candidates))
+	next := 0
+	for _, candidate := range candidates {
+		if candidate.lo < next {
+			continue
+		}
+		lo, hi, span := candidate.lo, candidate.hi, candidate.span
+		aliases[lo].StartRef = span.start
+		aliases[hi].EndRef = span.end
+		wanted[units[lo].First] = span
+		next = hi + 1
 	}
 	// Recheck liveness, pending state and group continuity in the archive.
 	more, err := store.MatchHistoryFolds(ctx, session, aliases)
@@ -449,7 +474,7 @@ func (p Policy) replaySnapshot(ctx context.Context, store *archive.Store, sessio
 	old := len(strict)
 	for _, v := range more {
 		span, ok := wanted[v.First]
-		if ok && span.ref == v.Ref && span.length == v.Past-v.First && v.SubmittedAt.IsZero() {
+		if ok && span.ref == v.Ref && span.length == v.Past-v.First {
 			strict = append(strict, v)
 		}
 	}
@@ -458,4 +483,96 @@ func (p Policy) replaySnapshot(ctx context.Context, store *archive.Store, sessio
 		slog.InfoContext(ctx, "foldport snapshot replay", "session", session, "request_id", p.offerTrace.RequestID, "reused", len(strict)-old)
 	}
 	return strict
+}
+
+func snapshotReasoning(it item, raw []byte) bool {
+	if it.kind != "" || it.user || it.callID != "" {
+		return false
+	}
+	var types int
+	var reasoning, hasRole bool
+	return ompwire.Children(raw, '{', func(key string, _ int, value []byte) {
+		switch key {
+		case "type":
+			types++
+			kind, _ := stringField(value)
+			reasoning = kind == "reasoning"
+		case "role", "call_id":
+			hasRole = true
+		}
+	}) && types == 1 && reasoning && !hasRole
+}
+
+func snapshotModel(body []byte) [32]byte {
+	var model [32]byte
+	var count int
+	valid := ompwire.Children(bytes.TrimSpace(body), '{', func(key string, _ int, raw []byte) {
+		if key == "model" {
+			count++
+			if name, ok := stringField(raw); ok && name != "" {
+				model = sha256.Sum256([]byte(name))
+			}
+		}
+	})
+	if valid && count == 1 {
+		return model
+	}
+	return [32]byte{}
+}
+
+// The visible prefix includes every nonreasoning item through the fold, with
+// results hashed on the wire. A separate digest records reasoning and its
+// positions so a model switch alone does not authorize a different anchor.
+func (s *BranchSnapshot) replayReasoning(body []byte, items []item, units []archive.FoldOffer, strict []archive.FoldView, digests [][32]byte, starts, ends map[int]int, bind func(int, snapshotSpan)) {
+	if len(strict) == 0 && len(s.reasoning) == 0 {
+		return
+	}
+	model := snapshotModel(body)
+	if model == ([32]byte{}) {
+		return
+	}
+	visible, reasoning := sha256.New(), sha256.New()
+	count, lastReasoning := 0, -1
+	var position [8]byte
+	for i, it := range items[:units[len(units)-1].Past] {
+		raw := body[it.start:it.end]
+		digest := digests[i]
+		if it.kind == "result" || digest == ([32]byte{}) {
+			digest = sha256.Sum256(raw)
+		}
+		if snapshotReasoning(it, raw) {
+			binary.LittleEndian.PutUint64(position[:], uint64(count))
+			reasoning.Write(position[:])
+			reasoning.Write(digest[:])
+			lastReasoning = i
+			continue
+		}
+		visible.Write(digest[:])
+		count++
+		past := i + 1
+		if _, ok := ends[past]; !ok {
+			continue
+		}
+		if old, ok := s.reasoning[count]; ok && old.model != model {
+			first := past - old.length
+			if first > lastReasoning && old.prefix == [32]byte(visible.Sum(nil)) && old.content != [32]byte(reasoning.Sum(nil)) {
+				bind(first, old.snapshotSpan)
+			}
+		}
+		if len(strict) == 0 || strict[0].Past != past {
+			continue
+		}
+		v := strict[0]
+		strict = strict[1:]
+		if s.reasoning == nil {
+			s.reasoning = make(map[int]reasoningSpan)
+		}
+		s.reasoning[count] = reasoningSpan{
+			snapshotSpan: snapshotSpan{
+				start: units[starts[v.First]].StartRef, end: units[ends[v.Past]].EndRef, ref: v.Ref,
+				length: v.Past - v.First, prefix: [32]byte(visible.Sum(nil)), content: [32]byte(reasoning.Sum(nil)),
+			},
+			model: model,
+		}
+	}
 }

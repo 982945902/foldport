@@ -105,7 +105,9 @@ func projectModelTurn(ctx context.Context, store *archive.Store, session string,
 		views = p.replaySnapshot(ctx, store, session, body, items, units, views)
 	}
 	committed := views
-	views, err = applySubmittedFolds(ctx, store, session, body, items, p.visibleFolds(committed), p, now)
+	visible := p.visibleFolds(committed)
+	assisted := s != nil && s.cfg.FallbackAfterOffer && ttl == 0
+	views, err = applySubmittedFolds(ctx, store, session, body, items, visible, p, now, assisted)
 	if err != nil {
 		return body, false, err
 	}
@@ -121,7 +123,16 @@ func projectModelTurn(ctx context.Context, store *archive.Store, session string,
 		batch, remaining := matchReadySummaries(t.available, body, items, ready)
 		t.available = remaining
 		reason := s.applyReason(ready[0], now, p, items, tokens, batch.savedTokens)
-		if s.cfg.FallbackAfterOffer && len(batch.folds) > 0 && ready[0].partial {
+		if assisted && len(batch.folds) > 0 && len(views) < len(visible) {
+			// A verified, disjoint worker batch is about to change the prefix.
+			// Publish any queued manual pieces with it, without another wait.
+			applied, err := store.ApplySubmittedFolds(ctx, session, visible)
+			if err != nil {
+				return body, false, err
+			}
+			native.Applied(ctx, applied, "with_worker")
+			views, t.views = visible, visible
+		} else if s.cfg.FallbackAfterOffer && len(batch.folds) > 0 && ready[0].partial {
 			out, held, err := t.holdForAssistedFollowup(ctx, p, ready[0], now, batch.savedTokens, offered)
 			if err != nil || held {
 				return out, false, err

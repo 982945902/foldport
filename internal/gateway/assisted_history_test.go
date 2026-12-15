@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -71,7 +72,7 @@ func TestMigratedAssistanceWithLiveToolRound(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer srv.Close()
-	owner := "script-owner"
+	owner, window := "script-owner", "48000"
 	var memory string
 	post := func(path, body string) *httptest.ResponseRecorder {
 		t.Helper()
@@ -82,7 +83,7 @@ func TestMigratedAssistanceWithLiveToolRound(t *testing.T) {
 		r.Header.Set("X-Bili-Plugin", "omp")
 		r.Header.Set("X-Bili-Plugin-Conversation", owner)
 		r.Header.Set("X-Bili-Host-Recovery-Owner", "omp")
-		r.Header.Set("X-Foldport-Context-Tokens", "48000")
+		r.Header.Set("X-Foldport-Context-Tokens", window)
 		if memory != "" {
 			r.Header.Set("X-Foldport-Omp-Tip", "tip")
 			r.Header.Set("X-Foldport-Request-Kind", "main")
@@ -164,5 +165,49 @@ func TestMigratedAssistanceWithLiveToolRound(t *testing.T) {
 	retry := post("/v1/responses", wire)
 	if retry.Header().Get("X-Foldport-Summary") != "" || !bytes.Equal(second.Body.Bytes(), retry.Body.Bytes()) {
 		t.Fatal("retry forked a worker or changed evidence")
+	}
+
+	// The observed failure was repeated 1-of-64 commits. Stay below the
+	// worker target so that only foreground receipts can move this prefix.
+	owner, window = "batch-owner", "500000"
+	var ranges strings.Builder
+	for i := 0; i < 64; i++ {
+		fmt.Fprintf(&ranges, `{"role":"user","content":"step %d"},{"role":"assistant","content":%q},`, i, fmt.Sprintf("result %d ", i)+strings.Repeat("text ", 1100))
+	}
+	batchWire := fmt.Sprintf(`{"biliJevHostSession":"batch-owner","tools":[{"type":"function","name":"foldport_submit_summary","description":"Foldport history"},{"type":"function","name":"foldport_retrieve"}],"input":[%s{"role":"user","content":%q},{"role":"assistant","content":"working"},{"role":"user","content":"active"}`, ranges.String(), strings.Repeat("tail", 6000))
+	ids := regexp.MustCompile(`o_[A-Za-z0-9_-]{11}`)
+	original := post("/v1/responses", batchWire+`]}`).Body.String()
+	batchIDs := ids.FindAllString(original, -1)
+	if len(batchIDs) != 64 {
+		t.Fatalf("got %d offers", len(batchIDs))
+	}
+	const evidence = "Confirmed the deployment order from the archived tool result for step "
+	submit := func(i int) string {
+		args := fmt.Sprintf(`{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"foldport_submit_summary","arguments":{"summaries":[{"offer_id":%q,"summary":"%s%d"}]}}}`, batchIDs[i], evidence, i)
+		got := post("/mcp", args).Body.String()
+		if !strings.Contains(got, `\"ref\":\"fp_`) {
+			t.Fatalf("missing receipt: %.180s", got)
+		}
+		return got
+	}
+	for i := 0; i < 2; i++ {
+		if submit(i) != submit(i) {
+			t.Fatal("retry changed receipt")
+		}
+		batchWire += fmt.Sprintf(`,{"type":"function_call","name":"lookup","arguments":"{}","call_id":"r%d"},{"type":"function_call_output","call_id":"r%d","output":"ok"}`, i, i)
+		out := post("/v1/responses", batchWire+`]}`).Body.String()
+		if strings.Contains(out, evidence) || !strings.Contains(out, "result 0 ") || len(ids.FindAllString(out, -1)) != 64 || !strings.Contains(out, batchIDs[63]) {
+			t.Fatal("small submission invalidated the stable prefix or reissued the batch")
+		}
+	}
+	turn := batchWire + `,{"role":"user","content":"continue"}]}`
+	out := post("/v1/responses", turn).Body.String()
+	if strings.Count(out, evidence) != 2 || strings.Contains(out, "result 0 ") || !strings.Contains(out, "result 2 ") || ids.MatchString(out) {
+		t.Fatal("expected one publication without a renewed offer")
+	}
+	grown := strings.Replace(turn, `"continue"`, fmt.Sprintf("%q", strings.Repeat("more ", 20000)), 1)
+	out = post("/v1/responses", grown).Body.String()
+	if !ids.MatchString(out) || strings.Contains(out, batchIDs[0]) || strings.Contains(out, batchIDs[1]) {
+		t.Fatal("growth must offer only outstanding ranges")
 	}
 }

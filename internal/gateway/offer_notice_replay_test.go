@@ -232,6 +232,7 @@ func TestMigratedOffersKeepTheForwardedPrefix(t *testing.T) {
 				Content string `json:"content"`
 			} `json:"message"`
 		} `json:"notices"`
+		Ranges [][2]int `json:"ranges,omitempty"`
 	}
 	if err := json.Unmarshal(raw, &journal); err != nil || len(journal.Notices) != 1 {
 		t.Fatalf("invalid pressure notice journal: %v", err)
