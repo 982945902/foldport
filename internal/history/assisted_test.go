@@ -197,6 +197,134 @@ func TestAssistedHistory(t *testing.T) {
 	}
 }
 
+func TestAssistedPartialFoldOffersOneFollowup(t *testing.T) {
+	const generated = "The worker retained the specific decision and evidence from its successful range."
+	const submitted = "The primary model retained the evidence and outstanding work from the largest range."
+	const continued = `,{"type":"function_call","name":"lookup","call_id":"live","arguments":"{}"},{"type":"function_call_output","call_id":"live","output":"current evidence"}`
+	small := strings.Repeat("small ", 4000)
+	medium := strings.Repeat("medium ", 9000)
+	large := strings.Repeat("large ", 27000)
+	first := fmt.Sprintf(`{"tools":[{"type":"function","name":"foldport_submit_summary","description":"Foldport history offers"}],"input":[{"role":"user","content":"start"},{"role":"assistant","content":%q},{"role":"user","content":"task 2"},{"role":"assistant","content":%q},{"role":"user","content":"task 3"},{"role":"assistant","content":%q},{"role":"user","content":%q}`, small, medium, large, strings.Repeat("active ", 3500))
+	ids := regexp.MustCompile(`o_[A-Za-z0-9_-]{11}`)
+	for _, scenario := range []string{"submission", "no submission", "changed tail", "hold deadline", "batch lifetime", "high pressure", "large savings", "complete", "temporary", "agent turn", "user boundary", "branch"} {
+		t.Run(scenario, func(t *testing.T) {
+			store := triggerStore(t)
+			model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var in struct{ Messages []struct{ Content string } }
+				if err := json.NewDecoder(r.Body).Decode(&in); err != nil || len(in.Messages) != 2 {
+					t.Error("invalid worker request")
+					http.Error(w, "invalid worker request", 400)
+					return
+				}
+				fail := strings.Contains(in.Messages[1].Content, medium)
+				if scenario == "large savings" {
+					fail = strings.Contains(in.Messages[1].Content, small)
+				}
+				if fail && scenario != "complete" {
+					http.Error(w, "one failed summary", 503)
+					return
+				}
+				fmt.Fprintf(w, `{"choices":[{"message":{"content":%q},"finish_reason":"stop"}]}`, generated)
+			}))
+			t.Cleanup(model.Close)
+			p := DefaultPolicy().WithWindow(200000, &Nudges{}).WithCompactionBoundary("before")
+			p.Author, p.KeepRecent, p.TokenTrigger, p.ReplayOfferNotices = "model", 1, true, true
+			s, err := NewSummarizer(SummarizerConfig{
+				ModelSpec: provider.ModelSpec{Model: "summary", URL: model.URL}, FallbackAfterOffer: true,
+				MaxInputBytes: 100000, AutoTargetTokens: 20000,
+			}, p, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			ctx := context.Background()
+			var ttl time.Duration
+			if scenario == "temporary" {
+				ttl = time.Minute
+			}
+			project := func(input string, wantStart bool) []byte {
+				t.Helper()
+				out, started, err := s.Project(ctx, store, scenario, ttl, []byte(input+`]}`), p)
+				if err != nil || started != wantStart || !json.Valid(out) {
+					t.Fatalf("started=%v, want %v, err=%v", started, wantStart, err)
+				}
+				return out
+			}
+			if got := len(ids.FindAll(project(first, false), -1)); got != 3 {
+				t.Fatalf("initial offer has %d ranges, want 3", got)
+			}
+			wire := first + continued
+			project(wire, true)
+			s.wg.Wait()
+			ready := s.ready(summaryOwner{store, scenario}, time.Now())[0]
+			if ready == nil || ready.partial != (scenario != "complete") {
+				t.Fatal("worker did not produce the expected partial or complete batch")
+			}
+			switch scenario {
+			case "high pressure":
+				p = p.WithWindow(85000, p.nudges)
+			case "batch lifetime":
+				ready.readyAt = time.Now().Add(-summaryLifetime + assistedFollowupWait/2)
+			case "agent turn":
+				p = p.WithOMPAgentTurn()
+			case "user boundary":
+				wire += `,{"role":"user","content":"next task"}`
+			case "branch":
+				wire = strings.Replace(wire, `"content":"start"`, `"content":"fork"`, 1)
+			}
+			out := project(wire, false)
+			if scenario == "branch" {
+				if bytes.Contains(out, []byte(generated)) {
+					t.Fatal("published a ready summary on an unrelated branch")
+				}
+				return
+			}
+			switch scenario {
+			case "submission", "no submission", "changed tail", "hold deadline":
+			default:
+				if !bytes.Contains(out, []byte(generated)) {
+					t.Fatal("the ready batch should publish immediately")
+				}
+				return
+			}
+			if bytes.Contains(out, []byte(generated)) || !bytes.Contains(out, []byte(small)) {
+				t.Fatal("published the partial result before the offered follow-up")
+			}
+			if retry := project(wire, false); !bytes.Equal(retry, out) {
+				t.Fatal("an exact retry changed the freshly offered prefix")
+			}
+			var request struct{ Input []json.RawMessage }
+			if err := json.Unmarshal(out, &request); err != nil {
+				t.Fatal(err)
+			}
+			offers := ids.FindAll(request.Input[len(request.Input)-1], -1)
+			if len(offers) != 2 {
+				t.Fatalf("follow-up advertised %d ranges, want the two still uncovered", len(offers))
+			}
+			switch scenario {
+			case "submission":
+				if _, err := SubmitSummary(ctx, store, scenario, ttl, p, string(offers[1]), "", submitted); err != nil {
+					t.Fatal(err)
+				}
+				wire += `,{"type":"function_call","name":"foldport_submit_summary","call_id":"submission","arguments":"{}"},{"type":"function_call_output","call_id":"submission","output":"accepted"}`
+			case "no submission":
+				wire += `,{"type":"function_call","name":"lookup","call_id":"next","arguments":"{}"},{"type":"function_call_output","call_id":"next","output":"no summary"}`
+			case "changed tail":
+				wire = strings.Replace(wire, `"current evidence"`, `"updated evidence"`, 1)
+			case "hold deadline":
+				ready.followupUntil = time.Now().Add(-time.Second)
+			}
+			out = project(wire, false)
+			if !bytes.Contains(out, []byte(generated)) || bytes.Contains(out, []byte(small)) {
+				t.Fatal("held result did not publish on the next opportunity")
+			}
+			if scenario == "submission" && (!bytes.Contains(out, []byte(submitted)) || bytes.Contains(out, []byte(large))) {
+				t.Fatal("generated and primary summaries did not first appear together")
+			}
+		})
+	}
+}
+
 func TestSummarySelectionByNetInput(t *testing.T) {
 	var body []byte
 	var items []item

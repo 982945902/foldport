@@ -598,7 +598,9 @@ test('recall selects evidence before and after compact, once per question, with 
   omp.addEntry({ type: 'message', id: 'tool', message: tool });
   assert.deepEqual((await client.context([...first.messages, tool])).messages, [...first.messages, tool]);
   assert.equal(scored.length, 1);
-  assert.equal(await client.context([user, { role: 'user', content: 'Check writes on a different system.' }]), undefined);
+  const next = { role: 'user', timestamp: 43, content: 'Check writes on a different system.' };
+  const continued = await client.context([user, tool, next]);
+  assert.deepEqual(continued.messages, [...first.messages, tool, next]);
   assert.equal(await client.context([{ role: 'user', content: 'engine', attribution: 'agent' }, tool]), undefined);
   assert.equal(await client.emit('context', { messages: [user] }, 'task'), undefined);
   assert.equal(scored.length, 2);
@@ -620,6 +622,35 @@ test('recall selects evidence before and after compact, once per question, with 
   await assert.rejects(ask(' '), /query/);
   await assert.rejects(client.run('forget', undefined, { query: 'why' }), /query/);
   assert.equal(scored.length, count);
+});
+
+test('notes stay at their original questions until an edit, withdrawal or fork', async () => {
+  const omp = session();
+  omp.branch('tip');
+  const client = omp.install(undefined, { checkpointTool: 'checkpoint', readEvidence: async () => [] });
+  const question = (timestamp, content) => ({ role: 'user', timestamp, content });
+  const one = question(1, 'atlas');
+  const two = question(2, 'echo');
+  const three = question(3, 'echo');
+  const remember = text => client.run('remember', undefined, { notes: [
+    { key: 'atlas', kind: 'decision', text }, { key: 'echo', kind: 'decision', text: 'Echo is local.' },
+  ] });
+  await remember('Atlas uses FIFO.');
+  const first = await client.context([one]);
+  const second = await client.context([one, two]);
+  assert.deepEqual(second.messages.slice(0, 2), first.messages);
+  assert.match(second.messages[2].content[0].text, /Echo is local/);
+  assert.deepEqual((await client.context([...second.messages, three])).messages, [...second.messages, three]);
+  const edited = await client.context([question(1, 'unrelated'), two, three]);
+  assert.doesNotMatch(JSON.stringify(edited), /Atlas uses FIFO/);
+  await remember('Atlas preserves order.');
+  const corrected = await client.context([...second.messages, question(4, 'atlas')]);
+  assert.doesNotMatch(JSON.stringify(corrected), /Atlas uses FIFO/);
+  assert.match(JSON.stringify(corrected), /Atlas preserves order/);
+  await client.run('forget', undefined, { keys: ['atlas'] });
+  assert.doesNotMatch(JSON.stringify(await client.context(corrected.messages)), /Atlas preserves order/);
+  omp.branch('sibling');
+  assert.deepEqual((await client.context(second.messages)).messages, [one, two]);
 });
 
 test('local fallback rejects stale ranking, honors corrections and preserves the multilingual budget', async () => {

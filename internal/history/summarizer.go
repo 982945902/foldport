@@ -39,6 +39,7 @@ const (
 	summarySavingsDivisor = 10 // minimum fraction of the live prompt reclaimed below pressure
 	summaryPressure       = 75 // apply before clients compact at 80% of the window
 	summaryMaxDelay       = 5 * time.Minute
+	assistedFollowupWait  = 30 * time.Second
 )
 
 type summaryOwner struct {
@@ -65,6 +66,12 @@ type summaryBatch struct {
 	boundary string
 	memory   string
 	cooldown time.Duration
+	partial  bool
+
+	followupMu    sync.Mutex
+	followupUntil time.Time
+	followupAfter int
+	followupProof string
 }
 
 // One batch can wait while a second is generated. Both are published together.
@@ -241,8 +248,9 @@ func (s *Summarizer) generate(parent context.Context, job *summaryJob, inputs []
 	if len(spans) > 1 {
 		corroborate(parts, spans)
 	}
+	partial := len(parts) < len(inputs)
 	cooldown := time.Duration(0)
-	if len(parts) < len(inputs) {
+	if partial {
 		cooldown = summaryCooldown
 	} else if p.TokenTrigger && saved < minAutoSavings {
 		cooldown = autoFoldCooldown
@@ -254,7 +262,7 @@ func (s *Summarizer) generate(parent context.Context, job *summaryJob, inputs []
 		if job.ready[0] != nil {
 			i = 1
 		}
-		job.ready[i] = &summaryBatch{parts: parts, readyAt: now, boundary: p.compactionBoundary, memory: p.memoryRevision(), cooldown: cooldown}
+		job.ready[i] = &summaryBatch{parts: parts, readyAt: now, boundary: p.compactionBoundary, memory: p.memoryRevision(), cooldown: cooldown, partial: partial}
 	} else {
 		job.retryAt = now.Add(cooldown)
 	}

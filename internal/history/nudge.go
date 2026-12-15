@@ -58,6 +58,100 @@ func (t *modelTurn) offer(ctx context.Context, p Policy, offered *bool, s *Summa
 	return out, started, err
 }
 
+// A partially successful worker can share one projection with the primary
+// model's next submission. Only wait when there is a substantially larger
+// remainder to offer on the same live tool continuation.
+func (t *modelTurn) holdForAssistedFollowup(ctx context.Context, p Policy, batch *summaryBatch, now time.Time, savings int, offered *bool) ([]byte, bool, error) {
+	if t.ttl != 0 || p.window <= 0 || p.ompAgentTurn || !toolContinuation(t.items) ||
+		now.Sub(batch.readyAt) >= summaryLifetime-assistedFollowupWait {
+		return nil, false, nil
+	}
+	tokens := p.tokensForView(t.body, t.items, t.views)
+	// Reclaim an eighth of the live input immediately, even below pressure.
+	if tokens >= p.window*summaryPressure/100 || savings >= max(minAutoSavings, tokens/8) {
+		return nil, false, nil
+	}
+	tool, structured := compressionTool(t.body)
+	if !structured || p.QuietReceipts && quietResultBatch(t.items) {
+		return nil, false, nil
+	}
+
+	batch.followupMu.Lock()
+	defer batch.followupMu.Unlock()
+	if !batch.followupUntil.IsZero() && !now.Before(batch.followupUntil) {
+		return nil, false, nil
+	}
+	store, session := t.owner.store, t.owner.session
+	replay, err := loadOfferNotices(ctx, store, session, t.ttl, t.body, t.items, t.views, p)
+	if replay.historyChanged {
+		p.nudges.Reset(store, session)
+	}
+	if err != nil || len(replay.notices) == 0 {
+		return nil, false, err
+	}
+	last := replay.notices[len(replay.notices)-1]
+	if !batch.followupUntil.IsZero() {
+		if last.After != len(t.items)-replay.base || last.After != batch.followupAfter || last.Proof != batch.followupProof {
+			return nil, false, nil
+		}
+		if err := t.layerSummaries(ctx, &p); err != nil {
+			return nil, false, err
+		}
+		out, err := renderAuthored(ctx, t.body, t.items, t.views, nil, "", p, false, offered, replay)
+		return out, true, err
+	}
+	if replay.full {
+		return nil, false, nil
+	}
+	// Reoffer only ranges from the preceding authenticated notice and keep
+	// the generated ranges out of this offer.
+	remaining, pending := nudgeCandidates(t.body, t.items, replay.remaining(t), p.QuietReceipts)
+	if pending < max(minAutoSavings, 2*savings) {
+		return nil, false, nil
+	}
+	proof := grantProof(ctx, session, t.body, t.items, t.eligibility)
+	_, offers, err := syncAuthoredOffers(ctx, store, session, t.ttl, remaining, true, 0, true, proof, p)
+	if err != nil || len(offers) == 0 {
+		return nil, false, err
+	}
+	if err := t.layerSummaries(ctx, &p); err != nil {
+		return nil, false, err
+	}
+	past := len(t.items)
+	anchor, err := replay.anchor(past)
+	if err != nil {
+		return nil, false, err
+	}
+	replay.trackRanges = true
+	sent := false
+	out, err := renderAuthored(ctx, t.body, t.items, t.views, offers, tool, p, true, &sent, replay)
+	if err != nil || !sent {
+		return nil, false, err
+	}
+	if offered != nil {
+		*offered = true
+	}
+	batch.followupUntil = time.Now().Add(assistedFollowupWait)
+	batch.followupAfter = past - replay.base
+	batch.followupProof = anchor
+	slog.InfoContext(ctx, "foldport history summary awaiting primary follow-up", "session", session, "request_id", p.offerTrace.RequestID,
+		"profile", p.offerTrace.Profile, "group", p.offerTrace.Group, "offers", len(offers), "estimated_saved_tokens", savings)
+	return out, true, nil
+}
+
+func toolContinuation(items []item) bool {
+	for i := len(items) - 1; i >= 0; i-- {
+		it := items[i]
+		if it.user || it.kind == "assistant" || it.kind == "call" {
+			return false
+		}
+		if it.kind == "result" {
+			return true
+		}
+	}
+	return false
+}
+
 func applySubmittedFolds(ctx context.Context, store *archive.Store, session string, body []byte, items []item, views []archive.FoldView, p Policy, now time.Time) ([]archive.FoldView, error) {
 	if !p.BatchApplySubmitted {
 		for _, view := range views {

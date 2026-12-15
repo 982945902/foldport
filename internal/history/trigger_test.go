@@ -471,4 +471,14 @@ func TestBranchNoteMovesWithoutInvalidatingHistory(t *testing.T) {
 			t.Fatalf("note at %d changed the fold or reissued its offer", index)
 		}
 	}
+	const note = `{"role":"user","content":[{"type":"input_text","text":"[Foldport branch notes]\nremember"}]}`
+	body := fmt.Appendf(nil, `{"input":[%s,%s,%s,%s,%s,%s]}`, start, note, question, note, block, tail)
+	proof := fmt.Sprintf("1:%x,3:%x", sha256.Sum256([]byte(note)), sha256.Sum256([]byte(note)))
+	for _, header := range []string{proof, proof[:66], proof + ",bad", proof[67:] + "," + proof[:66], ""} {
+		p.BranchNote = header
+		out, err := Project(ctx, store, session, 0, body, p)
+		if err != nil || bytes.Contains(out, []byte(summary)) != (header == proof) || bytes.Count(out, []byte(note)) != 2 {
+			t.Fatalf("multiple notes must not hide a user copy: header=%s err=%v", header, err)
+		}
+	}
 }

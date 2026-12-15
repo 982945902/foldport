@@ -35,7 +35,7 @@ type Policy struct {
 	EarlyOffers         bool                      `json:"-"` // opt-in adaptive_history decision for this request
 	ToolSavings         map[int]int               `json:"-"` // original input positions reserved by a later tool projection
 	Memory              *ompwire.Memory           `json:"-"`
-	BranchNote          string                    `json:"-"` // native input index and digest of one transient note
+	BranchNote          string                    `json:"-"` // ordered native input index:digest pairs
 	Learning            *ompwire.Learning         `json:"-"`
 	MemoryItems         map[int]ompwire.NoteKinds `json:"-"`
 	window              int

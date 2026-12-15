@@ -223,7 +223,7 @@ function prepareOMPContext(context) {
 
 function restoreOMPContext(payload, marker) {
   if (!marker || !Array.isArray(payload.input)) return;
-  let note;
+  const notes = [];
   for (let i = 0; i < payload.input.length; i++) {
     const item = payload.input[i];
     const part = item.content?.[0];
@@ -231,9 +231,9 @@ function restoreOMPContext(payload, marker) {
     const text = part.text.slice(marker.length);
     const role = text.startsWith('<kata_todo>\n') ? 'developer' : 'user';
     payload.input[i] = { ...item, role, content: [{ ...part, text }] };
-    if (role === 'user') note = note === undefined ? payload.input[i] : null;
+    if (role === 'user') notes.push(payload.input[i]);
   }
-  return note;
+  return notes.length ? notes : undefined;
 }
 
 export function loadFoldportClientConfig(filename) {
@@ -572,7 +572,7 @@ export function registerFoldport(pi, {
         maxInFlightRequests: {}, beforeDispatch: undefined,
         async onPayload(payload, _wireModel, signal) {
           binding.owner = undefined;
-          const note = restoreOMPContext(payload, omp?.marker);
+          const notes = restoreOMPContext(payload, omp?.marker);
           const prepared = await request.run(binding, () => options.onPayload?.(payload, model, signal)) ?? payload;
           const owner = binding.owner;
           let body = filterTools(prepared, owner?.registered ?? registered, owner?.selection) ?? prepared;
@@ -598,9 +598,15 @@ export function registerFoldport(pi, {
           }
           if (binding.native) {
             body.biliJevHostSession = owner.id;
-            if (owner.memory && note && Array.isArray(body.input)) {
-              const index = body.input.indexOf(note);
-              if (index >= 0) owner.note = `${index}:${createHash('sha256').update(JSON.stringify(note)).digest('hex')}`;
+            if (owner.memory && notes && Array.isArray(body.input)) {
+              const proofs = [];
+              let index = -1;
+              for (const note of notes) {
+                index = body.input.indexOf(note, index + 1);
+                if (index < 0) break;
+                proofs.push(`${index}:${createHash('sha256').update(JSON.stringify(note)).digest('hex')}`);
+              }
+              if (proofs.length === notes.length) owner.note = proofs.join(',');
             }
             if (owner.learn) owner.items = body.input;
             if (process.env.BILI_JEV_CCR === '1') delete body.biliJevCcr;

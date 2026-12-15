@@ -183,33 +183,49 @@ func leadingInstructions(items []item) int {
 
 // Only a native, request-bound note may be omitted. All other items, including
 // user copies of the note, retain their original bytes in the rolling digest.
-func (p Policy) anchorLayout(body []byte, items []item) (base, skip int) {
-	base = leadingInstructions(items)
-	index, digest, ok := strings.Cut(p.BranchNote, ":")
+func (p Policy) anchorLayout(body []byte, items []item) (int, []int) {
+	base := leadingInstructions(items)
+	if p.BranchNote == "" || len(p.BranchNote) > 640 {
+		return base, nil
+	}
+	var skip []int
+	for _, proof := range strings.Split(p.BranchNote, ",") {
+		i := verifiedNote(proof, body, items, base)
+		if i < 0 || len(skip) >= 8 || len(skip) > 0 && i <= skip[len(skip)-1] {
+			return base, nil
+		}
+		skip = append(skip, i)
+	}
+	for len(skip) != 0 && skip[0] == base {
+		base += 1 + leadingInstructions(items[base+1:])
+		skip = skip[1:]
+	}
+	return base, skip
+}
+
+func verifiedNote(proof string, body []byte, items []item, base int) int {
+	index, digest, ok := strings.Cut(proof, ":")
 	if !ok || len(digest) != sha256.Size*2 {
-		return base, -1
+		return -1
 	}
 	i, err := strconv.Atoi(index)
 	if err != nil || i < base || i >= len(items) || !items[i].user {
-		return base, -1
+		return -1
 	}
 	raw := body[items[i].start:items[i].end]
 	sum := sha256.Sum256(raw)
 	if hex.EncodeToString(sum[:]) != digest {
-		return base, -1
+		return -1
 	}
 	var note struct{ Content []struct{ Type, Text string } }
 	if json.Unmarshal(raw, &note) != nil || len(note.Content) != 1 || note.Content[0].Type != "input_text" ||
 		!strings.HasPrefix(note.Content[0].Text, ompwire.BranchNotesHeader) {
-		return base, -1
+		return -1
 	}
-	if i == base {
-		return i + 1 + leadingInstructions(items[i+1:]), -1
-	}
-	return base, i
+	return i
 }
 
-func foldAnchors(ctx context.Context, session string, body []byte, items []item, base, skip int) func(int) (string, error) {
+func foldAnchors(ctx context.Context, session string, body []byte, items []item, base int, skips []int) func(int) (string, error) {
 	h := sha256.New()
 	fmt.Fprintf(h, "%d:%s:", len(session), session)
 	last := 0
@@ -226,7 +242,10 @@ func foldAnchors(ctx context.Context, session string, body []byte, items []item,
 		}
 		end := items[past-1].end
 		position := past - base
-		if skip >= 0 && past > skip {
+		for _, skip := range skips {
+			if past <= skip {
+				break
+			}
 			position--
 			if last < items[skip].end {
 				// Omit the note and its preceding comma, keeping the next separator.
@@ -244,7 +263,8 @@ func foldAnchors(ctx context.Context, session string, body []byte, items []item,
 
 func grantProof(ctx context.Context, session string, body []byte, items []item, p Policy) archive.FoldOfferProof {
 	var anchor func(int) (string, error)
-	var base, skip, limit int
+	var base, limit int
+	var skip []int
 	initialized := false
 	return func(past int) (string, error) {
 		if !initialized {
@@ -272,7 +292,10 @@ func grantProof(ctx context.Context, session string, body []byte, items []item, 
 			return "", nil
 		}
 		past += base
-		if skip >= 0 && past > skip {
+		for _, i := range skip {
+			if past <= i {
+				break
+			}
 			past++
 		}
 		if past > limit {

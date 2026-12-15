@@ -50,7 +50,7 @@ func loadOfferNotices(ctx context.Context, store *archive.Store, session string,
 	}
 	replay := offerNoticeReplay{
 		store: store, session: session, profile: p.offerTrace.Profile, ttl: ttl, base: base,
-		anchor: foldAnchors(ctx, session, body, items, base, -1),
+		anchor: foldAnchors(ctx, session, body, items, base, nil),
 		log:    offerNoticeLog{Boundary: p.compactionBoundary, Memory: p.memoryRevision()},
 	}
 	for _, view := range views {
@@ -71,7 +71,7 @@ func loadOfferNotices(ctx context.Context, store *archive.Store, session string,
 		if sameContext && len(saved.Ranges) != 0 && len(saved.Notices) != 0 {
 			last := saved.Notices[len(saved.Notices)-1]
 			if last.After > 0 && last.After < len(items)-base {
-				proof, err := foldAnchors(ctx, session, body, items, base, -1)(base + last.After)
+				proof, err := foldAnchors(ctx, session, body, items, base, nil)(base + last.After)
 				if err != nil {
 					return replay, err
 				}

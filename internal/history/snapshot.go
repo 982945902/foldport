@@ -33,6 +33,7 @@ type BranchSnapshot struct {
 	entries    map[string]journalNode
 	branch     ompwire.Branch
 	placements map[string]snapshotSpan
+	frames     *compactFrames
 }
 
 type journalNode struct {
@@ -101,6 +102,7 @@ func (s *BranchSnapshot) Open() error {
 	}
 	defer f.Close()
 	s.offset, s.session, s.placements, s.branch = 0, "", nil, ompwire.Branch{}
+	s.frames = nil
 	s.file, err = f.Stat()
 	if err != nil {
 		return err
@@ -191,6 +193,10 @@ func (s *BranchSnapshot) read(f *os.File) error {
 		if n.boundary {
 			clear(s.entries)
 			s.placements = nil
+			s.frames = nil
+			if e.Type == "compaction" {
+				s.frames = readCompactFrames(line)
+			}
 		}
 		if e.Type == "message" && e.Message.Role == "toolResult" {
 			var parts []struct{ Type, Text string }
@@ -279,6 +285,9 @@ func (s *BranchSnapshot) proofs(b ompwire.Branch) (map[string]resultProof, bool)
 	}
 	if b.Lineage != s.branch.Lineage || !seen[s.branch.Tip] {
 		s.placements = nil
+		if s.frames != nil {
+			s.frames.spans = nil
+		}
 	}
 	s.branch = b
 	return proofs, true
@@ -310,7 +319,7 @@ func (p Policy) replaySnapshot(ctx context.Context, store *archive.Store, sessio
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(strict) == 0 && len(s.placements) == 0 {
+	if len(strict) == 0 && len(s.placements) == 0 && (s.frames == nil || len(s.frames.spans) == 0) {
 		return strict
 	}
 	if s.file == nil {
@@ -349,7 +358,8 @@ func (p Policy) replaySnapshot(ctx context.Context, store *archive.Store, sessio
 	for i := base; i < units[len(units)-1].Past; i++ {
 		it := items[i]
 		shaken[i+1] = shaken[i]
-		if i == skip {
+		if len(skip) != 0 && i == skip[0] {
+			skip = skip[1:]
 			continue
 		}
 		raw := body[it.start:it.end]
@@ -395,24 +405,16 @@ func (p Policy) replaySnapshot(ctx context.Context, store *archive.Store, sessio
 	}
 	var aliases []archive.FoldOffer
 	wanted := make(map[int]snapshotSpan)
-	for key, span := range s.placements {
-		i, ok := positions[key]
-		if !ok || before[i] != span.prefix {
-			continue
-		}
-		first := i - span.offset
+	bind := func(first int, span snapshotSpan) {
 		past := first + span.length
 		lo, left := starts[first]
 		hi, right := ends[past]
-		if !left || !right || lo > hi || shaken[past] <= span.shaken || units[lo].StartRef == span.start && units[hi].EndRef == span.end {
-			continue
-		}
-		if spanHash(first, past) != span.content {
-			continue
+		if !left || !right || lo > hi || units[lo].StartRef == span.start && units[hi].EndRef == span.end {
+			return
 		}
 		j, _ := slices.BinarySearchFunc(strict, first, func(v archive.FoldView, n int) int { return v.Past - 1 - n })
 		if j < len(strict) && strict[j].First < past {
-			continue
+			return
 		}
 		if aliases == nil {
 			aliases = slices.Clone(units)
@@ -420,6 +422,21 @@ func (p Policy) replaySnapshot(ctx context.Context, store *archive.Store, sessio
 		aliases[lo].StartRef = span.start
 		aliases[hi].EndRef = span.end
 		wanted[first] = span
+	}
+	for key, span := range s.placements {
+		i, ok := positions[key]
+		if !ok || before[i] != span.prefix {
+			continue
+		}
+		first := i - span.offset
+		past := first + span.length
+		if first >= base && past <= len(items) && shaken[past] > span.shaken && spanHash(first, past) == span.content {
+			bind(first, span)
+		}
+	}
+	if s.frames != nil && p.branch.Boundary != "" && base < len(items) && items[base].user {
+		root := items[base]
+		s.frames.replay(body[root.start:root.end], base, digests, units, starts, ends, strict, bind)
 	}
 	if aliases == nil {
 		return strict

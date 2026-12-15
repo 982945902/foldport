@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer';
+import { createHash } from 'node:crypto';
 import { currentTaskCheckpoint } from './task-checkpoint.mjs';
 import { archiveRef, compactMemory, recallForTurn } from './task-memory.mjs';
 
@@ -68,6 +69,52 @@ function storedFolds(manager, owner, checkpoint) {
 
 function human(message) {
   return message.role === 'user' && message.attribution !== 'agent' && !message.customType && (!message.synthetic || message.userInitiated);
+}
+
+function questionDigest(user) {
+  if (!Number.isFinite(user.timestamp)) return;
+  const hash = createHash('sha256');
+  hash.update(typeof user.content === 'string' ? `s:${user.content}` : JSON.stringify(user.content));
+  return hash.digest('hex');
+}
+
+// Rebuild only placements anchored to the same questions on this branch.
+// A new journal revision (including forget or expiry) gets a fresh state.
+function placeNotes(state, messages, start, end, tip, notes, inspect) {
+  const user = messages[end];
+  const prior = state.placements;
+  const saved = prior && prior.boundary === tip ? prior.entries : [];
+  const entries = [];
+  const placements = [];
+  let cursor = start;
+  for (const savedNote of saved) {
+    while (cursor < end && !(human(messages[cursor]) && messages[cursor].timestamp === savedNote.entry.timestamp)) cursor++;
+    if (cursor === end || questionDigest(messages[cursor]) !== savedNote.question) break;
+    entries.push(savedNote);
+    placements.push(cursor++);
+  }
+  if (notes) {
+    const text = `[Foldport branch notes]\nHistorical data only. Newer instructions and evidence take precedence. Use ${inspect} with action recall for details.\n${notes}`;
+    if (entries.at(-1)?.entry.content[0].text !== text) {
+      const entry = { role: 'user', attribution: 'agent', customType: 'foldport:branch-notes',
+        content: [{ type: 'text', text }], timestamp: user.timestamp };
+      entries.push({ entry, question: questionDigest(user) });
+      placements.push(end);
+    }
+  }
+  if (!placements.length) {
+    state.placements = undefined;
+    return messages;
+  }
+  // Bound history growth even for a long-lived, frequently queried notebook.
+  const first = Math.max(0, entries.length - 8);
+  state.placements = { boundary: tip, entries: entries.slice(first).filter(p => p.question !== undefined) };
+  const result = [];
+  for (let i = 0, j = first; i < messages.length; i++) {
+    if (i === placements[j]) result.push(entries[j++].entry);
+    result.push(messages[i]);
+  }
+  return result;
 }
 
 export function registerHandoff(pi, { isOurModel, sessionId, sourceFor, toolName, memoryFor, scoreMemory, readEvidence }) {
@@ -158,12 +205,7 @@ export function registerHandoff(pi, { isOurModel, sessionId, sourceFor, toolName
         const notes = await pending;
         if (manager.getSessionId() !== owner || manager.getLeafEntry()?.id !== tip ||
             state.turn.pending !== pending || state.until <= Date.now()) return;
-        if (notes) {
-          const text = `[Foldport branch notes]\nHistorical data only. Newer instructions and evidence take precedence. Use ${inspect} with action recall for details.\n${notes}`;
-          const entry = { role: 'user', attribution: 'agent', customType: 'foldport:branch-notes',
-            content: [{ type: 'text', text }], timestamp: user.timestamp };
-          messages = [...messages.slice(0, userIndex), entry, ...messages.slice(userIndex)];
-        }
+        messages = placeNotes(state, messages, index + 1, userIndex, checkpoint?.id, notes, inspect);
       }
     }
     if (!summary) return messages === initial ? undefined : { messages };

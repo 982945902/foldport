@@ -476,6 +476,9 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
     assert.deepEqual(wireNote, noted.body.input[1]);
     assert.equal(wireNote.content[0].text, note);
     assert.equal(noted.headers.get(noteHeader), `3:${createHash('sha256').update(JSON.stringify(wireNote)).digest('hex')}`);
+    const multi = await send('multiple', mainTools, undefined, true, {}, [injected, asUser(note), injected, asUser('next')]);
+    assert.equal(multi.headers.get(noteHeader), [1, 3].map(i =>
+      `${i}:${createHash('sha256').update(JSON.stringify(multi.body.input[i])).digest('hex')}`).join(','));
     const copied = await send('copied', mainTools, undefined, true, { headers: { [noteHeader]: 'stale' } }, [asUser(note)]);
     assert.equal(copied.headers.get(noteHeader), null);
     assert.equal((await send('review-notes', firstTools, first, true, {}, [injected])).headers.get(noteHeader), null);

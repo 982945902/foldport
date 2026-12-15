@@ -121,6 +121,12 @@ func projectModelTurn(ctx context.Context, store *archive.Store, session string,
 		batch, remaining := matchReadySummaries(t.available, body, items, ready)
 		t.available = remaining
 		reason := s.applyReason(ready[0], now, p, items, tokens, batch.savedTokens)
+		if s.cfg.FallbackAfterOffer && len(batch.folds) > 0 && ready[0].partial {
+			out, held, err := t.holdForAssistedFollowup(ctx, p, ready[0], now, batch.savedTokens, offered)
+			if err != nil || held {
+				return out, false, err
+			}
+		}
 		if len(batch.folds) == 0 || reason != "" {
 			if len(batch.folds) != 0 {
 				if err := batch.publish(ctx, &t); err != nil {
@@ -139,15 +145,8 @@ func projectModelTurn(ctx context.Context, store *archive.Store, session string,
 			pendingSavings = batch.savedTokens
 		}
 	}
-	if tokenTrigger && ttl == 0 && p.SummaryBudgetTokens > 0 && len(t.views) > 0 {
-		p.layer, err = LayerSummaries(ctx, store, session, t.views, p.SummaryBudgetTokens, body, p.Memory)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, false, ctx.Err()
-			}
-			// A missing retrieval path cannot justify dropping an existing summary.
-			slog.WarnContext(ctx, "foldport summary indexing failed", "request_id", p.offerTrace.RequestID, "error", err)
-		}
+	if err := t.layerSummaries(ctx, &p); err != nil {
+		return nil, false, err
 	}
 	if manual {
 		return t.offer(ctx, p, offered, s)
@@ -165,6 +164,22 @@ func projectModelTurn(ctx context.Context, store *archive.Store, session string,
 		}
 	}
 	return projected, started, nil
+}
+
+func (t *modelTurn) layerSummaries(ctx context.Context, p *Policy) error {
+	if !p.TokenTrigger || p.window <= 0 || t.ttl != 0 || p.SummaryBudgetTokens <= 0 || len(t.views) == 0 {
+		return nil
+	}
+	var err error
+	p.layer, err = LayerSummaries(ctx, t.owner.store, t.owner.session, t.views, p.SummaryBudgetTokens, t.body, p.Memory)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// A missing retrieval path cannot justify dropping an existing summary.
+		slog.WarnContext(ctx, "foldport summary indexing failed", "request_id", p.offerTrace.RequestID, "error", err)
+	}
+	return nil
 }
 
 func (s *Summarizer) schedule(ctx context.Context, t *modelTurn, p Policy, tokens int, ready summaryReady) bool {
