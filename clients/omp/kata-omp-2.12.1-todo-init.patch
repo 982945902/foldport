@@ -1,0 +1,80 @@
+--- a/plugins/oh-my-pi/kata.ts
++++ b/plugins/oh-my-pi/kata.ts
+@@ -214,6 +214,7 @@
+ 	}
+ 	const enter = async (ctx: any) => { see(ctx); await syncJobs(ctx); };
+ 
++	const phases = z.array(z.object({ phase: z.string(), items: z.array(z.string()).min(1) }));
+ 	pi.registerTool({
+ 		name: "todo",
+ 		label: "Todo (kata カタ)",
+@@ -221,7 +222,8 @@
+ 		approval: "read",
+ 		parameters: z.object({
+ 			op: z.enum(TODO_OPS),
+-			list: z.array(z.object({ phase: z.string(), items: z.array(z.string()).min(1) })).optional().describe(TODO_PARAMS.list),
++			list: z.union([phases, z.array(z.string())]).optional().describe("init: [{phase, items}] or flat task strings; use one of list, phases, items"),
++			phases: phases.optional().describe("init: alias of list for [{phase, items}]"),
+ 			task: z.string().optional().describe(TODO_PARAMS.task),
+ 			phase: z.string().optional(),
+ 			items: z.array(z.string()).optional().describe(TODO_PARAMS.items),
+@@ -233,6 +235,18 @@
+ 			evidence: z.array(z.string()).optional().describe(TODO_PARAMS.evidence),
+ 		}),
+ 		async execute(_id: string, params: any, signal: AbortSignal | undefined, onUpdate: any, ctx: any) {
++			if (params.op === "init") {
++				if ([params.list, params.phases, params.items].filter(v => v?.length).length > 1) {
++					throw new Error("todo init: supply only one of list, phases or items");
++				}
++				if (params.phases?.length) {
++					const { phases, ...rest } = params;
++					params = { ...rest, list: phases };
++				} else if (typeof params.list?.[0] === "string") {
++					const { list, ...rest } = params;
++					params = { ...rest, items: list };
++				}
++			}
+ 			await enter(ctx);
+ 			if (!main(ctx)) await nextUseOf(ctx);
+ 			const record = !main(ctx) ? store.of(ctx) : undefined;
+--- a/plugins/oh-my-pi/tsp.ts
++++ b/plugins/oh-my-pi/tsp.ts
+@@ -44,10 +44,11 @@
+ const where = (view: PlanView) => view.local ? "session-local" : view.parent ?? "tickets";
+ 
+ // While the call runs: `Todo <op> <task|phase> <n items>`, as omp's own todo call reads.
+-export function describeTodoCall(args: { op?: unknown; task?: unknown; phase?: unknown; items?: unknown; list?: unknown } | undefined) {
++export function describeTodoCall(args: { op?: unknown; task?: unknown; phase?: unknown; items?: unknown; list?: unknown; phases?: unknown } | undefined) {
+ 	const parts = [typeof args?.op === "string" ? args.op : "update"];
+ 	for (const name of [args?.task, args?.phase]) if (typeof name === "string" && name) parts.push(name);
+-	const items = Array.isArray(args?.list) ? args.list.reduce((n: number, phase: any) => n + (Array.isArray(phase?.items) ? phase.items.length : 0), 0) : Array.isArray(args?.items) ? args.items.length : 0;
++	const list = [args?.list, args?.phases, args?.items].find(value => Array.isArray(value) && value.length);
++	const items = Array.isArray(list) ? list.reduce((n: number, phase: any) => n + (typeof phase === "string" ? 1 : Array.isArray(phase?.items) ? phase.items.length : 0), 0) : 0;
+ 	if (items) parts.push(`${items} item${items === 1 ? "" : "s"}`);
+ 	return { tool: { title: "Todo", target: parts.join(" "), targetKind: "text" } };
+ }
+--- /dev/null
++++ b/tests/omp-init.test.ts
+@@ -0,0 +1,22 @@
++import { expect, test } from "bun:test";
++import { realKata, unique } from "./kata-fixture";
++import { ompHost } from "./omp-host";
++import { describeTodoCall } from "../plugins/oh-my-pi/tsp";
++
++const { scratch, run, show } = realKata({prefix: 'todo-init', author: 'v2-builder', project: 'todo-init', adopt: true});
++const tasks = ['Read request', 'Check results'];
++for (const input of [{ phases: [{phase:'Build',items:tasks}] }, {list:tasks,phase:'Build'}, {list:[{phase:'Build',items:tasks}]}, {items:tasks,phase:'Build'}]) {
++  test(`todo init persists exact tasks and phase: ${JSON.stringify(input)}`, async () => {
++    const sid = `todo-${unique()}`;
++    const app = ompHost({run:(args,opts)=>run(args,opts.cwd,opts.timeout),cwd:`${scratch}/workspace`,sid,sessionFile:`${scratch}/${sid}.jsonl`});
++    await app.event('session_start');
++    const result = await app.call({op:'init', ...input});
++    expect(result.isError).toBeUndefined();
++    expect(result.details.kata.phases.map((p:any)=>p.name)).toEqual(['Build']);
++    expect((await show(result.details.kata.parent)).children.map((c:any)=>c.title)).toEqual(tasks);
++    expect(describeTodoCall({op:'init',...input}).tool.target).toEndWith('2 items');
++    await expect(app.call({op:'init', phases:[{phase:'Bad',items:['Lost']}],items:['Other'],replace:true})).rejects.toThrow('only one');
++    expect((await show(result.details.kata.parent)).children.map((c:any)=>c.title)).toEqual(tasks);
++    await app.event('session_shutdown');
++  });
++}
