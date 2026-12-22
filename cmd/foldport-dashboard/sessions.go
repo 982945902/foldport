@@ -425,7 +425,8 @@ func openOMP(ctx context.Context, byKey map[string]*session) bool {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	var stderr strings.Builder
-	cmd := exec.CommandContext(ctx, "lsof", "-nP", "-c", "omp", "-Fpn")
+	// Tern launches omp/versions/<version>, so macOS reports the version as COMMAND.
+	cmd := exec.CommandContext(ctx, "lsof", "-nP", "-c", "omp", "-c", `/^[0-9]+\.[0-9]+\.[0-9]+/`, "-Fpcfn")
 	cmd.Stderr = &stderr
 	data, err := cmd.Output()
 	if err != nil {
@@ -445,14 +446,29 @@ func applyOpenOMP(fields string, byKey map[string]*session) {
 	// Prefer that lock's PID if a different process has the journal open.
 	owners := make(map[*session]bool)
 	var pid int
+	var command string
+	var executable, accepted bool
 	for rest := fields; rest != ""; {
 		var line string
 		line, rest, _ = strings.Cut(rest, "\n")
 		if strings.HasPrefix(line, "p") {
 			pid, _ = strconv.Atoi(line[1:])
+			command, executable, accepted = "", false, false
 			continue
 		}
-		if pid <= 0 || !strings.HasPrefix(line, "n") {
+		if strings.HasPrefix(line, "c") {
+			command = line[1:]
+			accepted = command == "omp"
+			continue
+		}
+		if strings.HasPrefix(line, "f") {
+			executable = line == "ftxt"
+			continue
+		}
+		if !accepted && executable && strings.HasPrefix(line, "n") && strings.HasSuffix(line, "/omp/versions/"+command) {
+			accepted = true
+		}
+		if !accepted || pid <= 0 || !strings.HasPrefix(line, "n") {
 			continue
 		}
 		match := sessionOwnerFile.FindStringSubmatch(line)

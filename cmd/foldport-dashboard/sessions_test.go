@@ -21,8 +21,10 @@ func TestOpenOMPSessionOwners(t *testing.T) {
 		sessionKey(legacy):   {},
 		sessionKey(advisor):  {},
 	}
-	applyOpenOMP("p62360\n"+lock+lockOnly+".lock\n"+lock+both+".lock\n"+
-		"p12345\n"+agent+both+".jsonl\n"+agent+legacy+".jsonl\n"+agent+advisor+"/__advisor.jsonl\n", byKey)
+	applyOpenOMP("p62360\ncomp\n"+lock+lockOnly+".lock\n"+lock+both+".lock\n"+
+		"p12345\nc19.8.9\nftxt\nn/Users/me/Library/Application Support/Tern/omp/versions/19.8.9\nf12\n"+
+		agent+both+".jsonl\n"+agent+legacy+".jsonl\n"+agent+advisor+"/__advisor.jsonl\n"+
+		"p23456\nc19.8.9\nftxt\nn/other/versions/19.8.9\nf12\nn/tmp/omp/versions/19.8.9\n"+agent+legacy+".jsonl\n"+lock+advisor+".lock\n", byKey)
 
 	for id, pid := range map[string]int{lockOnly: 62360, both: 62360, legacy: 12345} {
 		if s := byKey[sessionKey(id)]; s.PID != pid || !s.OMP || s.ID != id {
