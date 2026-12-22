@@ -31,7 +31,7 @@ func (s *Summarizer) Project(ctx context.Context, store *archive.Store, session 
 	return projectModelTurn(ctx, store, session, ttl, body, p, s, nil)
 }
 
-func projectModelTurn(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, p Policy, s *Summarizer, offered *bool) ([]byte, bool, error) {
+func projectModelTurn(ctx context.Context, store *archive.Store, session string, ttl time.Duration, body []byte, p Policy, s *Summarizer, offered *bool) (out []byte, started bool, err error) {
 	owner := summaryOwner{store, session}
 	manual := s == nil || s.cfg.FallbackAfterOffer
 	tokenTrigger := p.TokenTrigger && p.window > 0
@@ -102,7 +102,19 @@ func projectModelTurn(ctx context.Context, store *archive.Store, session string,
 		return body, false, err
 	}
 	if p.snapshot != nil {
-		views = p.replaySnapshot(ctx, store, session, body, items, units, views)
+		var rewrite frameRewrite
+		views = p.replaySnapshot(ctx, store, session, body, items, units, views, &rewrite)
+		if rewrite.end > 0 {
+			// Canonicalize only the forwarded body, never the grant or archive.
+			defer func() {
+				if err == nil && len(out) >= rewrite.end && bytes.Equal(out[:rewrite.end], body[:rewrite.end]) {
+					buf := make([]byte, 0, len(out)-(rewrite.end-rewrite.start)+len(rewrite.marker))
+					buf = append(buf, out[:rewrite.start]...)
+					buf = append(buf, rewrite.marker...)
+					out = append(buf, out[rewrite.end:]...)
+				}
+			}()
+		}
 	}
 	committed := views
 	visible := p.visibleFolds(committed)
@@ -166,7 +178,6 @@ func projectModelTurn(ctx context.Context, store *archive.Store, session string,
 	if ready[1] != nil {
 		return projected, false, nil
 	}
-	var started bool
 	if tokenTrigger {
 		started = s.schedule(ctx, &t, p, textTokens(projected)-p.toolSavings(t.views)-pendingSavings, ready)
 	} else if len(projected) >= p.TriggerBytes {

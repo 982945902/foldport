@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"foldport/internal/archive"
@@ -16,22 +17,23 @@ import (
 // evict the oldest snapcompact frames from an otherwise unchanged first item.
 // Only committed placements use this equivalence. Grants still hash the wire.
 type compactFrames struct {
+	entryID    string
+	split      frameRewrite
 	summary    [32]byte
 	frames     [][32]byte
 	wire, text [32]byte
-	dropped    int
 	spans      map[int]frameSpan // keyed by exclusive end in the current compact epoch
 }
 
 type frameSpan struct {
 	snapshotSpan
-	dropped int
+	wire [32]byte
 }
 
 func readCompactFrames(line []byte) *compactFrames {
 	var entry struct {
-		Method, Summary string
-		PreserveData    struct {
+		ID, Method, Summary string
+		PreserveData        struct {
 			Snapcompact struct {
 				Frames []struct{ Data, MimeType string }
 			}
@@ -44,7 +46,7 @@ func readCompactFrames(line []byte) *compactFrames {
 	if len(frames) == 0 {
 		return nil
 	}
-	f := &compactFrames{summary: sha256.Sum256([]byte(entry.Summary)), frames: make([][32]byte, len(frames))}
+	f := &compactFrames{entryID: entry.ID, summary: sha256.Sum256([]byte(entry.Summary)), frames: make([][32]byte, len(frames))}
 	for i, frame := range frames {
 		digest, ok := strings.CutPrefix(frame.Data, "blob:sha256:")
 		if !ok || frame.MimeType != "image/png" || len(digest) != 64 {
@@ -55,6 +57,37 @@ func readCompactFrames(line []byte) *compactFrames {
 		}
 	}
 	return f
+}
+
+type frameRewrite struct {
+	start, end int
+	marker     string
+}
+
+func omission(n int) string {
+	plural := "s"
+	if n == 1 {
+		plural = ""
+	}
+	return fmt.Sprintf(`{"type":"input_text","text":"[%d image%s omitted: provider image limit]"}`, n, plural)
+}
+
+// OMP can evict previously discarded frames and newly displaced frames in
+// separate passes. Only accept exact markers accounting for the missing PNGs.
+func omissionCount(part []byte) int {
+	s, ok := strings.CutPrefix(string(part), `{"type":"input_text","text":"[`)
+	if !ok {
+		return 0
+	}
+	digits, _, ok := strings.Cut(s, " ")
+	if !ok {
+		return 0
+	}
+	n, err := strconv.Atoi(digits)
+	if err != nil || n <= 0 || string(part) != omission(n) {
+		return 0
+	}
+	return n
 }
 
 // Responses serializes the text parts first, followed by surviving images.
@@ -89,16 +122,32 @@ func (f *compactFrames) identify(raw []byte, wire [32]byte) bool {
 		n--
 	}
 	dropped := len(f.frames) - (len(parts) - n)
-	if dropped > 0 {
-		plural := "s"
-		if dropped == 1 {
-			plural = ""
-		}
-		want := fmt.Sprintf(`{"type":"input_text","text":"[%d image%s omitted: provider image limit]"}`, dropped, plural)
-		if n == 0 || string(parts[n-1]) != want {
+	var split frameRewrite
+	lastText := n
+	for left := dropped; left > 0; {
+		if n == 0 {
 			return false
 		}
+		count := omissionCount(parts[n-1])
+		if count == 0 || count > left {
+			return false
+		}
+		left -= count
 		n--
+	}
+	if lastText-n > 1 {
+		var markers []byte
+		for i, part := range parts[n:lastText] {
+			if i > 0 {
+				markers = append(markers, ',')
+			}
+			markers = append(markers, part...)
+		}
+		start := bytes.LastIndex(raw, markers)
+		if start < 0 {
+			return false
+		}
+		split = frameRewrite{start, start + len(markers), omission(dropped)}
 	}
 	h := sha256.New()
 	matched := false
@@ -115,7 +164,7 @@ func (f *compactFrames) identify(raw []byte, wire [32]byte) bool {
 	if !matched {
 		return false
 	}
-	f.wire, f.text, f.dropped = wire, [32]byte(h.Sum(nil)), dropped
+	f.wire, f.text, f.split = wire, [32]byte(h.Sum(nil)), split
 	return true
 }
 
@@ -127,7 +176,7 @@ func (f *compactFrames) replay(raw []byte, base int, digests [][32]byte, units [
 		f.spans = make(map[int]frameSpan)
 	}
 	for _, v := range strict {
-		f.spans[v.Past] = frameSpan{snapshotSpan: snapshotSpan{start: units[starts[v.First]].StartRef, end: units[ends[v.Past]].EndRef, ref: v.Ref, length: v.Past - v.First}, dropped: f.dropped}
+		f.spans[v.Past] = frameSpan{snapshotSpan: snapshotSpan{start: units[starts[v.First]].StartRef, end: units[ends[v.Past]].EndRef, ref: v.Ref, length: v.Past - v.First}, wire: f.wire}
 	}
 	// Bind the entire prefix through the end, including assistant-only spans.
 	// Never transfer a placement to a changed message, tool result or question.
@@ -143,7 +192,7 @@ func (f *compactFrames) replay(raw []byte, base int, digests [][32]byte, units [
 		if span.prefix == ([32]byte{}) {
 			span.prefix = prefix
 			f.spans[i+1] = span
-		} else if span.dropped != f.dropped && span.prefix == prefix {
+		} else if span.wire != f.wire && span.prefix == prefix {
 			bind(i+1-span.length, span.snapshotSpan)
 		}
 	}

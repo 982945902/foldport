@@ -50,7 +50,8 @@ func TestSnapshotCompactImageBudget(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !bytes.Contains(out, []byte(strings.Join(parts, ","))) {
+		wantRoot := strings.Replace(strings.Join(parts, ","), omission+","+omission, both, 1)
+		if !bytes.Contains(out, []byte(wantRoot)) {
 			t.Fatal("rewrote incoming root")
 		}
 		return out
@@ -73,6 +74,10 @@ func TestSnapshotCompactImageBudget(t *testing.T) {
 	b.Tip = "next"
 	check(run("original", reminder, header, omission, f2), true)
 	check(run("original", reminder, header, both), true)
+	check(run("original", reminder, header, omission, omission), true)
+	check(run("original", reminder, header, omission, omission), true)
+	check(run("original", reminder, header, both, omission), false)
+	check(run("original", reminder, header, omission), false)
 	check(run("edited", reminder, header, omission, f2), false)
 	check(run("original", reminder, header, omission, f1), false)
 	check(run("original", reminder, header, both, f2), false)
@@ -181,6 +186,13 @@ func TestSnapshotReplaysOnlyAttestedShake(t *testing.T) {
 	if err != nil || !strings.Contains(entry.Text, old) || strings.Contains(entry.Text, marker) {
 		t.Fatal("archive did not retain original result", err)
 	}
+	const revised = "[shaken ~7180 tokens — recover: local://88.log (region 2)]"
+	check(run(revised), false)
+	write(fmt.Sprintf(`{"type":"custom","customType":"shake-delta-v1","id":"shake2","parentId":"shake","data":{"ops":[{"kind":"toolResult","level":"elide","toolCallId":"abc|fc","entryId":"result","replacement":%q}]}}
+`, revised))
+	b.Tip = "shake2"
+	check(run(revised), true)
+	check(run(marker), false)
 	b.Tip = "sibling"
 	check(run(marker), false)
 	b.Tip = "result"

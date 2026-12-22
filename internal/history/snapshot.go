@@ -51,9 +51,10 @@ type shakeOp struct {
 }
 
 type snapshotSpan struct {
-	start, end, ref        string
-	length, offset, shaken int
-	prefix, content        [32]byte
+	start, end, ref string
+	length, offset  int
+	shake           [32]byte
+	prefix, content [32]byte
 }
 
 type reasoningSpan struct {
@@ -317,7 +318,7 @@ func resultIdentity(raw []byte, id string, proof resultProof) ([32]byte, bool) {
 
 // Capture only strict placements. An alias retains the archive's pending state
 // for normal batch gating. Grants always use the original request anchors.
-func (p Policy) replaySnapshot(ctx context.Context, store *archive.Store, session string, body []byte, items []item, units []archive.FoldOffer, strict []archive.FoldView) []archive.FoldView {
+func (p Policy) replaySnapshot(ctx context.Context, store *archive.Store, session string, body []byte, items []item, units []archive.FoldOffer, strict []archive.FoldView, rewrite *frameRewrite) []archive.FoldView {
 	s := p.snapshot
 	if len(units) == 0 {
 		return strict
@@ -359,7 +360,9 @@ func (p Policy) replaySnapshot(ctx context.Context, store *archive.Store, sessio
 	}
 	digests := make([][32]byte, len(items))
 	before := make(map[int][32]byte)
-	shaken := make([]int, len(items)+1)
+	// A second elision of the same entry changes its marker, not the number
+	// of elisions. Track the attested wire changes separately from identity.
+	shaken := make([][32]byte, units[len(units)-1].Past+1)
 	for i := base; i < units[len(units)-1].Past; i++ {
 		it := items[i]
 		shaken[i+1] = shaken[i]
@@ -372,13 +375,20 @@ func (p Policy) replaySnapshot(ctx context.Context, store *archive.Store, sessio
 			var replaced bool
 			digests[i], replaced = resultIdentity(raw, it.callID, proofs[it.callID])
 			if replaced {
-				shaken[i+1]++
+				var step [96]byte
+				copy(step[:], shaken[i][:])
+				copy(step[32:], digests[i][:])
+				proof := proofs[it.callID]
+				copy(step[64:], proof.replacement[:])
+				shaken[i+1] = sha256.Sum256(step[:])
 			}
 		} else {
 			digests[i] = sha256.Sum256(raw)
 		}
 		if it.kind == "call" {
-			positions[it.callID] = i
+			if entry := proofs[it.callID].entry; entry != "" {
+				positions[entry] = i
+			}
 			before[i] = [32]byte(prefix.Sum(nil))
 		}
 		if !bytes.HasPrefix(raw, []byte(`{"type":"reasoning",`)) {
@@ -401,9 +411,13 @@ func (p Policy) replaySnapshot(ctx context.Context, store *archive.Store, sessio
 				continue
 			}
 			key := items[i].callID
-			s.placements[key] = snapshotSpan{
+			entry := proofs[key].entry
+			if entry == "" {
+				continue
+			}
+			s.placements[entry] = snapshotSpan{
 				start: units[starts[v.First]].StartRef, end: units[ends[v.Past]].EndRef, ref: v.Ref,
-				length: v.Past - v.First, prefix: before[i], content: spanHash(v.First, v.Past), offset: i - v.First, shaken: shaken[v.Past],
+				length: v.Past - v.First, prefix: before[i], content: spanHash(v.First, v.Past), offset: i - v.First, shake: shaken[v.Past],
 			}
 			break
 		}
@@ -436,13 +450,18 @@ func (p Policy) replaySnapshot(ctx context.Context, store *archive.Store, sessio
 		}
 		first := i - span.offset
 		past := first + span.length
-		if first >= base && past <= len(items) && shaken[past] > span.shaken && spanHash(first, past) == span.content {
+		if first >= base && past <= len(items) && shaken[past] != span.shake && spanHash(first, past) == span.content {
 			bind(first, span)
 		}
 	}
-	if s.frames != nil && p.branch.Boundary != "" && base < len(items) && items[base].user {
+	if s.frames != nil && p.branch.Boundary != "" && s.frames.entryID == p.branch.Boundary && base < len(items) && items[base].user {
 		root := items[base]
 		s.frames.replay(body[root.start:root.end], base, digests, units, starts, ends, strict, bind)
+		if s.frames.wire == digests[base] && s.frames.split.end > 0 {
+			*rewrite = s.frames.split
+			rewrite.start += root.start
+			rewrite.end += root.start
+		}
 	}
 	if len(candidates) == 0 {
 		return strict
