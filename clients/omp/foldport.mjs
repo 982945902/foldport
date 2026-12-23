@@ -14,6 +14,7 @@ import { discoverModels } from './model-catalog.mjs';
 import { runTaskCheckpoint, taskCheckpointTool } from './task-checkpoint.mjs';
 import { branchMemoryReader } from './task-memory.mjs';
 import { loadTools, loadSchemas, projectToolCatalog } from './tool-discovery.mjs';
+import { readShareKey, sharingCall, localHistory } from './shared-history.mjs';
 
 const provider = 'foldport';
 const api = 'foldport-openai-responses'; // A custom stream must not replace the built-in Responses API.
@@ -23,6 +24,7 @@ const requestKey = Symbol.for('foldport.omp.responses.request.v1');
 const request = globalThis[requestKey] ??= new AsyncLocalStorage();
 const runHeader = 'X-Foldport-Omp-Run-Id';
 const noteHeader = 'X-Foldport-Omp-Branch-Note';
+const shareHeader = 'X-Foldport-Share-Key';
 const toolPrefix = '[Foldport] ';
 const advisorToolNames = new Set([
   'foldport_submit_summary', 'foldport_expand', 'foldport_retrieve', 'foldport_search',
@@ -241,7 +243,8 @@ export function loadFoldportClientConfig(filename) {
   if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('Foldport client config must be an object');
   const { base_url: baseUrl, profile, advisor_profile: advisorProfile, advisor_context_budget_tokens: advisorContextBudgetTokens,
     models_file: modelsFile, model_routes: modelRoutes, model_refresh_seconds: modelRefreshSeconds,
-    mcp_schema_threshold_bytes: mcpSchemaThresholdBytes, auto_memory: autoMemory, memory_recall: memoryRecall } = config;
+    mcp_schema_threshold_bytes: mcpSchemaThresholdBytes, auto_memory: autoMemory, memory_recall: memoryRecall,
+    shared_keys_file: sharedKeysFile } = config;
   if (advisorProfile !== undefined && (typeof advisorProfile !== 'string' || !advisorProfile)) {
     throw new Error('advisor_profile must be a nonempty profile name');
   }
@@ -249,7 +252,11 @@ export function loadFoldportClientConfig(filename) {
     throw new Error('models_file must be a nonempty path');
   }
   const path = modelsFile === undefined ? undefined : resolve(dirname(filename), modelsFile);
-  const options = { baseUrl, profile, advisorProfile, advisorContextBudgetTokens, modelRoutes, mcpSchemaThresholdBytes, autoMemory, memoryRecall };
+  if (sharedKeysFile !== undefined && (typeof sharedKeysFile !== 'string' || !sharedKeysFile)) {
+    throw new Error('shared_keys_file must be a nonempty path');
+  }
+  const options = { baseUrl, profile, advisorProfile, advisorContextBudgetTokens, modelRoutes, mcpSchemaThresholdBytes, autoMemory, memoryRecall,
+    sharedKeysFile: sharedKeysFile === undefined ? undefined : resolve(dirname(filename), sharedKeysFile) };
   if (modelRefreshSeconds !== undefined) return { ...options, modelRefreshSeconds, modelCacheFile: path };
   return { ...options, models: path && JSON.parse(readFileSync(path, 'utf8')) };
 }
@@ -271,10 +278,13 @@ export function registerFoldport(pi, {
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   }],
   modelRoutes = {},
-  modelRefreshSeconds, modelCacheFile, mcpSchemaThresholdBytes = 0, autoMemory = false, memoryRecall = false,
+  modelRefreshSeconds, modelCacheFile, mcpSchemaThresholdBytes = 0, autoMemory = false, memoryRecall = false, sharedKeysFile,
 } = {}) {
   if (typeof autoMemory !== 'boolean') throw new Error('auto_memory must be a boolean');
   if (typeof memoryRecall !== 'boolean') throw new Error('memory_recall must be a boolean');
+  if (sharedKeysFile !== undefined && (typeof sharedKeysFile !== 'string' || !sharedKeysFile)) {
+    throw new Error('shared_keys_file must be a nonempty path');
+  }
   if (!Number.isSafeInteger(advisorContextBudgetTokens) || advisorContextBudgetTokens <= 0 || advisorContextBudgetTokens > 2147483647) {
     throw new Error('advisor_context_budget_tokens must be a positive 32-bit integer');
   }
@@ -421,6 +431,7 @@ export function registerFoldport(pi, {
 
   function headersFor(id, initial, requestProfile = profile) {
     const headers = new Headers(initial);
+    headers.delete(shareHeader);
     if (id) headers.set('X-Foldport-Session', id);
     else {
       for (const key of [...headers.keys()]) {
@@ -683,9 +694,10 @@ export function registerFoldport(pi, {
     },
   };
 
-  async function mcp(id, method, params, signal, owner, requestProfile) {
+  async function mcp(id, method, params, signal, owner, requestProfile, shareKey) {
     const headers = headersFor(owner, { 'Content-Type': 'application/json', Accept: 'application/json' }, requestProfile);
     headers.set('X-Foldport-Jev-Ccr', process.env.BILI_JEV_CCR === '1' ? '1' : '0');
+    if (owner && shareKey) headers.set(shareHeader, shareKey);
     const response = await localFetch(mcpUrl, {
       method: 'POST', headers, signal, proxy: false, redirect: 'error',
       body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
@@ -701,8 +713,8 @@ export function registerFoldport(pi, {
     return rpc.result;
   }
 
-  async function executeTool(name, callId, args, signal, owner, requestProfile) {
-    const result = await mcp(callId, 'tools/call', { name, arguments: args }, signal, owner, requestProfile);
+  async function executeTool(name, callId, args, signal, owner, requestProfile, shareKey) {
+    const result = await mcp(callId, 'tools/call', { name, arguments: args }, signal, owner, requestProfile, shareKey);
     const content = result?.content;
     if (!Array.isArray(content) || !content.length || content.some(part => part.type !== 'text' || typeof part.text !== 'string')) {
       throw new Error('Foldport MCP did not return text');
@@ -738,7 +750,13 @@ export function registerFoldport(pi, {
         return runTaskCheckpoint(pi, args, signal, ctx, owner, scoreMemory);
       }
       const run = ctx.agent?.kind === 'main' && feedbackRun?.owner === owner ? feedbackRun : undefined;
-      const result = await executeTool(entry.remote, callId, args, signal, owner);
+      if (entry.remote === 'foldport_history' && args.mount === undefined) {
+        if (ctx.advisor) throw new Error('Local history requires the native OMP session');
+        return localHistory(ctx.sessionManager, args, signal);
+      }
+      const shareKey = !ctx.advisor && sharedKeysFile && sharingCall(entry.remote, args)
+        ? readShareKey(sharedKeysFile, owner) : undefined;
+      const result = await executeTool(entry.remote, callId, args, signal, owner, undefined, shareKey);
       if (run && run === feedbackRun) observeArchiveFeedback(run, entry.remote, args, result.content[0].text);
       return result;
     }));
@@ -798,8 +816,18 @@ export function registerFoldport(pi, {
     const deadline = AbortSignal.timeout(3000);
     const signal = reviewSignal ? AbortSignal.any([reviewSignal, deadline]) : deadline;
     try {
-      const result = await mcp('profile-tools', 'tools/list', {}, signal, entry.owner, entry.profile);
-      entry.tools = result.tools;
+      let shareKey;
+      if (entry === catalog && sharedKeysFile) {
+        try {
+          shareKey = readShareKey(sharedKeysFile, entry.owner);
+        } catch (error) {
+          console.warn(`Foldport sharing disabled for this refresh: ${error.message}`);
+        }
+      }
+      const result = await mcp('profile-tools', 'tools/list', {}, signal, entry.owner, entry.profile, shareKey);
+      entry.tools = result.tools.map(tool => tool.name === 'foldport_history' ? {
+        ...tool, description: `${tool.description} In OMP, omit mount to list current native branch message entry IDs for publishing. Use limit and before_id to page older messages.`,
+      } : tool);
       entry.nextCheck = performance.now() + 30000;
     } catch (error) {
       const timedOut = signal.aborted && (error === signal.reason || error?.name === 'AbortError' || error?.name === 'TimeoutError');

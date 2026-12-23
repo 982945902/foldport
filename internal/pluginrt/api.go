@@ -55,6 +55,8 @@ type Tool struct {
 	InputSchema json.RawMessage `json:"inputSchema"`
 	Target      string          `json:"-"`
 	Approval    string          `json:"x-foldport-approval,omitempty"`
+	// Discover may narrow or hide the caller's copy of the declaration. Kernels enforce access.
+	Discover func(*Call, *Tool) bool `json:"-"`
 }
 
 // Roots receive the caller's inputs. Output selects the value exported to the parent.

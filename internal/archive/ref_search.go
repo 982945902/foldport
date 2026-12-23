@@ -42,6 +42,20 @@ func (s *Store) SearchRef(ctx context.Context, session, ref, query string, limit
 	if err != nil {
 		return nil, err
 	}
+	return literalHits(entry, phrase, limit)
+}
+
+// LiteralHits searches an already authorized original without looking up
+// its ID in the caller's private archive.
+func LiteralHits(entry Entry, query string, limit int) ([]RefHit, error) {
+	phrase, _ := searchPhrase(query)
+	if len(query) > 8192 || strings.TrimSpace(phrase) == "" || phrase == `""` || limit < 1 || limit > 100 {
+		return nil, errors.New("invalid literal search bounds")
+	}
+	return literalHits(entry, phrase, limit)
+}
+
+func literalHits(entry Entry, phrase string, limit int) ([]RefHit, error) {
 	pattern, err := regexp.Compile("(?i)" + regexp.QuoteMeta(phrase))
 	if err != nil {
 		return nil, err

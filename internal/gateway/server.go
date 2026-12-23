@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -13,7 +14,9 @@ import (
 	"sync"
 
 	"foldport/internal/native"
+	"foldport/internal/ompwire"
 	"foldport/internal/pluginrt"
+	"foldport/internal/shared"
 	"foldport/internal/tickets"
 )
 
@@ -158,6 +161,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	runID := takeOMPRunID(r, sel.Session)
 	call := &pluginrt.Call{Session: sel.Session, Profile: sel.Profile, Group: sel.Group, ExclusiveArchive: sel.Exclusive, Header: r.Header}
+	if keys := r.Header.Values("X-Foldport-Share-Key"); len(keys) != 0 {
+		r.Header.Del("X-Foldport-Share-Key")
+		if len(keys) == 1 && len(keys[0]) >= 32 && pluginrt.LocalRequest(r) && r.Method == "POST" && r.URL.Path == "/mcp" && ompwire.HandoffSession(r.Header) == sel.Session && len(r.Header.Values("X-Foldport-Stateless")) == 0 && len(r.Header.Values("X-Foldport-Parent-Session")) == 0 && len(r.Header.Values("X-Foldport-Request-Kind")) == 0 {
+			call.Set(shared.RequestKey{}, sha256.Sum256([]byte(keys[0])))
+		}
+	}
 	if sel.Session != "" {
 		var requestID [12]byte
 		if _, err := rand.Read(requestID[:]); err != nil {

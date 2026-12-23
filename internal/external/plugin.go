@@ -89,7 +89,9 @@ func (m manifest) setup(h pluginrt.Host, cfg json.RawMessage, dir string) error 
 		}
 	}
 	for _, t := range m.Tools {
-		if err := h.Tool(pluginrt.Tool(t)); err != nil {
+		if err := h.Tool(pluginrt.Tool{
+			Name: t.Name, Description: t.Description, InputSchema: t.InputSchema, Target: t.Target, Approval: t.Approval,
+		}); err != nil {
 			return err
 		}
 	}

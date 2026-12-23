@@ -16,7 +16,7 @@ import (
 	"foldport/internal/workflow"
 )
 
-var Retrieve = pluginrt.Plugin{ID: "retrieve", API: pluginrt.APIVersion, Requires: []string{scoped.Service}, Provides: []string{"archive.retrieve"}, Setup: func(h pluginrt.Host, raw json.RawMessage) error {
+var Retrieve = pluginrt.Plugin{ID: "retrieve", API: pluginrt.APIVersion, Requires: []string{scoped.Service}, Optional: []string{sharingService}, Provides: []string{"archive.retrieve"}, Setup: func(h pluginrt.Host, raw json.RawMessage) error {
 	a, err := scoped.Resolve(h)
 	if err != nil {
 		return err

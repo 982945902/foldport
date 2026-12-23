@@ -127,10 +127,18 @@ func (s server) dispatch(r *http.Request, req rpcRequest) (any, *rpcError) {
 		return struct{}{}, nil
 	case "tools/list":
 		tools := s.profile.Tools()
-		if tools == nil {
-			tools = []pluginrt.Tool{}
+		call := pluginrt.FromContext(r.Context())
+		visible := tools[:0]
+		for i := range tools {
+			t := &tools[i]
+			if t.Discover == nil || t.Discover(call, t) {
+				visible = append(visible, *t)
+			}
 		}
-		return map[string]any{"tools": tools}, nil
+		if visible == nil {
+			visible = []pluginrt.Tool{}
+		}
+		return map[string]any{"tools": visible}, nil
 	case "tools/call":
 		var p struct {
 			Name string          `json:"name"`
@@ -159,10 +167,14 @@ func (s server) dispatch(r *http.Request, req rpcRequest) (any, *rpcError) {
 		}
 		content := []map[string]string{{"type": "text", "text": text}}
 		if err == nil && t.Target == "archive.search.tool" && text == "[]" {
-			var scope struct{ Ref string }
+			var scope struct{ Ref, Mount string }
 			notice := "No matching original or summary found in this conversation."
-			if json.Unmarshal(p.Args, &scope) == nil && scope.Ref != "" {
-				notice = "No match found in the specified archive entry."
+			if json.Unmarshal(p.Args, &scope) == nil {
+				if scope.Ref != "" {
+					notice = "No match found in the specified archive entry."
+				} else if scope.Mount != "" {
+					notice = "No match found in the mounted history."
+				}
 			}
 			content = append(content, map[string]string{"type": "text", "text": notice})
 		}

@@ -6,6 +6,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventBus } from '@oh-my-pi/pi-coding-agent/utils/event-bus';
 import { loadFoldportClientConfig, registerFoldport } from './foldport.mjs';
+import { localHistory } from './shared-history.mjs';
+
+const sharingNames = ['foldport_shared_publish', 'foldport_shared_search', 'foldport_shared_list', 'foldport_shared_revoke',
+  'foldport_mount', 'foldport_unmount', 'foldport_history'];
+const mountableNames = ['foldport_search', 'search_context', 'foldport_expand', 'foldport_retrieve'];
 
 const advisorNames = ['foldport_retrieve', 'foldport_expand', 'foldport_submit_summary', 'foldport_search',
   'foldport_search_batch', 'search_context_batch', 'foldport_retrieve_batch'];
@@ -47,6 +52,179 @@ function completedResponse() {
     headers: { 'Content-Type': 'text/event-stream' },
   });
 }
+
+test('sharing keys bind only to native session sharing calls and dynamic schemas', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'foldport-sharing-'));
+  const keyFile = join(dir, 'keys.json');
+  const config = join(dir, 'client.json');
+  const secretA = 'a'.repeat(32), secretB = 'b'.repeat(32), advisorSecret = 'c'.repeat(32);
+  const advisor = { parentSessionId: 'native-a', slug: 'reviewer', generation: '1' };
+  const advisorId = 'omp-advisor-' + createHash('sha256').update(JSON.stringify(['native-a', 'reviewer', '1'])).digest('hex');
+  const declarations = [...new Set([...sharingNames, ...mountableNames, ...advisorNames])].map(name => ({ name, description: name,
+    inputSchema: { type: 'object', properties: { mount: { type: 'string' }, limit: { type: 'integer' }, before_id: { type: 'string' } } },
+    'x-foldport-approval': 'read' }));
+  const requests = [];
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
+    const body = await request.json();
+    requests.push({ body, owner: request.headers.get('x-foldport-session'), share: request.headers.get('x-foldport-share-key') });
+    if (body.method === 'tools/list') return Response.json({ jsonrpc: '2.0', id: body.id, result: { tools: declarations } });
+    if (body.method === 'tools/call') return Response.json({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: '{}' }] } });
+    return completedResponse();
+  } });
+  try {
+    await writeFile(keyFile, JSON.stringify({ 'native-a': secretA, 'native-b': secretB, [advisorId]: advisorSecret }));
+    await writeFile(config, JSON.stringify({ base_url: `http://127.0.0.1:${server.port}/v1`, shared_keys_file: 'keys.json' }));
+    const options = loadFoldportClientConfig(config);
+    assert.equal(options.sharedKeysFile, keyFile);
+    assert.ok(!JSON.stringify(options).includes(secretA));
+    const client = extension();
+    registerFoldport(client.pi, options);
+    const { wire, registered, events } = client;
+    const model = { ...wire.models[0], provider: wire.name, api: wire.api, baseUrl: wire.baseUrl };
+    let owner = 'native-a';
+    const branch = [];
+    const ctx = { model, agent: { kind: 'task' }, sessionManager: {
+      getSessionId: () => owner, getLeafEntry: () => undefined, getBranch: () => branch,
+    } };
+    const select = async () => { for (const handler of events.get('session_start')) await handler({}, ctx); };
+    const invoke = (name, args = {}, context = ctx) => registered.get(name).execute('test-call', args, undefined, undefined, context);
+    const last = () => requests.at(-1);
+    await select();
+    assert.equal(last().share, secretA);
+    for (const name of [...sharingNames, ...mountableNames]) {
+      assert.ok(client.pi.getActiveTools().includes(name));
+      assert.deepEqual(registered.get(name).parameters, declarations.find(t => t.name === name).inputSchema);
+    }
+    for (const name of sharingNames) {
+      await invoke(name, name === 'foldport_history' ? { mount: 'mounted' } : {});
+      assert.equal(last().share, secretA);
+      assert.equal(last().owner, owner);
+    }
+    for (const name of mountableNames) {
+      await invoke(name, { mount: 'mounted' });
+      assert.equal(last().share, secretA);
+      assert.equal(last().body.params.arguments.mount, 'mounted');
+      await invoke(name);
+      assert.equal(last().share, null);
+    }
+    const count = requests.length;
+    const local = JSON.parse((await invoke('foldport_history')).content[0].text);
+    assert.deepEqual(local, { session_id: 'native-a', entries: [] });
+    assert.equal(requests.length, count);
+    for (const name of ['foldport_search_batch', 'foldport_retrieve_batch']) {
+      await invoke(name, { items: [{ mount: 'mounted' }] });
+      assert.equal(last().share, null);
+    }
+    const advisorTools = (await events.get('advisor_prepare')[0]({ advisor }, ctx)).tools;
+    assert.equal(last().share, null);
+    assert.ok(advisorTools.every(tool => !sharingNames.includes(tool.name)));
+    const advisorRetrieve = advisorTools.find(tool => tool.name === 'foldport_retrieve');
+    await advisorRetrieve.execute('review', { mount: 'mounted' }, undefined, undefined, { ...ctx, advisor });
+    assert.equal(last().owner, advisorId);
+    assert.equal(last().share, null);
+    const modelRequest = async bound => {
+      const stream = await wire.streamSimple(model, { messages: [{ role: 'user', content: 'question', timestamp: 0 }],
+        tools: [...registered.values()].map(({ name, description, parameters }) => ({ name, description, parameters })) },
+        { apiKey: wire.apiKey, sessionId: 'native-b', headers: { 'X-Foldport-Share-Key': secretB },
+        ...(bound ? { transformContext: m => m, onPayload: payload => events.get('before_provider_request')[0]({ payload }, ctx) } : {}) });
+      const result = await stream.result();
+      assert.equal(result.stopReason, 'stop', result.errorMessage);
+      assert.equal(last().share, null);
+      assert.equal(last().owner, bound ? owner : null);
+      for (const secret of [secretA, secretB, advisorSecret]) assert.ok(!JSON.stringify(last().body).includes(secret));
+    };
+    await modelRequest(true);
+    await modelRequest(false);
+    owner = 'native-b';
+    await assert.rejects(invoke('foldport_shared_list'), /inactive/);
+    await select();
+    assert.equal(last().share, secretB);
+    await invoke('foldport_shared_list');
+    assert.equal(last().share, secretB);
+    owner = 'toString';
+    await select();
+    assert.equal(last().share, null);
+    await invoke('foldport_shared_list');
+    assert.equal(last().share, null);
+    owner = 'native-a';
+    await select();
+    await writeFile(keyFile, JSON.stringify({ 'native-a': 'rotated-'.repeat(5) }));
+    await invoke('foldport_shared_list');
+    assert.equal(last().share, 'rotated-'.repeat(5));
+    await writeFile(keyFile, `{"native-a":"${secretA}`);
+    await assert.rejects(invoke('foldport_shared_list'), error => /shared_keys_file/.test(error.message) && !error.message.includes(secretA));
+    await invoke('foldport_search');
+    assert.equal(last().share, null);
+    await invoke('foldport_history');
+    owner = 'native-b';
+    await select();
+    assert.equal(last().share, null);
+    await invoke('foldport_search');
+    assert.equal(last().owner, owner);
+    assert.equal(last().share, null);
+    const disabled = extension();
+    registerFoldport(disabled.pi, { ...options, sharedKeysFile: undefined });
+    const otherModel = { ...disabled.wire.models[0], provider: disabled.wire.name, api: disabled.wire.api, baseUrl: disabled.wire.baseUrl };
+    const disabledCtx = { ...ctx, model: otherModel };
+    for (const handler of disabled.events.get('session_start')) await handler({}, disabledCtx);
+    await disabled.registered.get('foldport_shared_list').execute('disabled', {}, undefined, undefined, disabledCtx);
+    assert.equal(last().share, null);
+  } finally {
+    server.stop(true);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('local OMP history pages public native entries after the latest compact or reset', () => {
+  const branch = [];
+  const add = (id, message) => branch.push({ id, parentId: branch.at(-1)?.id, type: 'message', message });
+  add('obsolete', { role: 'user', content: 'before compaction' });
+  branch.push({ type: 'compaction', id: 'compact', parentId: 'obsolete' });
+  add('old', { role: 'user', content: 'before reset' });
+  branch.push({ type: 'reset_boundary', id: 'reset', parentId: 'old' });
+  add('user', { role: 'user', content: '<system-reminder>SECRET_HINT</system-reminder>visible prompt' });
+  add('hidden-block', { role: 'assistant', content: [{ type: 'text', hidden: true, text: 'SECRET' }] });
+  add('pseudo', { role: 'user', content: '[Foldport branch notes]\nSECRET' });
+  add('hidden', { role: 'user', content: 'hidden', hidden: true });
+  add('synthetic', { role: 'user', content: 'automatic', synthetic: true });
+  add('custom', { role: 'user', content: 'note', customType: 'injected' });
+  add('agent', { role: 'user', content: 'agent aside', attribution: 'agent' });
+  add('image', { role: 'user', content: [{ type: 'image', data: 'SECRET_IMAGE' }] });
+  add('thinking', { role: 'assistant', content: [{ type: 'thinking', thinking: 'SECRET_THINKING' }] });
+  add('call', { role: 'assistant', content: [{ type: 'thinking', thinking: 'SECRET_THINKING' },
+    { type: 'toolCall', name: 'read', arguments: { secret: 'SECRET_ARGS' } }] });
+  add('result', { role: 'toolResult', toolName: 'read', content: [{ type: 'text', text: 'visible result' }] });
+  add('initiated', { role: 'user', content: 'manual continue', synthetic: true, userInitiated: true });
+  add('assistant', { role: 'assistant', content: [{ type: 'text', text: 'x'.repeat(300) },
+    { type: 'thinking', thinking: 'SECRET_THINKING' }] });
+  const manager = { getBranch: () => branch, getSessionId: () => 'history-session' };
+  const query = args => JSON.parse(localHistory(manager, args).content[0].text);
+  const all = query({});
+  assert.deepEqual(all.entries.map(e => e.id), ['user', 'call', 'result', 'initiated', 'assistant']);
+  assert.equal(all.session_id, 'history-session');
+  assert.equal(all.entries[1].parent, 'thinking');
+  assert.equal(all.entries[1].text, '[read]');
+  assert.equal(all.entries[2].text, '[read] visible result');
+  assert.equal(all.entries[4].text, 'x'.repeat(240) + '…');
+  assert.ok(!JSON.stringify(all).includes('SECRET'));
+  const latest = query({ limit: 2 });
+  assert.deepEqual(latest.entries.map(e => e.id), ['initiated', 'assistant']);
+  assert.equal(latest.next_before_id, 'initiated');
+  const earlier = query({ limit: 2, before_id: latest.next_before_id });
+  assert.deepEqual(earlier.entries.map(e => e.id), ['call', 'result']);
+  assert.equal(earlier.next_before_id, 'call');
+  assert.deepEqual(query({ before_id: earlier.next_before_id }).entries.map(e => e.id), ['user']);
+  assert.equal(query({ before_id: 'call' }).next_before_id, undefined);
+  for (const before_id of ['obsolete', 'old', 'hidden', 'sibling']) assert.throws(() => query({ before_id }), /current OMP branch/);
+  for (const limit of [0, 51, 1.5, '2']) assert.throws(() => query({ limit }), /limit/);
+  assert.throws(() => query({ ref: 'old' }), /Use mount/);
+  branch.push({ id: 'new-compact', type: 'compaction', parentId: 'assistant' });
+  for (let i = 0; i < 55; i++) add(`entry-${i}`, { role: 'user', content: String(i) });
+  assert.deepEqual(query({}).entries.map(e => e.id), Array.from({ length: 20 }, (_, i) => `entry-${i + 35}`));
+  const max = query({ limit: 50 });
+  assert.equal(max.entries[0].id, 'entry-5');
+  assert.equal(max.next_before_id, 'entry-5');
+});
 
 test('provider advertises configuration updates only for exact opted-in non-pro reasoning models', () => {
   const client = extension();

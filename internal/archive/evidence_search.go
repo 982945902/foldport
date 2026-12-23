@@ -248,6 +248,35 @@ func (q evidenceQuery) add(r evidenceRow, key [sha256.Size]byte, lower string, c
 	}
 }
 
+// SearchEntries ranks a bounded, already authorized snapshot locally. Keep
+// identical messages at distinct locations so the caller can inspect either.
+func SearchEntries(entries []Entry, query string, limit int) []Hit {
+	phrase, quoted := searchPhrase(query)
+	terms := evidenceTerms(phrase)
+	if quoted {
+		terms = []string{contextLower(phrase)}
+	}
+	if len(terms) == 0 || limit < 1 || strings.TrimSpace(phrase) == "" || phrase == `""` {
+		return []Hit{}
+	}
+	q := evidenceQuery{terms: terms, hits: make(map[[sha256.Size]byte]evidenceHit)}
+	for _, e := range entries {
+		q.add(evidenceRow{ref: e.Ref, kind: e.Kind, body: e.Text}, sha256.Sum256([]byte(e.Ref)), contextLower(e.Text), 0, 0, false)
+	}
+	ranked := make([]evidenceHit, 0, len(q.hits))
+	for _, e := range entries {
+		if hit, ok := q.hits[sha256.Sum256([]byte(e.Ref))]; ok {
+			ranked = append(ranked, hit)
+		}
+	}
+	slices.SortStableFunc(ranked, evidenceOrder)
+	out := make([]Hit, min(limit, len(ranked)))
+	for i := range out {
+		out[i] = ranked[i].Hit
+	}
+	return out
+}
+
 func searchEvidence(ctx context.Context, reader searchReader, session, query string, now int64, includeJev bool, omit []string) (evidenceIndex, error) {
 	terms := evidenceTerms(query)
 	if len(terms) == 0 {

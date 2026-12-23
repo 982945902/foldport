@@ -14,7 +14,7 @@ import (
 	"foldport/internal/workflow"
 )
 
-var Expand = pluginrt.Plugin{ID: "expand", API: pluginrt.APIVersion, Requires: []string{scoped.Service}, Provides: []string{"archive.expand"}, Setup: func(h pluginrt.Host, raw json.RawMessage) error {
+var Expand = pluginrt.Plugin{ID: "expand", API: pluginrt.APIVersion, Requires: []string{scoped.Service}, Optional: []string{sharingService}, Provides: []string{"archive.expand"}, Setup: func(h pluginrt.Host, raw json.RawMessage) error {
 	a, err := scoped.Resolve(h)
 	if err != nil {
 		return err

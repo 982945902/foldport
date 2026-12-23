@@ -37,7 +37,16 @@ type readTool func(context.Context, *archive.Store, *pluginrt.Call, json.RawMess
 
 func registerTool(h pluginrt.Host, a *scoped.Archive, t pluginrt.Tool, read readTool) error {
 	t.Approval = "read"
+	mounted, err := mountReader(h, &t)
+	if err != nil {
+		return err
+	}
 	if err := h.Kernel(pluginrt.Kernel{Name: t.Target, Description: t.Description, Run: func(ctx context.Context, c *pluginrt.Call, args json.RawMessage, _ workflow.Inputs) (json.RawMessage, error) {
+		if mounted != nil {
+			if result, handled, err := mounted(ctx, c, t.Name, args); handled {
+				return result, err
+			}
+		}
 		store, err := a.Store(c)
 		if err != nil {
 			return nil, err

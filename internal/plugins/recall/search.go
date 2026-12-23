@@ -17,7 +17,7 @@ import (
 )
 
 var Search = pluginrt.Plugin{
-	ID: "search", API: pluginrt.APIVersion, Requires: []string{scoped.Service}, Optional: []string{"archive.retrieve", "jev.native", rerankService}, Setup: mountSearch,
+	ID: "search", API: pluginrt.APIVersion, Requires: []string{scoped.Service}, Optional: []string{"archive.retrieve", "jev.native", rerankService, sharingService}, Setup: mountSearch,
 }
 
 func mountSearch(h pluginrt.Host, raw json.RawMessage) error {
