@@ -48,6 +48,7 @@ var backupTables = [...]backupTable{
 	{name: "jev_search_originals", columns: "session, ref, title", ordered: true},
 	{name: "bili_import_refs", columns: "session, ref, clean", optional: true},
 	{name: "prompt_metrics", columns: "storage_group, session, first_at, latest_at, requests, total_saved_tokens, snapshot", metrics: true},
+	{name: "prompt_steps", columns: "storage_group, session, at, request_id, snapshot, signals, detail", metrics: true, optional: true, extension: true},
 	{name: "omp_handoff_sources", columns: "storage_group, session, boundary, forwarded_at, source", metrics: true},
 	{name: "prompt_savings", columns: "storage_group, session, first_saved_tokens, replay_saved_tokens", metrics: true, optional: true, extension: true},
 	{name: "prompt_replacement_seen", columns: "storage_group, session, lineage, kind, fingerprint, original_weight, replacement_weight", metrics: true, optional: true, extension: true},
@@ -373,7 +374,7 @@ func ImportSession(ctx context.Context, state, source string, b SessionBackup) e
 	}
 	var needsMetrics, hasExtensions bool
 	err = input.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM prompt_metrics) OR EXISTS(SELECT 1 FROM omp_handoff_sources),
-		EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('prompt_savings','prompt_replacement_seen'))`).Scan(&needsMetrics, &hasExtensions)
+		EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('prompt_savings','prompt_replacement_seen','prompt_steps'))`).Scan(&needsMetrics, &hasExtensions)
 	input.Close()
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidBackup, err)

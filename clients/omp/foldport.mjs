@@ -26,6 +26,20 @@ const runHeader = 'X-Foldport-Omp-Run-Id';
 const noteHeader = 'X-Foldport-Omp-Branch-Note';
 const shareHeader = 'X-Foldport-Share-Key';
 const toolPrefix = '[Foldport] ';
+
+function toolSources(catalog, tools) {
+  const sources = Object.create(null);
+  let bytes = 2;
+  for (const [name, tool] of catalog) {
+    if (!/^[a-zA-Z0-9_.-]{1,128}$/.test(name)) continue;
+    const source = tools.has(name) ? 'Foldport' : tool.mcpServerName ? `MCP:${tool.mcpServerName}` : tool.sourceInfo?.source;
+    if (typeof source !== 'string' || !/^[a-zA-Z0-9_.:-]{1,96}$/.test(source)) continue;
+    bytes += name.length + source.length + 6;
+    if (bytes > 8192) break;
+    sources[name] = source;
+  }
+  return JSON.stringify(sources);
+}
 const advisorToolNames = new Set([
   'foldport_submit_summary', 'foldport_expand', 'foldport_retrieve', 'foldport_search',
   'foldport_search_batch', 'search_context_batch', 'foldport_retrieve_batch',
@@ -538,6 +552,7 @@ export function registerFoldport(pi, {
     binding.owner = {
       id, profile, registered, selection: selected,
       branch,
+      boundaryType: branch?.boundary && ctx.sessionManager.getEntry?.(branch.boundary)?.type,
       memory: branch && ctx.agent?.kind === 'main' ? branchMemory(ctx.sessionManager, id)?.header : undefined,
       learn: branch?.lineage && ctx.agent?.kind === 'main' ? bindLearning?.(id, branch) : undefined,
       showSummary: ui && (() => {
@@ -655,6 +670,9 @@ export function registerFoldport(pi, {
           const branch = owner?.branch;
           headers.delete('X-Foldport-Omp-Tip');
           headers.delete('X-Foldport-Omp-Boundary');
+          headers.delete('X-Foldport-Omp-Boundary-Type');
+          headers.delete('X-Foldport-Omp-Tool-Sources');
+          if (binding.main && owner?.selection?.sources) headers.set('X-Foldport-Omp-Tool-Sources', owner.selection.sources);
           headers.delete('X-Foldport-Omp-Lineage');
           headers.delete('X-Foldport-History-Budget-Tokens');
           headers.delete('X-Foldport-Omp-Agent-Turn');
@@ -665,6 +683,9 @@ export function registerFoldport(pi, {
           if (branch) {
             headers.set('X-Foldport-Omp-Tip', branch.tip);
             if (branch.boundary) headers.set('X-Foldport-Omp-Boundary', branch.boundary);
+            if (owner.boundaryType === 'compaction' || owner.boundaryType === 'reset_boundary') {
+              headers.set('X-Foldport-Omp-Boundary-Type', owner.boundaryType);
+            }
           }
           if (binding.native) {
             headers.set('X-Bili-Plugin', 'omp');
@@ -800,7 +821,7 @@ export function registerFoldport(pi, {
     if (owner) {
       for (const remote of discovered) if (foreign(remote)) conflicts.add(remote);
     }
-    selection = { owner, tools, conflicts, mcp };
+    selection = { owner, tools, conflicts, mcp, sources: toolSources(catalog, tools) };
     const active = pi.getActiveTools();
     const keep = active.filter(name => {
       if (tools.has(name)) return true;

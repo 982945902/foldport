@@ -34,7 +34,8 @@ func TestPromptMetricsCompletedStreams(t *testing.T) {
 	}
 	deltaParts := []string{"event: response.output_text.delta\ndata: {}\n\n"}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Foldport-Parent-Session") != "" || r.Header.Get("X-Foldport-Request-Kind") != "" {
+		if r.Header.Get("X-Foldport-Parent-Session") != "" || r.Header.Get("X-Foldport-Request-Kind") != "" ||
+			r.Header.Get("X-Foldport-Omp-Tool-Sources") != "" || r.Header.Get("X-Foldport-Omp-Boundary-Type") != "" {
 			t.Error("Foldport telemetry headers reached the upstream provider")
 		}
 		if r.Header.Get("X-Test-Case") == "http error" {
@@ -87,6 +88,12 @@ func TestPromptMetricsCompletedStreams(t *testing.T) {
 		body := fmt.Sprintf(`{"model":%q,"stream":true,"input":[{"role":"user","content":"prompt text"}]}`, label)
 		r := httptest.NewRequest(http.MethodPost, "http://localhost/v1/responses", strings.NewReader(body))
 		r.Header.Set("X-Foldport-Session", "streams")
+		r.Header.Set("X-Foldport-Omp-Tool-Sources", `{"read":"builtin"}`)
+		if label == "fast" {
+			r.Header.Set("X-Foldport-Omp-Tip", "tip")
+			r.Header.Set("X-Foldport-Omp-Boundary", "boundary")
+			r.Header.Set("X-Foldport-Omp-Boundary-Type", "compaction")
+		}
 		r.Header.Set("X-Test-Case", label)
 		if stateless {
 			r.Header.Set("X-Foldport-Stateless", "1")
@@ -135,6 +142,12 @@ func TestPromptMetricsCompletedStreams(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := assertProviderUsage(t, raw, "", "42")
+	line, err := promptstats.ReadTimeline(context.Background(), db, "default", "streams")
+	if err != nil || len(line.Steps) != 2 || line.Steps[0].Model != "slow" || line.Steps[0].ProviderCachedTokens != nil ||
+		line.Steps[1].Model != "fast" || line.Steps[1].ProviderCachedTokens == nil || *line.Steps[1].ProviderCachedTokens != 42 ||
+		strings.Join(line.Steps[1].Events, ",") != "model,compact" {
+		t.Fatalf("stream completion order, missing usage or side traffic polluted timeline: %+v %v", line, err)
+	}
 	if requests != 2 || total != 0 || s.Model != "fast" || s.RequestKind != "main" || firstAt >= latestAt || s.Parts["dialogue"] <= 0 {
 		t.Fatalf("incorrect completion accounting: requests=%d total=%d first=%d latest=%d snapshot=%+v", requests, total, firstAt, latestAt, s)
 	}

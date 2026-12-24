@@ -31,6 +31,7 @@ type handler struct {
 	maxBodyBytes  int64
 	metrics       *promptstats.Store
 	prefix        *prefixTrace
+	previews      bool
 }
 
 func setup(h pluginrt.Host, raw json.RawMessage) error {
@@ -38,6 +39,7 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 		ContextTokens int    `json:"context_tokens"`
 		MaxBodyBytes  int64  `json:"max_body_bytes"`
 		PrefixSession string `json:"prefix_trace_session"`
+		Previews      bool   `json:"context_previews"`
 	}{ContextTokens: 131072, MaxBodyBytes: 64 << 20}
 	if err := pluginrt.Decode(raw, &cfg); err != nil {
 		return err
@@ -62,7 +64,7 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 		prefix = &prefixTrace{session: cfg.PrefixSession}
 	}
 	return h.Endpoint("responses", func(route pluginrt.Route) (http.Handler, error) {
-		return &handler{route, cfg.ContextTokens, cfg.MaxBodyBytes, metrics, prefix}, nil
+		return &handler{route, cfg.ContextTokens, cfg.MaxBodyBytes, metrics, prefix, cfg.Previews}, nil
 	})
 }
 
@@ -182,6 +184,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body = filterHistoryTools(body, offers)
+	var inspector *promptInspector
+	if trace != nil {
+		inspector = newPromptInspector(call.RequestID, h.previews, branch.Boundary, r.Header)
+	}
 	ompwire.StripHeaders(r.Header)
 	w.Header().Set("X-Foldport-Input-Bytes", strconv.Itoa(inputBytes))
 	w.Header().Set("X-Foldport-Forwarded-Bytes", strconv.Itoa(len(body)))
@@ -195,7 +201,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.route.Relay.ServeHTTP(w, r)
 		return
 	}
-	snapshot, folds := snapshotPrompt(original, body, window, trace, captureFolds)
+	snapshot, folds := snapshotPrompt(original, body, window, trace, captureFolds, inspector)
 	switch kind := r.Header.Get("X-Foldport-Request-Kind"); kind {
 	case "main", "advisor":
 		snapshot.RequestKind = kind

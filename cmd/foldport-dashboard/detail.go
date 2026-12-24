@@ -64,6 +64,34 @@ func (d *dashboard) serveDetail(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, out)
 }
 
+func (d *dashboard) serveSteps(w http.ResponseWriter, r *http.Request) {
+	s := d.find(r.PathValue("key"))
+	if s == nil || !storageGroup.MatchString(s.Group) {
+		http.NotFound(w, r)
+		return
+	}
+	db, err := d.openPromptMetrics()
+	var data any
+	if err == nil {
+		defer db.Close()
+		if id := r.PathValue("id"); id != "" {
+			data, err = promptstats.ReadDetail(r.Context(), db, s.Group, s.ID, id)
+		} else {
+			data, err = promptstats.ReadTimeline(r.Context(), db, s.Group, s.ID)
+		}
+	}
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, sql.ErrNoRows) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		log.Printf("dashboard steps: %v", err)
+		http.Error(w, "context steps unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, data)
+}
+
 func (d *dashboard) servePromptContext(w http.ResponseWriter, r *http.Request) {
 	s := d.find(r.PathValue("key"))
 	if s == nil || !storageGroup.MatchString(s.Group) {

@@ -46,7 +46,7 @@ func main() {
 	d := &dashboard{state: *state, omp: *omp, routes: *routes, health: *health, evalLog: *evalLog, magpieUsage: *magpieUsage}
 	mux := http.NewServeMux()
 	mux.Handle("GET /{$}", http.FileServerFS(web))
-	for _, name := range []string{"app.js", "style.css"} {
+	for _, name := range []string{"app.js", "style.css", "timeline.js", "timeline.css", "inspector.js", "inspector.css"} {
 		mux.Handle("GET /"+name, http.FileServerFS(web))
 	}
 	mux.HandleFunc("GET /api/sessions", func(w http.ResponseWriter, _ *http.Request) {
@@ -54,6 +54,8 @@ func main() {
 	})
 	mux.HandleFunc("GET /api/sessions/{key}", d.serveDetail)
 	mux.HandleFunc("GET /api/sessions/{key}/context", d.servePromptContext)
+	mux.HandleFunc("GET /api/sessions/{key}/steps", d.serveSteps)
+	mux.HandleFunc("GET /api/sessions/{key}/steps/{id}", d.serveSteps)
 	mux.HandleFunc("GET /api/eval", d.serveEval)
 	mux.HandleFunc("POST /api/eval/refresh", d.serveEvalRefresh)
 	mux.HandleFunc("POST /api/eval/run-l2", d.serveEvalRunL2)

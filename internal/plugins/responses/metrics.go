@@ -39,11 +39,11 @@ func (m promptMeasure) totalWeight() int {
 	return total
 }
 
-func snapshotPrompt(before, sent []byte, window int, trace *promptstats.Trace, captureFolds bool) (promptstats.Snapshot, []promptstats.HandoffFold) {
-	final := measurePrompt(sent, trace, true, captureFolds)
+func snapshotPrompt(before, sent []byte, window int, trace *promptstats.Trace, captureFolds bool, inspector *promptInspector) (promptstats.Snapshot, []promptstats.HandoffFold) {
+	final := measurePrompt(sent, trace, true, captureFolds, inspector)
 	original := final.totalWeight()
 	if len(before) != len(sent) || len(before) != 0 && &before[0] != &sent[0] {
-		original = measurePrompt(before, nil, false, false).totalWeight()
+		original = measurePrompt(before, nil, false, false, nil).totalWeight()
 	}
 	s := promptstats.Snapshot{
 		At: time.Now().UTC(), Model: final.model, Window: window,
@@ -52,6 +52,9 @@ func snapshotPrompt(before, sent []byte, window int, trace *promptstats.Trace, c
 		Parts: make(map[string]int, len(partNames)),
 	}
 	s.SavedTokens = s.FoldTokens + s.PointerTokens
+	if inspector != nil {
+		s.Capture = &inspector.capture
+	}
 	weight := 0
 	for i, part := range partNames {
 		// Round across buckets so their sum always equals the displayed total.
@@ -62,7 +65,7 @@ func snapshotPrompt(before, sent []byte, window int, trace *promptstats.Trace, c
 	return s, final.folds
 }
 
-func measurePrompt(body []byte, trace *promptstats.Trace, classify, captureFolds bool) (m promptMeasure) {
+func measurePrompt(body []byte, trace *promptstats.Trace, classify, captureFolds bool, inspector *promptInspector) (m promptMeasure) {
 	wireValue{raw: body}.children('{', func(key string, field wireValue) {
 		switch key {
 		case "model":
@@ -70,27 +73,42 @@ func measurePrompt(body []byte, trace *promptstats.Trace, classify, captureFolds
 				m.model = field.text()
 			}
 		case "instructions":
-			m.weights[instructions] += promptstats.Weight(field.raw)
+			weight := promptstats.Weight(field.raw)
+			m.weights[instructions] += weight
+			if inspector != nil {
+				inspector.instructions(field, weight)
+			}
 		case "tools":
 			m.weights[tools] += promptstats.Weight(field.raw)
+			if inspector != nil {
+				inspector.schemas(field, "", 0)
+			}
 		case "input":
 			if len(field.raw) != 0 && field.raw[0] == '"' {
-				m.weights[dialogue] += promptstats.Weight(field.raw)
+				weight := promptstats.Weight(field.raw)
+				m.weights[dialogue] += weight
+				if inspector != nil {
+					inspector.message(field, dialogue, weight, "user")
+				}
 				return
 			}
 			field.children('[', func(_ string, item wireValue) {
 				category := other
 				if classify {
-					category = m.classify(item, trace, captureFolds)
+					category = m.classify(item, trace, captureFolds, inspector)
 				}
-				m.weights[category] += promptstats.Weight(item.raw)
+				weight := promptstats.Weight(item.raw)
+				m.weights[category] += weight
+				if inspector != nil {
+					inspector.input(item, category, weight)
+				}
 			})
 		}
 	})
 	return m
 }
 
-func (m *promptMeasure) classify(item wireValue, trace *promptstats.Trace, captureFolds bool) int {
+func (m *promptMeasure) classify(item wireValue, trace *promptstats.Trace, captureFolds bool, inspector *promptInspector) int {
 	var role, kind string
 	var output, arguments, callID wireValue
 	item.children('{', func(key string, field wireValue) {
@@ -105,8 +123,15 @@ func (m *promptMeasure) classify(item wireValue, trace *promptstats.Trace, captu
 			arguments = field
 		case "call_id":
 			callID = field
+		case "name", "content", "tools":
+			if inspector != nil {
+				inspector.field(key, field)
+			}
 		}
 	})
+	if inspector != nil {
+		inspector.role, inspector.kind, inspector.output, inspector.arguments, inspector.callID = role, kind, output, arguments, callID
+	}
 	switch kind {
 	case "function_call":
 		if saved := trace.MatchPointer(callID.text(), "arguments", arguments.raw); saved > 0 {

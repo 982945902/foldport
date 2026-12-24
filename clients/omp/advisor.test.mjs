@@ -309,6 +309,9 @@ test('MCP catalogs stay callable through a session-scoped read-only schema looku
     const rpc = await request.json();
     if (new URL(request.url).pathname === '/v1/responses') {
       sent = rpc.tools;
+      const sources = JSON.parse(request.headers.get('X-Foldport-Omp-Tool-Sources'));
+      assert.equal(sources.mcp__station_weather, 'MCP:station');
+      assert.equal(rpc.sources, undefined);
       return completedResponse();
     }
     assert.equal(rpc.method, 'tools/list');

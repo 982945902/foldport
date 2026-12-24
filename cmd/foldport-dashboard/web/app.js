@@ -1,3 +1,5 @@
+import { loadTimeline } from './timeline.js';
+
 const $ = id => document.getElementById(id);
 const numbers = new Intl.NumberFormat('zh-CN');
 const percentages = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 1 });
@@ -496,6 +498,7 @@ function selectSession(key) {
   if (state.selected !== key) {
     state.selected = key;
     state.detail = null;
+    loadTimeline($('context-timeline'), null);
     renderContext(null, '正在读取上下文用量…');
     state.source = 'native';
     state.limit = foldPage;
@@ -665,6 +668,7 @@ async function loadDetail() {
   state.detailRequest?.abort();
   const session = state.data?.sessions.find(row => row.key === state.selected);
   if (!session) {
+    loadTimeline($('context-timeline'), null);
     $('detail').hidden = true;
     $('detail-group').hidden = true;
     $('detail-message').hidden = false;
@@ -680,7 +684,7 @@ async function loadDetail() {
   const request = new AbortController();
   state.detailRequest = request;
   const url = `/api/sessions/${encodeURIComponent(session.key)}`;
-  void loadContext(`${url}/context`, request.signal);
+  void loadContext(url, request.signal);
   try {
     const response = await fetch(url, { signal: request.signal });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -698,12 +702,16 @@ async function loadDetail() {
 
 async function loadContext(url, signal) {
   try {
-    const response = await fetch(url, { signal });
+    const response = await fetch(`${url}/context`, { signal });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const context = await response.json();
-    if (!signal.aborted) renderContext(context);
+    if (signal.aborted) return;
+    renderContext(context);
+    void loadTimeline($('context-timeline'), context?.requests ? `${url}/steps` : null, context?.requests);
   } catch (error) {
-    if (!signal.aborted) renderContext(null, `无法读取上下文用量（${error.message}）。`);
+    if (signal.aborted) return;
+    loadTimeline($('context-timeline'), null);
+    renderContext(null, `无法读取上下文用量（${error.message}）。`);
   }
 }
 

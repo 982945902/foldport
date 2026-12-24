@@ -8,6 +8,8 @@
   <meta name="theme-color" content="#0a1015" media="(prefers-color-scheme: dark)">
   <title>Foldport · 会话与上下文</title>
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/timeline.css">
+  <link rel="stylesheet" href="/inspector.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
@@ -291,6 +293,7 @@
                 <dl id="context-parts" class="context-parts" aria-label="按类别统计的 Token 数和占比"></dl>
               </figure>
             </div>
+            <div id="context-timeline"></div>
             <div id="context-side" hidden>
               <h4 id="context-side-title">侧通道分用途用量</h4>
               <div class="table-scroll eval-table-wrap" role="region" tabindex="0" aria-labelledby="context-side-title">

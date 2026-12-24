@@ -36,6 +36,7 @@ func StripHeaders(headers http.Header) {
 	for _, name := range [...]string{
 		"X-Bili-Host-Recovery-Owner", "X-Bili-Plugin", "X-Bili-Plugin-Conversation", "X-Bili-Pf-Delta",
 		"X-Foldport-Omp-Lineage", "X-Foldport-Omp-Agent-Turn", MemoryHeader, BranchNoteHeader, LearnHeader, CandidatesHeader,
+		"X-Foldport-Omp-Tool-Sources", "X-Foldport-Omp-Boundary-Type",
 	} {
 		headers.Del(name)
 	}

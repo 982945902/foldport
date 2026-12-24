@@ -196,7 +196,7 @@ func TestSessionSQLiteBackup(t *testing.T) {
 	}
 	defer portable.Close()
 	assertAttribution(portable, 1)
-	for _, table := range []string{"prompt_savings", "prompt_replacement_seen"} {
+	for _, table := range []string{"prompt_savings", "prompt_replacement_seen", "prompt_steps"} {
 		var n int
 		if err := portable.QueryRow("SELECT count(*) FROM " + table).Scan(&n); err != nil || n != 1 {
 			t.Fatalf("backup attribution scope for %s: %d, %v", table, n, err)
@@ -210,7 +210,7 @@ func TestSessionSQLiteBackup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := legacyDB.Exec(`DROP TABLE prompt_savings; DROP TABLE prompt_replacement_seen`); err != nil {
+	if _, err := legacyDB.Exec(`DROP TABLE prompt_savings; DROP TABLE prompt_replacement_seen; DROP TABLE prompt_steps`); err != nil {
 		legacyDB.Close()
 		t.Fatal(err)
 	}
@@ -239,6 +239,9 @@ func TestSessionSQLiteBackup(t *testing.T) {
 	status(put(s, session, "shared", bundle), 409)
 	status(request(s, http.MethodDelete, endpoint, session, nil, nil), 204)
 	assertAttribution(metricsDB, 0)
+	if line, err := promptstats.ReadTimeline(ctx, metricsDB, "work", session); err != nil || len(line.Steps) != 0 {
+		t.Fatalf("deleted session retained history: %+v, %v", line, err)
+	}
 	var otherGroup int
 	if err := metricsDB.QueryRow(`SELECT count(*) FROM prompt_replacement_seen WHERE storage_group='other' AND session=?`, session).Scan(&otherGroup); err != nil || otherGroup != 1 {
 		t.Fatalf("backup cleanup affected another storage group: %d, %v", otherGroup, err)
@@ -252,6 +255,9 @@ func TestSessionSQLiteBackup(t *testing.T) {
 	}
 	status(put(s, session, "", bundle), 204)
 	assertAttribution(metricsDB, 1)
+	if line, err := promptstats.ReadTimeline(ctx, metricsDB, "work", session); err != nil || len(line.Steps) != 1 || !line.Steps[0].Detail {
+		t.Fatalf("missing restored request: %+v, %v", line, err)
+	}
 	status(put(s, session, "", bundle), 204)
 	w = retrieve(s, session, refs[0])
 	if !strings.Contains(w.Body.String(), "trace portable original") || w.Header().Get("X-Foldport-Storage-Strategy") != "exclusive" {

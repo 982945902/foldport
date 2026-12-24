@@ -31,7 +31,7 @@ func TestPromptSnapshotOnlyCountsSurvivingReplacements(t *testing.T) {
 	trace.RecordPointer("visible", "output", "visible-proof", original, []byte(pointer))
 	trace.RecordPointer("visible", "arguments", "script-proof", []byte(script), []byte(scriptView))
 	trace.RecordPointer("removed", "output", "removed-proof", original, []byte(pointer))
-	s, folds := snapshotPrompt(before, after, 4096, trace, true)
+	s, folds := snapshotPrompt(before, after, 4096, trace, true, nil)
 	if len(folds) != 1 || folds[0].Ref != "fp_AAAAAAAAAAAAAAAAAAAAAA" || folds[0].Text != "The prior decision." {
 		t.Fatalf("handoff includes summaries absent from the final owned projection: %+v", folds)
 	}
@@ -48,7 +48,7 @@ func TestPromptSnapshotCountsCompactHandoffAsSummary(t *testing.T) {
 	const handoff = `{"type":"message","role":"user","content":[{"type":"input_text","text":"[Foldport compact handoff]\nArchived summaries for context. To read the original, call foldport_expand with the ref.\n\nfp_AAAAAAAAAAAAAAAAAAAAAA\nPrior summary carried across OMP compaction."}]}`
 	body := fmt.Appendf(nil, `{"model":"example","input":[%s,{"role":"user","content":"next step"}]}`, handoff)
 	_, trace := promptstats.WithTrace(context.Background(), "")
-	s, folds := snapshotPrompt(body, body, 4096, trace, true)
+	s, folds := snapshotPrompt(body, body, 4096, trace, true, nil)
 	if s.Parts["summaries"] == 0 {
 		t.Fatalf("expected compact handoff tokens in summaries bucket: %+v", s.Parts)
 	}
@@ -60,7 +60,7 @@ func TestPromptSnapshotCountsCompactHandoffAsSummary(t *testing.T) {
 func TestPromptSnapshotCountsBranchNotesWithoutCreditingFoldSavings(t *testing.T) {
 	body := []byte(`{"input":[{"role":"user","content":[{"type":"input_text","text":"[Foldport branch notes]\nA prior decision."}]},{"role":"user","content":"why?"}]}`)
 	_, trace := promptstats.WithTrace(context.Background(), "")
-	s, folds := snapshotPrompt(body, body, 4096, trace, true)
+	s, folds := snapshotPrompt(body, body, 4096, trace, true, nil)
 	if s.Parts["summaries"] == 0 || s.Parts["dialogue"] == 0 || s.FoldTokens != 0 || len(folds) != 0 {
 		t.Fatalf("branch notes changed compression credit or history: %+v", s)
 	}
@@ -89,7 +89,7 @@ func TestHandoffPreservesDistinctContextWithoutChangingMeasurement(t *testing.T)
 		for _, item := range items {
 			trace.RecordHistory(promptstats.Weight([]byte(item))+100, []byte(item))
 		}
-		return snapshotPrompt(body, body, 4096, trace, capture)
+		return snapshotPrompt(body, body, 4096, trace, capture, nil)
 	}
 	with, got := measure(true)
 	without, disabled := measure(false)
