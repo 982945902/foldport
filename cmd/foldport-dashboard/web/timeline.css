@@ -187,6 +187,9 @@ button.timeline-column:active:not(:disabled) { transform: none; }
 .timeline-controls select:focus-visible { outline: 2px solid var(--accent); }
 
 .timeline-details { margin-block: .55rem .65rem; }
+.timeline-diagnosis { padding: .65rem; border-inline-start: 3px solid var(--accent); background: var(--accent-soft); line-height: 1.55; overflow-wrap: anywhere; }
+.timeline-diagnosis p { margin: .35rem 0; }
+.timeline-hotspots button { margin: .2rem .25rem .1rem 0; }
 .timeline-details h5 { margin: 0; font-size: .86rem; }
 .timeline-step-meta { overflow-wrap: anywhere; }
 .timeline-metrics {

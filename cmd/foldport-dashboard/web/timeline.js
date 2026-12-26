@@ -69,6 +69,12 @@ function createTimeline(root, baseURL) {
         <h5 aria-live="polite"></h5>
         <p class="timeline-step-meta"></p>
         <dl class="timeline-metrics"></dl>
+        <section class="timeline-diagnosis" aria-label="缓存诊断">
+          <strong>缓存诊断</strong>
+          <p class="timeline-evidence" aria-live="polite"></p>
+          <p class="timeline-cost"></p>
+          <div class="timeline-hotspots"></div>
+        </section>
         <table class="timeline-parts">
           <caption>发往模型的构成（估算 Token）</caption>
           <thead><tr><th scope="col">类别</th><th scope="col">本次</th><th scope="col">比上一步</th></tr></thead>
@@ -89,6 +95,7 @@ function createTimeline(root, baseURL) {
     deltaHelp: query('.timeline-delta-help'), track: query('.timeline-track'), scroller: query('.timeline-scroll'),
     legend: query('.timeline-legend'), heading: query('h5'), meta: query('.timeline-step-meta'),
     metrics: query('.timeline-metrics'), partRows: query('tbody'), inspector: query('.timeline-inspector'),
+    evidence: query('.timeline-evidence'), cost: query('.timeline-cost'), hotspots: query('.timeline-hotspots'),
     total, delta, previous, range, next, picker, index: -1, first: 1, steps: [],
   };
   for (const [key, label] of parts) {
@@ -215,11 +222,50 @@ function revealColumn({ track, scroller, index }) {
   if (end > scroller.scrollLeft + scroller.clientWidth) scroller.scrollLeft = end - scroller.clientWidth;
 }
 
+function uncached(step) {
+  const { providerInputTokens: input, providerCachedTokens: cached } = step;
+  return Number.isFinite(input) && Number.isFinite(cached) && input >= cached ? input - cached : null;
+}
+
+function diagnoseStep(state, step) {
+  const d = state.diagnostics[step.id];
+  const delta = d?.egress;
+  const lines = [];
+  const appended = item => ['same', 'append'].includes(item?.change) && !item.controls?.length;
+  if (!delta) lines.push('缺少相邻前缀记录，无法判断历史变化。');
+  else if (delta.change === 'limit') lines.push('前缀采样达到上限，首差未知。');
+  else {
+    if (d.branchChanged) lines.push('分支或整理边界已变化。');
+    if (delta.controls?.length) lines.push(`控制字段变化 · ${delta.controls.join('、')}。`);
+    if (appended(delta)) lines.push(delta.change === 'append' ? '出站历史仅追加。' : '出站历史未变化。');
+    else if (delta.first_item) {
+      const where = appended(d.ingress) ? '网关处理后首次出现变化' : '入站已有变化或记录不足';
+      lines.push(`${where}。出站第 ${count(delta.first_item)} 项 · ${delta.from ?? '空'} → ${delta.to ?? '空'}。`);
+    }
+    if (!delta.controls?.length && Number.isFinite(delta.estimated_tokens_before_item)) {
+      const stable = delta.estimated_tokens_before_item;
+      lines.push(`相同前缀估算 ${count(stable)} token。`);
+      if (Number.isFinite(step.providerCachedTokens)) lines.push(`估算前缀 − 实测缓存 ${change(stable - step.providerCachedTokens)}，含分词差异，不能视作损失。`);
+    }
+  }
+  if (d?.matched) {
+    const labels = [['账户', d.accountChanged], ['模型', d.modelChanged], ['强度', d.effortChanged]]
+      .filter(([, value]) => typeof value === 'boolean').map(([name, value]) => name + (value ? '变化' : '相同'));
+    lines.push(['Magpie 响应 ID 匹配', d.ws == null ? '' : d.ws ? 'WebSocket' : 'HTTP',
+      d.upBytes == null ? '' : `上行 ${count(d.upBytes)} B`, ...labels].filter(Boolean).join(' · '));
+  } else lines.push('缺少唯一匹配的 Magpie 记录。');
+  state.evidence.textContent = lines.join(' ');
+  const r = step.reasoning;
+  state.cost.textContent = `未缓存输入 ${count(uncached(step))} token · 首次节省估算 ${count(step.savingsAttribution?.firstSavedTokens)} token` +
+    (r ? `。推理项 ${count(r.count)} 条，共 ${count(r.bytes)} B，其中密文 ${count(r.encryptedBytes)} B。` : '。推理项未计量。');
+}
+
 function drawDetails(state) {
   const { index, steps } = state;
   const step = steps[index];
   const prior = steps[index - 1];
   const names = eventNames(step);
+  diagnoseStep(state, step);
   const at = new Date(step.at);
   const heading = `请求 #${state.first + index}`;
   if (state.heading.textContent !== heading) state.heading.textContent = heading;
@@ -278,7 +324,8 @@ function selectStep(state, index, redraw = false) {
   drawDetails(state);
 }
 
-function renderTimeline(state, { requests, steps }) {
+function renderTimeline(state, { requests, steps, diagnostics = {} }) {
+  state.diagnostics = diagnostics;
   const selection = state.steps[state.index]?.id;
   state.steps = steps;
   state.first = requests - steps.length + 1;
@@ -292,6 +339,16 @@ function renderTimeline(state, { requests, steps }) {
     return;
   }
   const selected = selection == null ? steps.length - 1 : steps.findIndex(step => step.id === selection);
+  const ranked = steps.map((step, index) => ({ index, value: uncached(step) }))
+    .filter(item => item.value > 0).sort((a, b) => b.value - a.value).slice(0, 3);
+  state.hotspots.replaceChildren();
+  if (ranked.length) state.hotspots.append('留存范围内未缓存输入最高的请求 ');
+  for (const { index, value } of ranked) {
+    const button = node('button', `#${state.first + index} · ${count(value)}`, 'compact');
+    button.type = 'button';
+    button.addEventListener('click', () => selectStep(state, index));
+    state.hotspots.append(button);
+  }
   const eventOptions = [];
   steps.forEach((step, index) => {
     if (step.events?.length) eventOptions.push([`#${state.first + index} · ${eventNames(step).join('、')}`, step.id]);

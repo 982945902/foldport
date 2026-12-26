@@ -42,6 +42,7 @@ type Policy struct {
 	Learning            *ompwire.Learning         `json:"-"`
 	MemoryItems         map[int]ompwire.NoteKinds `json:"-"`
 	window              int
+	cache               CacheEconomics
 	nudges              *Nudges
 	offerTrace          archive.FoldOfferTrace
 	compactionBoundary  string

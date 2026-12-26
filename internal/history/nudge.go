@@ -175,6 +175,8 @@ func (p Policy) foregroundReason(age time.Duration, tokens, savings int, items [
 		return "pressure"
 	case age >= time.Minute:
 		return "max_delay"
+	case p.cachePaybackTooSlow(tokens, savings):
+		return ""
 	case savings >= 32000 || savings*summarySavingsDivisor >= tokens:
 		return "savings"
 	case !p.ompAgentTurn && newUserTurn(items):
@@ -183,19 +185,19 @@ func (p Policy) foregroundReason(age time.Duration, tokens, savings int, items [
 	return ""
 }
 
-func applySubmittedFolds(ctx context.Context, store *archive.Store, session string, body []byte, items []item, views []archive.FoldView, p Policy, now time.Time, assisted bool) ([]archive.FoldView, error) {
+func applySubmittedFolds(ctx context.Context, store *archive.Store, session string, body []byte, items []item, views []archive.FoldView, p Policy, now time.Time, assisted bool) ([]archive.FoldView, int, error) {
 	if !p.BatchApplySubmitted && !assisted {
 		for _, view := range views {
 			if !view.SubmittedAt.IsZero() {
 				applied, err := store.ApplySubmittedFolds(ctx, session, views)
 				if err != nil {
-					return nil, err
+					return nil, 0, err
 				}
 				native.Applied(ctx, applied, "immediate")
 				break
 			}
 		}
-		return views, nil
+		return views, 0, nil
 	}
 	var oldest time.Time
 	count := 0
@@ -212,7 +214,7 @@ func applySubmittedFolds(ctx context.Context, store *archive.Store, session stri
 		}
 	}
 	if count == 0 {
-		return views, nil
+		return views, 0, nil
 	}
 	applied := make([]archive.FoldView, 0, len(views)-count)
 	for _, view := range views {
@@ -228,16 +230,16 @@ func applySubmittedFolds(ctx context.Context, store *archive.Store, session stri
 		reason = p.foldBatchReason(now.Sub(oldest), tokens, savings, items)
 	}
 	if reason == "" {
-		return applied, nil
+		return applied, savings, nil
 	}
 	committed, err := store.ApplySubmittedFolds(ctx, session, views)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	slog.InfoContext(ctx, "foldport submitted summary batch applied", "session", session, "request_id", p.offerTrace.RequestID,
 		"profile", p.offerTrace.Profile, "group", p.offerTrace.Group, "reason", reason, "folds", count)
 	native.Applied(ctx, committed, reason)
-	return views, nil
+	return views, 0, nil
 }
 
 func nudgeCandidates(body []byte, items []item, units []archive.FoldOffer, quiet bool) ([]archive.FoldOffer, int) {

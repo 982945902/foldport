@@ -157,6 +157,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		ctx, trace = promptstats.WithTrace(ctx, lineage)
 	}
+	var onProviderUsage func(model string, input, cached *int64, historySaved int)
 	offers := false
 	if !stateless && h.route.Workflow != "" {
 		host.Attach(call)
@@ -177,6 +178,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_, err = h.route.Profile.Invoke(ctx, call, h.route.Workflow, nil, nil)
 			if err != nil && ctx.Err() == nil && f.Recover != nil && f.Recover(ctx, err) {
 				f.HistoryOffers = false
+				f.OnProviderUsage = nil
 				f.Header.Del(ompwire.CandidatesHeader)
 				if trace != nil {
 					trace.Reset()
@@ -204,6 +206,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		body = f.Body
 		offers = f.HistoryOffers || f.StableHistoryTool
+		onProviderUsage = f.OnProviderUsage
 	}
 	if ctx.Err() != nil {
 		return
@@ -221,6 +224,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		body = out
+		onProviderUsage = nil
 	}
 	var inspector *promptInspector
 	if trace != nil {
@@ -234,10 +238,15 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer trace.Finish()
 	var snapshot promptstats.Snapshot
 	at := time.Now().UTC()
+	var completion *promptstats.Completion
 	onSuccess := func() {
 		var folds []promptstats.HandoffFold
 		snapshot, folds = snapshotPrompt(original, body, window, trace, captureFolds, inspector)
 		snapshot.At = at
+		if onProviderUsage != nil && completion.Attributable() {
+			input, cached := completion.ProviderUsage()
+			onProviderUsage(snapshot.Model, input, cached, snapshot.FoldTokens)
+		}
 		switch kind := r.Header.Get("X-Foldport-Request-Kind"); kind {
 		case "main", "advisor":
 			snapshot.RequestKind = kind
@@ -268,7 +277,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			model = value.text()
 		}
 	})
-	ctx, completion := promptstats.WithCompletion(provider.WithRelayModel(ctx, model), onSuccess)
+	ctx, completion = promptstats.WithCompletion(provider.WithRelayModel(ctx, model), onSuccess)
 	if sample != nil {
 		completion.OnResponseID = sample.identify
 	}

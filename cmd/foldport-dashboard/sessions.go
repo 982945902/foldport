@@ -31,6 +31,7 @@ type dashboard struct {
 	refreshing                 bool
 	cached                     overview
 	bindings                   map[string]bindingShard // Owned by the refresh worker.
+	evidence                   evidenceLogs
 	evalMu                     sync.Mutex
 	evalCache                  map[string]evalCacheEntry
 }

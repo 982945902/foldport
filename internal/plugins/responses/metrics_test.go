@@ -11,6 +11,15 @@ import (
 	"foldport/internal/promptstats"
 )
 
+func TestPromptSnapshotReasoning(t *testing.T) {
+	item := `{"type":"reasoning","encrypted_content":"abc","summary":[]}`
+	sent := []byte(`{"input":[` + item + `]}`)
+	s, _ := snapshotPrompt([]byte(`{"input":[]}`), sent, 0, nil, false, nil)
+	if s.Reasoning == nil || s.Reasoning.Count != 1 || s.Reasoning.Bytes != len(item) || s.Reasoning.EncryptedBytes != 3 || s.Parts["other"] != s.SentTokens {
+		t.Fatalf("incorrect reasoning subset %+v", s)
+	}
+}
+
 func TestPromptSnapshotOnlyCountsSurvivingReplacements(t *testing.T) {
 	const summary = `{"role":"assistant","content":"[Foldport history fold: fp_AAAAAAAAAAAAAAAAAAAAAA]\nThe prior decision."}`
 	const expanded = `{"role":"assistant","content":"[Foldport history fold: fp_BAAAAAAAAAAAAAAAAAAAAA]\nAlready expanded."}`

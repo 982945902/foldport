@@ -25,6 +25,7 @@ const (
 )
 
 type promptMeasure struct {
+	reasoning     promptstats.ReasoningStats
 	weights       [len(partNames)]int
 	fold, pointer int
 	model         string
@@ -50,6 +51,7 @@ func snapshotPrompt(before, sent []byte, window int, trace *promptstats.Trace, c
 		InputTokens: promptstats.Tokens(original), SentTokens: promptstats.Tokens(final.totalWeight()),
 		FoldTokens: promptstats.Tokens(final.fold), PointerTokens: promptstats.Tokens(final.pointer),
 		Parts: make(map[string]int, len(partNames)),
+		Reasoning: &final.reasoning,
 	}
 	s.SavedTokens = s.FoldTokens + s.PointerTokens
 	if inspector != nil {
@@ -110,7 +112,7 @@ func measurePrompt(body []byte, trace *promptstats.Trace, classify, captureFolds
 
 func (m *promptMeasure) classify(item wireValue, trace *promptstats.Trace, captureFolds bool, inspector *promptInspector) int {
 	var role, kind string
-	var output, arguments, callID wireValue
+	var output, arguments, callID, encrypted wireValue
 	item.children('{', func(key string, field wireValue) {
 		switch key {
 		case "type":
@@ -119,6 +121,8 @@ func (m *promptMeasure) classify(item wireValue, trace *promptstats.Trace, captu
 			role = field.text()
 		case "output":
 			output = field
+		case "encrypted_content":
+			encrypted = field
 		case "arguments":
 			arguments = field
 		case "call_id":
@@ -133,6 +137,8 @@ func (m *promptMeasure) classify(item wireValue, trace *promptstats.Trace, captu
 		inspector.role, inspector.kind, inspector.output, inspector.arguments, inspector.callID = role, kind, output, arguments, callID
 	}
 	switch kind {
+	case "reasoning":
+		m.reasoning.AddItem(item.raw, encrypted.raw)
 	case "function_call":
 		if saved := trace.MatchPointer(callID.text(), "arguments", arguments.raw); saved > 0 {
 			m.pointer += saved

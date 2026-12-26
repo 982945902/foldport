@@ -23,6 +23,7 @@ const Resource = "promptstats"
 type Snapshot struct {
 	Capture                  *Capture            `json:"-"`
 	SentContext              []byte              `json:"-"`
+	Reasoning                *ReasoningStats     `json:"reasoning,omitempty"`
 	At                       time.Time           `json:"at"`
 	Model                    string              `json:"model"`
 	RequestKind              string              `json:"requestKind,omitempty"`

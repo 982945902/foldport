@@ -20,6 +20,7 @@ type Frame struct {
 	Body              []byte
 	ContextTokens     int
 	HistoryBudget     int // optional trigger window below the model context window
+	OnProviderUsage   func(model string, input, cached *int64, historySaved int)
 	Memory            *ompwire.Memory
 	MemoryItems       map[int]ompwire.NoteKinds // exact matches against captured original input, before projection
 	ToolSavings       map[int]int               // original input index -> planned token reduction, zero reserves a conditional view

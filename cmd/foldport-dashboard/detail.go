@@ -77,7 +77,14 @@ func (d *dashboard) serveSteps(w http.ResponseWriter, r *http.Request) {
 		if id := r.PathValue("id"); id != "" {
 			data, err = promptstats.ReadDetail(r.Context(), db, s.Group, s.ID, id)
 		} else {
-			data, err = promptstats.ReadTimeline(r.Context(), db, s.Group, s.ID)
+			var timeline promptstats.Timeline
+			timeline, err = promptstats.ReadTimeline(r.Context(), db, s.Group, s.ID)
+			if err == nil {
+				data = struct {
+					promptstats.Timeline
+					Diagnostics map[string]diagnosis `json:"diagnostics,omitempty"`
+				}{timeline, d.diagnose(r.Context(), s.ID, timeline.Steps)}
+			}
 		}
 	}
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, sql.ErrNoRows) {

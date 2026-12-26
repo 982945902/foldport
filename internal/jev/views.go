@@ -258,14 +258,17 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 	// Content-addressed refs have a fixed width and contain no JSON escapes.
 	const sampleRef = "fp_AAAAAAAAAAAAAAAAAAAAAA"
 	var newScripts []*evalScript
-	// The result and script have separate decisions. A result seen before
-	// script trimming was enabled pins its historical call in full.
+	// Keep the first provider view stable. A recent result without explicit
+	// completion stays full, including after subsequent user turns.
 	for i := range scripts {
 		script := &scripts[i]
 		x := script.call
 		old, seen := prior[want[script.row].CallID]
 		_, resultSeen := prior[x.id]
 		fresh := !resultSeen && hasTask && x.resultIndex >= r.trailing && x.callIndex > r.lastUser
+		if !script.legacy {
+			fresh = !resultSeen && hasTask && (x.resultIndex < r.lastUser || (fresh && x.allowsArgumentView(r.lastUser)))
+		}
 		if (seen && old.Ref == "") || (!seen && !fresh) {
 			continue
 		}
@@ -430,9 +433,12 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 				}
 				script.value = script.replacement(ref, v.tool)
 				row := &want[script.row]
-				row.Proof = script.call.evalProof() + evalScriptVersion
+				row.Proof = script.proof()
 				row.Ref = ref
-				titles[row.CallID] = "eval: " + head(script.source, policy.MaxHeadChars)
+				titles[row.CallID] = script.call.tool
+				if script.legacy {
+					titles[row.CallID] += ": " + head(script.source, policy.MaxHeadChars)
+				}
 			}
 		}
 	}
@@ -459,7 +465,7 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 	}
 	for _, script := range scripts {
 		row := want[script.row]
-		if row.Ref == "" || actual[row.CallID] != row {
+		if row.Ref == "" || actual[row.CallID] != row || (!script.legacy && !script.call.allowsArgumentView(r.lastUser)) {
 			continue
 		}
 		if v.scripts == nil {
@@ -539,7 +545,7 @@ func (v Views) Render(ctx context.Context, body []byte) ([]byte, int, error) {
 		if i < historyEnd && v.history[x.id].value != nil {
 			output = v.history[x.id]
 		}
-		if script.value != nil && x.matchesEvalProof(script.proof) {
+		if script.value != nil && (!strings.HasSuffix(script.proof, argumentProofVersion) || x.allowsArgumentView(r.lastUser)) && x.matchesEvalProof(script.proof) {
 			edits = append(edits, wireEdit{x.arguments, script.value})
 			refs = append(refs, script.ref)
 			if trace != nil {

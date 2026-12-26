@@ -119,7 +119,7 @@ func projectModelTurn(ctx context.Context, store *archive.Store, session string,
 	committed := views
 	visible := p.visibleFolds(committed)
 	assisted := s != nil && s.cfg.FallbackAfterOffer && ttl == 0
-	views, err = applySubmittedFolds(ctx, store, session, body, items, visible, p, now, assisted)
+	views, submittedSavings, err := applySubmittedFolds(ctx, store, session, body, items, visible, p, now, assisted)
 	if err != nil {
 		return body, false, err
 	}
@@ -127,15 +127,21 @@ func projectModelTurn(ctx context.Context, store *archive.Store, session string,
 		units: units, available: p.selectUnfolded(units, committed, ready[0] != nil), views: views}
 
 	var tokens int
-	if ready[0] != nil && s.cfg.BatchApply {
+	if ready[0] != nil && (s.cfg.BatchApply || p.cache.RebuildShare > 0) {
 		tokens = p.tokensForView(body, items, views)
 	}
 	pendingSavings := 0
 	if ready[0] != nil {
 		batch, remaining := matchReadySummaries(t.available, body, items, ready)
 		t.available = remaining
-		reason := s.applyReason(ready[0], now, p, items, tokens, batch.savedTokens)
-		if assisted && len(batch.folds) > 0 && len(views) < len(visible) {
+		reason := s.applyReason(ready[0], now, p, items, tokens, batch.savedTokens+submittedSavings)
+		if assisted && reason == "" && len(batch.folds) > 0 && slices.ContainsFunc(views, func(view archive.FoldView) bool {
+			return !view.SubmittedAt.IsZero()
+		}) {
+			// The foreground batch is already changing this prefix.
+			reason = "with_submitted"
+		}
+		if assisted && reason != "" && len(batch.folds) > 0 && len(views) < len(visible) {
 			// A verified, disjoint worker batch is about to change the prefix.
 			// Publish any queued manual pieces with it, without another wait.
 			applied, err := store.ApplySubmittedFolds(ctx, session, visible)
@@ -144,7 +150,7 @@ func projectModelTurn(ctx context.Context, store *archive.Store, session string,
 			}
 			native.Applied(ctx, applied, "with_worker")
 			views, t.views = visible, visible
-		} else if s.cfg.FallbackAfterOffer && len(batch.folds) > 0 && ready[0].partial {
+		} else if reason == "immediate" && s.cfg.FallbackAfterOffer && len(batch.folds) > 0 && ready[0].partial {
 			out, held, err := t.holdForAssistedFollowup(ctx, p, ready[0], now, batch.savedTokens, offered)
 			if err != nil || held {
 				return out, false, err
@@ -175,7 +181,7 @@ func projectModelTurn(ctx context.Context, store *archive.Store, session string,
 		return t.offer(ctx, p, offered, s)
 	}
 	projected := replaceHistoryViews(ctx, body, items, t.views, p.layer)
-	if ready[1] != nil {
+	if ready[1] != nil || ready[0] != nil && !s.cfg.BatchApply {
 		return projected, false, nil
 	}
 	if tokenTrigger {
@@ -225,7 +231,19 @@ func (s *Summarizer) schedule(ctx context.Context, t *modelTurn, p Policy, token
 
 func (s *Summarizer) applyReason(oldest *summaryBatch, now time.Time, p Policy, items []item, tokens, savings int) string {
 	if !s.cfg.BatchApply {
-		return "immediate"
+		if p.window <= 0 || !p.cachePaybackTooSlow(tokens, savings) {
+			return "immediate"
+		}
+		switch {
+		case oldest.boundary != p.compactionBoundary:
+			return "compaction"
+		case tokens >= p.window*summaryPressure/100:
+			return "pressure"
+		case now.Sub(oldest.readyAt) >= time.Minute:
+			return "max_delay"
+		default:
+			return ""
+		}
 	}
 	if oldest.boundary != p.compactionBoundary {
 		return "compaction"
@@ -239,6 +257,9 @@ func (p Policy) foldBatchReason(age time.Duration, tokens, savings int, items []
 	}
 	if age >= summaryMaxDelay && savings > 0 {
 		return "max_delay"
+	}
+	if p.cachePaybackTooSlow(tokens, savings) {
+		return ""
 	}
 	if p.ompAgentTurn || age < summaryBatchAge || !newUserTurn(items) {
 		return ""

@@ -2,11 +2,13 @@
 package history
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
+	"time"
 
 	"foldport/internal/archive"
 	"foldport/internal/frame"
@@ -28,6 +30,7 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 	cfg := struct {
 		folds.Policy
 		Summarizer       *folds.SummarizerConfig `json:"summarizer,omitempty"`
+		CachedInputRatio *float64                `json:"cached_input_price_ratio,omitempty"`
 		GapAuditModelRef string                  `json:"summary_gap_audit_model_ref,omitempty"`
 		Snapshot         *struct {
 			Journal     string `json:"journal"`
@@ -43,6 +46,10 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 		return err
 	}
 	var snapshots ompwire.RecentSessions[folds.BranchSnapshot]
+	var cacheSamples ompwire.RecentSessions[cacheObservation]
+	if cfg.CachedInputRatio != nil && (*cfg.CachedInputRatio < 0 || *cfg.CachedInputRatio > 1) {
+		return errors.New("cached_input_price_ratio must be between zero and one")
+	}
 	if cfg.Snapshot != nil {
 		if (cfg.Snapshot.Journal == "") == (cfg.Snapshot.SessionsDir == "") {
 			return errors.New("omp_snapshot requires exactly one of journal or sessions_dir")
@@ -113,6 +120,31 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 			}
 			if p.Author == "model" {
 				branch, valid := ompwire.HandoffBranch(c.Header, c.Session)
+				if p.TokenTrigger && valid && branch.Lineage != "" && ompwire.MainRequest(c.Header) &&
+					ompwire.From(c).Owns(c.Header, c.Session) && ompwire.From(c).OptedIn(c.Header) {
+					var model string
+					ompwire.Children(bytes.TrimSpace(f.Body), '{', func(key string, _ int, raw []byte) {
+						if key == "model" {
+							_ = json.Unmarshal(raw, &model)
+						}
+					})
+					if model != "" {
+						observation := cacheSamples.Get(c.Group, c.Session)
+						scope := cacheScope{model, branch.Lineage, branch.Boundary}
+						started := time.Now()
+						policy = policy.WithCacheEconomics(observation.economics(scope, started, cachedInputRatio(model, cfg.CachedInputRatio)))
+						f.OnProviderUsage = func(sentModel string, input, cached *int64, historySaved int) {
+							if sentModel != model {
+								return
+							}
+							usage := cacheUsage{started: started, finished: time.Now(), historySaved: historySaved}
+							if input != nil && cached != nil {
+								usage.input, usage.cached = *input, *cached
+							}
+							observation.observe(scope, usage)
+						}
+					}
+				}
 				if cfg.Snapshot != nil && valid && original && branch.Lineage != "" && ompwire.From(c).OptedIn(c.Header) &&
 					ompwire.MainRequest(c.Header) && ompwire.From(c).Owns(c.Header, c.Session) {
 					snapshot := snapshots.Get(c.Group, c.Session)
