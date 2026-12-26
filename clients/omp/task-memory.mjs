@@ -10,6 +10,9 @@ const batch = 6;
 const capacity = 24;
 const automaticCapacity = 6;
 const automaticLifetime = 30 * 24 * 60 * 60 * 1000;
+const sleepAge = 30 * 24 * 60 * 60 * 1000;
+const sleepInterval = 60 * 60 * 1000;
+const sleepKinds = new Set(['decision', 'rejected', 'milestone']);
 const handoffBytes = 3072;
 export const archiveRef = /^fp_[A-Za-z0-9_-]{22}$/;
 
@@ -22,7 +25,8 @@ export const noteFields = {
       evidence: { type: 'string', minLength: 1, maxLength: 192 },
     },
   } },
-  keys: { type: 'array', minItems: 1, maxItems: batch, items: key },
+  keys: { type: 'array', minItems: 1, maxItems: batch, items: key,
+    description: 'Recall an archived key to recover its original note and provenance. Restore it with remember using the original key, kind, text and evidence.' },
   query: { type: 'string', minLength: 1, maxLength: 512 },
 };
 
@@ -63,7 +67,7 @@ function latestEntry(manager, owner, start, stop) {
   }
 }
 
-function readNotes(manager, owner, start, base, learning) {
+function readNotes(manager, owner, start, base, learning, journal) {
   const now = Date.now();
   const latest = new Map();
   for (let entry = latestEntry(manager, owner, start, base?.id); entry;
@@ -81,7 +85,10 @@ function readNotes(manager, owner, start, base, learning) {
     }
     for (let i = changes.length - 1; i >= 0; i--) {
       const note = changes[i];
-      if (!latest.has(note.key)) latest.set(note.key, note);
+      if (!latest.has(note.key)) {
+        latest.set(note.key, note);
+        journal?.set(note.key, { note, entry: entry.id });
+      }
     }
   }
   const notes = base ? base.notes.filter(n => !latest.has(n.key) && expires(n) > now) : [];
@@ -173,20 +180,64 @@ function forgetNotes(current, keys) {
   return { changes, total: current.length - changes.length };
 }
 
-function recallNotes(notes, keys) {
-  if (keys === undefined) return { status: 'index', notes: notes.map(({ key, kind, via }) => ({ key, kind, ...(via ? { via } : {}) })) };
-  const found = [], missing = [];
+function recallNotes(notes, keys, journal) {
+  if (keys === undefined) {
+    const archivedKeys = [...journal.values()].filter(({ note }) => note.archived).slice(0, capacity).map(({ note }) => note.key);
+    return { status: 'index', notes: notes.map(({ key, kind, via }) => ({ key, kind, ...(via ? { via } : {}) })),
+      ...(archivedKeys.length ? { archivedKeys } : {}) };
+  }
+  const found = [], missing = [], archived = [];
   for (const key of keysForBatch(keys)) {
     const note = notes.find(n => n.key === key);
+    const provenance = journal.get(key)?.note.archived;
     if (note) found.push(note);
+    else if (provenance) archived.push(provenance);
     else missing.push(key);
   }
-  return { status: 'historical_notes', notes: found, missing };
+  return { status: 'historical_notes', notes: found, missing, ...(archived.length ? { archived } : {}) };
+}
+
+// The replacement already exists on this branch. Only byte-identical facts
+// with identical evidence qualify. An append atomically archives the duplicate
+// and records both original journal entries for exact recall and restoration.
+function sleepBranch(pi, manager, owner, now) {
+  const leaf = manager.getLeafEntry();
+  if (!leaf) return;
+  const journal = new Map();
+  const current = readNotes(manager, owner, leaf, undefined, undefined, journal);
+  const replacements = new Map(), changes = [];
+  for (let i = current.length - 1; i >= 0; i--) {
+    const note = current[i];
+    if (note.via || !sleepKinds.has(note.kind) || !(Date.parse(note.at) <= now - sleepAge) || unsafe.test(note.text)) continue;
+    const normalized = normalize(note);
+    if (normalized.text !== note.text || normalized.evidence !== note.evidence || !validKey.test(note.key)) continue;
+    const identity = JSON.stringify([note.kind, note.text, note.evidence]);
+    const replacement = replacements.get(identity);
+    const { entry } = journal.get(note.key);
+    if (replacement) changes.push({ key: note.key, forgotten: true, archived: { note, entry, replacement } });
+    else replacements.set(identity, { key: note.key, entry });
+  }
+  if (changes.length && manager.getSessionId() === owner && manager.getLeafEntry()?.id === leaf.id) {
+    pi.appendEntry(entryType, { owner, changes });
+  }
+}
+
+export function registerMemorySleep(pi, { enabled = process.env.FOLDPORT_MEMORY_SLEEP === '1', now = Date.now } = {}) {
+  if (!enabled) return;
+  pi.on('session_start', (_event, ctx) => {
+    if (ctx.agent?.kind !== 'main') return;
+    ctx.setInterval(() => {
+      if (!ctx.isIdle() || ctx.hasPendingMessages()) return;
+      const manager = ctx.sessionManager;
+      sleepBranch(pi, manager, manager.getSessionId(), now());
+    }, sleepInterval);
+  });
 }
 
 export async function runTaskMemory(pi, { action, notes, keys, query }, manager, owner, score, signal) {
   const leaf = manager.getLeafEntry();
-  const current = readNotes(manager, owner, leaf);
+  const journal = query === undefined && (action === 'recall' || action === 'forget') ? new Map() : undefined;
+  const current = readNotes(manager, owner, leaf, undefined, undefined, journal);
   if (query !== undefined) {
     if (typeof query !== 'string' || !query.trim() || [...query].length > 512) throw new Error('Use a nonempty recall query of up to 512 characters.');
     const matches = await searchNotes(current, query.trim(), owner, score, { signal, explicit: true });
@@ -196,8 +247,13 @@ export async function runTaskMemory(pi, { action, notes, keys, query }, manager,
     }
     return { status: 'historical_notes', notes: matches };
   }
-  if (action === 'recall') return recallNotes(current, keys);
+  if (action === 'recall') return recallNotes(current, keys, journal);
   const { changes, total } = action === 'remember' ? updateNotes(current, notes) : forgetNotes(current, keys);
+  if (action === 'forget') {
+    for (const key of keys) {
+      if (journal.get(key)?.note.archived) changes.push({ key, forgotten: true });
+    }
+  }
   if (changes.length) pi.appendEntry(entryType, { owner, changes });
   return { status: action === 'remember' ? 'remembered' : 'forgotten', changed: changes.map(n => n.key), total };
 }

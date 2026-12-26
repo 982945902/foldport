@@ -9,10 +9,11 @@ import { fileURLToPath } from 'node:url';
 import { streamSimple } from '@oh-my-pi/pi-ai';
 import { buildModel } from '@oh-my-pi/pi-catalog/build';
 import { registerAutoMemory } from './auto-memory.mjs';
+import { registerDurableQueue } from './durable-queue.mjs';
 import { registerHandoff, requestBranch } from './handoff.mjs';
 import { discoverModels } from './model-catalog.mjs';
 import { runTaskCheckpoint, taskCheckpointTool } from './task-checkpoint.mjs';
-import { branchMemoryReader } from './task-memory.mjs';
+import { branchMemoryReader, registerMemorySleep } from './task-memory.mjs';
 import { loadTools, loadSchemas, projectToolCatalog } from './tool-discovery.mjs';
 import { readShareKey, sharingCall, localHistory } from './shared-history.mjs';
 
@@ -458,6 +459,8 @@ export function registerFoldport(pi, {
   }
 
   const branchMemory = branchMemoryReader();
+  registerMemorySleep(pi);
+  registerDurableQueue(pi);
   async function memoryRequest(url, owner, body, timeout, signal) {
     const deadline = AbortSignal.timeout(timeout);
     try {

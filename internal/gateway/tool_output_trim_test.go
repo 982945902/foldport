@@ -43,6 +43,9 @@ func TestToolOutputTrim(t *testing.T) {
 		if len(request.Messages) == 2 && strings.Contains(request.Messages[1].Content, "exact-limit progress") {
 			t.Error("512-byte output reached the model")
 		}
+		if len(request.Messages) == 2 && strings.Contains(request.Messages[1].Content, "upstream-original.log") {
+			t.Error("an upstream excerpt reached the log classifier")
+		}
 		if len(request.Messages) == 2 && strings.Contains(request.Messages[1].Content, "mcp__browseros_neo_run") {
 			t.Error("a BrowserOS receipt reached the log classifier")
 		}
@@ -122,6 +125,11 @@ func TestToolOutputTrim(t *testing.T) {
 	const commitArgs = `{"command":"git show HEAD -- src/file.go"}`
 	source := strings.Repeat("\tconst value = \"exact source bytes\"\r\n", 20)
 	commitDiff := strings.Repeat("commit-level diff: +const previous = false\n", 20)
+	incomplete := strings.Repeat("编译 🐈 progress\r\n", 60) + "\n[Full output: local://upstream-original.log (read it with offset/limit)]\n"
+	incompleteParts, err := json.Marshal([]map[string]string{{"type": "input_text", "text": incomplete}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	body, err := json.Marshal(map[string]any{
 		"biliJevHostSession": "owner", "tools": []any{map[string]string{"type": "function", "name": "foldport_retrieve"}},
 		"input": []any{
@@ -140,6 +148,8 @@ func TestToolOutputTrim(t *testing.T) {
 			map[string]string{"type": "function_call", "call_id": "failed-browser", "name": browserTool, "arguments": browserArgs},
 			map[string]string{"type": "function_call", "call_id": "git-file", "name": "bash", "arguments": sourceArgs},
 			map[string]string{"type": "function_call", "call_id": "git-commit", "name": "bash", "arguments": commitArgs},
+			map[string]string{"type": "function_call", "call_id": "incomplete", "name": "bash", "arguments": string(args)},
+			map[string]string{"type": "function_call", "call_id": "incomplete-parts", "name": "bash", "arguments": string(args)},
 			map[string]string{"type": "function_call_output", "call_id": "one", "output": log},
 			map[string]string{"type": "function_call_output", "call_id": "eval-limit", "output": "OK"},
 			map[string]string{"type": "function_call_output", "call_id": "eval-py", "output": "OK"},
@@ -154,6 +164,8 @@ func TestToolOutputTrim(t *testing.T) {
 			map[string]string{"type": "function_call_output", "call_id": "failed-browser", "output": failedBrowserReceipt},
 			map[string]string{"type": "function_call_output", "call_id": "git-file", "output": source},
 			map[string]string{"type": "function_call_output", "call_id": "git-commit", "output": commitDiff},
+			map[string]string{"type": "function_call_output", "call_id": "incomplete", "output": incomplete},
+			map[string]any{"type": "function_call_output", "call_id": "incomplete-parts", "output": json.RawMessage(incompleteParts)},
 		},
 	})
 	if err != nil {
@@ -193,6 +205,9 @@ func TestToolOutputTrim(t *testing.T) {
 		!strings.Contains(view, "error: missing target γ\r\n") || !strings.Contains(view, "warning: target configuration differs\r\n") ||
 		!strings.Contains(view, "source lines 3–12") || !strings.HasSuffix(view, "exit code 2") || outputs["two"] != schema || outputs["limit"] != atLimit {
 		t.Fatalf("unexpected trim or fallback: %s", view)
+	}
+	if outputs["incomplete"] != incomplete || outputs["incomplete-parts"] != string(incompleteParts) {
+		t.Fatal("upstream excerpts or their recovery instructions changed")
 	}
 	if outputs["git-file"] != source {
 		t.Fatal("Git file read did not reach the upstream verbatim")
@@ -286,9 +301,12 @@ func TestToolOutputTrim(t *testing.T) {
 				IsError bool
 			}
 		}
-		var original struct{ Text string }
+		var original struct {
+			Text               string
+			UpstreamIncomplete bool `json:"upstream_incomplete"`
+		}
 		if err := json.Unmarshal([]byte(retrieved), &receipt); err != nil || receipt.Result.IsError || len(receipt.Result.Content) != 1 ||
-			json.Unmarshal([]byte(receipt.Result.Content[0].Text), &original) != nil || original.Text != expected {
+			json.Unmarshal([]byte(receipt.Result.Content[0].Text), &original) != nil || original.Text != expected || original.UpstreamIncomplete {
 			t.Fatalf("original unavailable or changed: %s", retrieved)
 		}
 	}
@@ -298,6 +316,66 @@ func TestToolOutputTrim(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	// Seed excerpts written before Foldport learned to preserve upstream receipts.
+	for _, legacy := range []struct{ ref, kind, text string }{
+		{"fp_AAAAAAAAAAAAAAAAAAAAAA", "tool", incomplete},
+		{"fp_BBBBBBBBBBBBBBBBBBBBBB", "tool_parts", string(incompleteParts)},
+	} {
+		if _, err := db.Exec(`INSERT INTO archive_entries(session,ref,kind,body) VALUES ('owner',?,?,?)`, legacy.ref, legacy.kind, legacy.text); err != nil {
+			t.Fatal(err)
+		}
+		var text strings.Builder
+		for offset := 0; ; {
+			args := fmt.Sprintf(`{"ref":%q,"offset":%d,"max_bytes":97}`, legacy.ref, offset)
+			call := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"foldport_retrieve","arguments":%s}}`, args)
+			response, _ := request(second, "/mcp", "owner", call)
+			var receipt struct {
+				Result struct{ Content []struct{ Text string } }
+			}
+			var page struct {
+				Ref                string
+				Offset             int
+				Text               string
+				Total              int  `json:"total_bytes"`
+				Next               int  `json:"next_offset"`
+				UpstreamIncomplete bool `json:"upstream_incomplete"`
+			}
+			if json.Unmarshal([]byte(response), &receipt) != nil || len(receipt.Result.Content) != 1 ||
+				json.Unmarshal([]byte(receipt.Result.Content[0].Text), &page) != nil || !page.UpstreamIncomplete ||
+				page.Ref != legacy.ref || page.Offset != offset || page.Total != len(legacy.text) {
+				t.Fatalf("lost upstream completeness or byte provenance: %s", response)
+			}
+			text.WriteString(page.Text)
+			if page.Next == 0 {
+				break
+			}
+			if page.Next <= offset || page.Next != text.Len() {
+				t.Fatalf("invalid byte continuation %d at %d", page.Next, offset)
+			}
+			offset = page.Next
+		}
+		if text.String() != legacy.text {
+			t.Fatal("pages failed to reconstruct the exact receipt and its recovery instructions")
+		}
+		batch := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"foldport_retrieve_batch","arguments":{"items":[{"ref":%q,"offset":%d,"max_bytes":97}]}}}`, legacy.ref, len(legacy.text))
+		response, _ := request(second, "/mcp", "owner", batch)
+		var receipt struct {
+			Result struct{ Content []struct{ Text string } }
+		}
+		var result struct {
+			Results []struct {
+				Page struct {
+					Text               string
+					UpstreamIncomplete bool `json:"upstream_incomplete"`
+				}
+			}
+		}
+		if json.Unmarshal([]byte(response), &receipt) != nil || len(receipt.Result.Content) != 1 ||
+			json.Unmarshal([]byte(receipt.Result.Content[0].Text), &result) != nil || len(result.Results) != 1 ||
+			!result.Results[0].Page.UpstreamIncomplete || result.Results[0].Page.Text != "" {
+			t.Fatalf("batch EOF lost upstream completeness: %s", response)
+		}
+	}
 	var lowGainEntries int
 	if err := db.QueryRow(`SELECT count(*) FROM archive_entries WHERE session=? AND kind='tool_call' AND body=?`, "owner", jsLowGain).Scan(&lowGainEntries); err != nil {
 		t.Fatal(err)

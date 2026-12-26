@@ -15,6 +15,13 @@
   background: var(--surface);
 }
 
+.fp-inspector-replay-lines {
+  max-block-size: 24rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .fp-inspector-section h3 {
   font-size: 1rem;
 }

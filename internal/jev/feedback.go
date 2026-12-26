@@ -133,7 +133,7 @@ func (r request) retrievalFeedback(ctx context.Context, store *archive.Store, se
 		for _, row := range rows {
 			p := row.Page
 			cost += len(p.Text)
-			if cost > readBudget || p.Text == "" || p.Kind == "" {
+			if cost > readBudget || p.Text == "" || p.Kind == "" || p.UpstreamIncomplete {
 				cost = 0
 				break
 			}
@@ -148,7 +148,7 @@ func (r request) retrievalFeedback(ctx context.Context, store *archive.Store, se
 				reference = archive.OriginalRefs(ctx, session)
 			}
 			id, err := reference(archive.Original{Kind: p.Kind, Text: p.Text})
-			if err != nil || id != p.Ref || p.Next != 0 {
+			if err != nil || id != p.Ref || p.Next != 0 || archive.ArchivedToolIncomplete(p.Kind, p.Text) {
 				cost = 0
 				break
 			}

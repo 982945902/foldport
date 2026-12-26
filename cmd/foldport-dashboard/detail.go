@@ -92,6 +92,33 @@ func (d *dashboard) serveSteps(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, data)
 }
 
+func (d *dashboard) serveReplay(w http.ResponseWriter, r *http.Request) {
+	s := d.find(r.PathValue("key"))
+	if s == nil || !storageGroup.MatchString(s.Group) {
+		http.NotFound(w, r)
+		return
+	}
+	db, err := d.openPromptMetrics()
+	var body []byte
+	if err == nil {
+		defer db.Close()
+		body, err = promptstats.ReadReplay(r.Context(), db, s.Group, s.ID, r.PathValue("id"))
+	}
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, sql.ErrNoRows) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		log.Printf("dashboard replay: %v", err)
+		http.Error(w, "context replay unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", `attachment; filename="foldport-request.json"`)
+	_, _ = w.Write(body)
+}
+
 func (d *dashboard) servePromptContext(w http.ResponseWriter, r *http.Request) {
 	s := d.find(r.PathValue("key"))
 	if s == nil || !storageGroup.MatchString(s.Group) {

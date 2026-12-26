@@ -28,6 +28,29 @@ type nudgeState struct {
 	window, baseline, shown int
 	pressureShown           bool
 	earlyPressureShown      bool
+	cadenceReset            bool
+	last                    nudgeObservation
+	issued                  bool
+	lowYield                int
+}
+
+type nudgeObservation struct {
+	tokens, raw, saved int
+}
+
+const lowYieldLimit = 2
+
+func (state nudgeState) unproductive(current nudgeObservation) bool {
+	return state.issued && current.saved-state.last.saved < minAutoSavings
+}
+
+func (state nudgeState) backoff(window, cadence int, current nudgeObservation) (held, bypass bool) {
+	if state.window != window || state.lowYield < lowYieldLimit-1 || !state.unproductive(current) || current.raw-state.last.raw >= cadence {
+		return false, false
+	}
+	watermark := window * summaryPressure / 100
+	bypass = current.tokens >= watermark && state.last.tokens < watermark
+	return !bypass, bypass
 }
 
 func (p Policy) WithWindow(window int, nudges *Nudges) Policy {
@@ -41,34 +64,86 @@ func (n *Nudges) Reset(store *archive.Store, session string) {
 	delete(n.byOwner, summaryOwner{store, session})
 }
 
-func (n *Nudges) offer(owner summaryOwner, window, tokens, pending int, early bool) bool {
+func (n *Nudges) resetCadence(owner summaryOwner) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if state, ok := n.byOwner[owner]; ok {
+		state.cadenceReset = true
+		n.byOwner[owner] = state
+	}
+}
+
+func (n *Nudges) recordOffer(owner summaryOwner, window int, current nudgeObservation) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	state := n.byOwner[owner]
-	fresh := state.window != window
+	if state.window != window {
+		state = nudgeState{window: window, baseline: current.tokens}
+	}
+	if state.unproductive(current) {
+		state.lowYield = min(lowYieldLimit, state.lowYield+1)
+	} else {
+		state.lowYield = 0
+	}
+	state.last, state.issued = current, true
+	n.save(owner, state)
+}
+
+func offerCadence(early bool) int {
+	if early {
+		return 10000
+	}
+	return nudgeCadence
+}
+
+func (n *Nudges) holdReissue(owner summaryOwner, window int, early bool, current nudgeObservation) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	held, _ := n.byOwner[owner].backoff(window, offerCadence(early), current)
+	return held
+}
+
+func (n *Nudges) offer(owner summaryOwner, window, pending int, early bool, current nudgeObservation) bool {
+	tokens := current.tokens
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	state := n.byOwner[owner]
+	if state.window != window {
+		state = nudgeState{window: window, cadenceReset: true}
+	}
+	fresh := state.cadenceReset
 	if fresh {
-		state = nudgeState{window: window, baseline: tokens}
+		state.baseline, state.shown = tokens, 0
+		state.pressureShown, state.earlyPressureShown = false, false
+		state.cadenceReset = false
 	} else {
 		state.baseline = min(state.baseline, tokens)
 		state.shown = min(state.shown, tokens)
 	}
-	growth, cadence := nudgeGrowth, nudgeCadence
+	growth, cadence := nudgeGrowth, offerCadence(early)
 	if early {
-		growth, cadence = 20000, 10000
+		growth = 20000
 	}
 	pressure := tokens >= window*nudgePressure/100
 	earlyZone := tokens >= window/2
 	grown := tokens-max(state.baseline, state.shown) >= cadence
 	// Keep the 65% safety reminder independent of earlier offers. A change
 	// in retrieval quality alone must not reissue the same pressure notice.
-	show := pending >= max(5000, (window+50)/100) && (pressure && (!state.pressureShown || grown) ||
+	held, bypass := state.backoff(window, cadence, current)
+	show := !held && (pending >= max(5000, (window+50)/100) && (bypass || pressure && (!state.pressureShown || grown) ||
 		!pressure && early && earlyZone && (!state.earlyPressureShown || grown)) ||
-		!pressure && pending >= growth && (grown || fresh || early && state.shown == 0)
+		!pressure && pending >= growth && (grown || fresh || early && state.shown == 0))
 	state.earlyPressureShown = earlyZone && (state.earlyPressureShown || show)
 	state.pressureShown = pressure && (state.pressureShown || show)
 	if show {
 		state.shown = tokens
 	}
+	n.save(owner, state)
+	return show
+}
+
+// The caller holds n.mu.
+func (n *Nudges) save(owner summaryOwner, state nudgeState) {
 	if n.byOwner == nil {
 		n.byOwner = make(map[summaryOwner]nudgeState)
 	}
@@ -79,7 +154,6 @@ func (n *Nudges) offer(owner summaryOwner, window, tokens, pending int, early bo
 		}
 	}
 	n.byOwner[owner] = state
-	return show
 }
 
 // Approximate the token cost of the text wire, including its framing, without
@@ -116,6 +190,24 @@ func (p Policy) tokensForView(body []byte, items []item, views []archive.FoldVie
 		tokens += (tokenWeight(replacement) - tokenWeight(original)) / 4
 	}
 	return tokens
+}
+
+// Measure compression yield independently of shortening already-visible summaries
+// and projecting tool results. Those can change without any new compression.
+func (p Policy) observeNudge(body []byte, items []item, views []archive.FoldView) nudgeObservation {
+	observation := nudgeObservation{raw: textTokens(body)}
+	observation.tokens = observation.raw - p.toolSavings(views)
+	for _, view := range views {
+		source := tokenWeight(body[items[view.First].start:items[view.Past-1].end])
+		full := tokenWeight(authoredMessage(view.Ref, view.Topic, view.Summary))
+		replacement := full
+		if display, layered := p.layer[view.First]; layered {
+			replacement = tokenWeight(display.wire)
+		}
+		observation.tokens += (replacement - source) / 4
+		observation.saved += (source - full) / 4
+	}
+	return observation
 }
 
 // Preserve every original endpoint for replay, but omit new work which

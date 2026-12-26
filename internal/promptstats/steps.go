@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"math"
+	"slices"
 )
 
 const stepsSchema = `CREATE TABLE IF NOT EXISTS prompt_steps (
@@ -43,9 +45,11 @@ type Capture struct {
 
 type Step struct {
 	Snapshot
-	ID     string   `json:"id"`
-	Events []string `json:"events,omitempty"`
-	Detail bool     `json:"detail"`
+	CalibratedTokens   int      `json:"calibratedTokens,omitempty"`
+	CalibrationSamples int      `json:"calibrationSamples,omitempty"`
+	ID                 string   `json:"id"`
+	Events             []string `json:"events,omitempty"`
+	Detail             bool     `json:"detail"`
 }
 
 type Timeline struct {
@@ -93,6 +97,8 @@ func ReadTimeline(ctx context.Context, db *sql.DB, group, session string) (Timel
 	}
 	defer rows.Close()
 	var prev Signals
+	var ratios []float64
+	var scratch [9]float64
 	for rows.Next() {
 		var step Step
 		var snap, signal []byte
@@ -120,6 +126,33 @@ func ReadTimeline(ctx context.Context, db *sql.DB, group, session string) (Timel
 		}
 		if step.SavingsAttribution != nil && step.SavingsAttribution.FirstSavedTokens > 0 || step.SavingsAttribution == nil && current.Replacement != "" && current.Replacement != prev.Replacement && step.SavedTokens > 0 {
 			step.Events = append(step.Events, "compress")
+		}
+		if n := len(out.Steps); n > 0 {
+			last := out.Steps[n-1]
+			if step.Model != last.Model || step.RequestKind != last.RequestKind || current.Boundary != prev.Boundary {
+				ratios = ratios[:0]
+			}
+		}
+		if step.Model != "" && step.SentTokens > 0 {
+			// Use only earlier wire observations. Keep measured and estimated totals intact.
+			if n := len(ratios); n >= 3 {
+				ordered := scratch[:n]
+				copy(ordered, ratios)
+				slices.Sort(ordered)
+				sent := float64(step.SentTokens)
+				step.CalibrationSamples = n
+				median := (sent*ordered[(n-1)/2] + sent*ordered[n/2]) / 2
+				step.CalibratedTokens = int(math.Round(math.Nextafter(median, math.Inf(1))))
+			}
+			if actual := step.ProviderInputTokens; actual != nil && *actual > 0 {
+				ratio := float64(*actual) / float64(step.SentTokens)
+				if ratio >= 0.25 && ratio <= 4 {
+					if len(ratios) == len(scratch) {
+						ratios = ratios[:copy(ratios, ratios[1:])]
+					}
+					ratios = append(ratios, ratio)
+				}
+			}
 		}
 		prev = current
 		out.Steps = append(out.Steps, step)

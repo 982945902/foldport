@@ -24,6 +24,8 @@ func (t *modelTurn) offer(ctx context.Context, p Policy, offered *bool, s *Summa
 		}
 		if replay.historyChanged {
 			p.nudges.Reset(store, session)
+		} else if replay.foldsChanged {
+			p.nudges.resetCadence(t.owner)
 		}
 	}
 	proof := grantProof(ctx, session, body, items, t.eligibility)
@@ -31,18 +33,25 @@ func (t *modelTurn) offer(ctx context.Context, p Policy, offered *bool, s *Summa
 	started := false
 	if tool != "" && !(p.QuietReceipts && quietResultBatch(items)) {
 		available, pending := nudgeCandidates(body, items, t.available, p.QuietReceipts)
-		tokens := p.tokensForView(body, items, views)
+		observation := p.observeNudge(body, items, views)
 		if s != nil && structured && len(replay.unanswered) > 0 {
 			prior := *t
 			prior.available = replay.remaining(t)
-			started = s.schedule(ctx, &prior, p, tokens, summaryReady{})
+			started = s.schedule(ctx, &prior, p, observation.tokens, summaryReady{})
 		}
-		if !started && !(structured && replay.full) && p.nudges.offer(t.owner, p.window, tokens, pending, p.EarlyOffers) {
+		if !started && !(structured && replay.full) && p.nudges.offer(t.owner, p.window, pending, p.EarlyOffers, observation) {
 			_, offers, err := syncAuthoredOffers(ctx, store, session, ttl, available, true, 0, structured, proof, p)
 			if err != nil {
 				return nil, false, err
 			}
-			out, err := renderAuthored(ctx, body, items, views, offers, tool, p, structured, offered, replay)
+			sent := false
+			out, err := renderAuthored(ctx, body, items, views, offers, tool, p, structured, &sent, replay)
+			if err == nil && (sent || !structured && len(offers) != 0) {
+				p.nudges.recordOffer(t.owner, p.window, observation)
+			}
+			if sent && offered != nil {
+				*offered = true
+			}
 			return out, false, err
 		}
 	}
@@ -65,7 +74,8 @@ func (t *modelTurn) holdForAssistedFollowup(ctx context.Context, p Policy, batch
 		now.Sub(batch.readyAt) >= summaryLifetime-assistedFollowupWait {
 		return nil, false, nil
 	}
-	tokens := p.tokensForView(t.body, t.items, t.views)
+	observation := p.observeNudge(t.body, t.items, t.views)
+	tokens := observation.tokens
 	// Reclaim an eighth of the live input immediately, even below pressure.
 	if tokens >= p.window*summaryPressure/100 || savings >= max(minAutoSavings, tokens/8) {
 		return nil, false, nil
@@ -82,8 +92,12 @@ func (t *modelTurn) holdForAssistedFollowup(ctx context.Context, p Policy, batch
 	}
 	store, session := t.owner.store, t.owner.session
 	replay, err := loadOfferNotices(ctx, store, session, t.ttl, t.body, t.items, t.views, p)
-	if replay.historyChanged {
-		p.nudges.Reset(store, session)
+	if p.nudges != nil {
+		if replay.historyChanged {
+			p.nudges.Reset(store, session)
+		} else if replay.foldsChanged {
+			p.nudges.resetCadence(t.owner)
+		}
 	}
 	if err != nil || len(replay.notices) == 0 {
 		return nil, false, err
@@ -105,7 +119,7 @@ func (t *modelTurn) holdForAssistedFollowup(ctx context.Context, p Policy, batch
 	// Reoffer only ranges from the preceding authenticated notice and keep
 	// the generated ranges out of this offer.
 	remaining, pending := nudgeCandidates(t.body, t.items, replay.remaining(t), p.QuietReceipts)
-	if pending < max(minAutoSavings, 2*savings) {
+	if pending < max(minAutoSavings, 2*savings) || p.nudges != nil && p.nudges.holdReissue(t.owner, p.window, p.EarlyOffers, observation) {
 		return nil, false, nil
 	}
 	proof := grantProof(ctx, session, t.body, t.items, t.eligibility)
@@ -128,6 +142,9 @@ func (t *modelTurn) holdForAssistedFollowup(ctx context.Context, p Policy, batch
 	}
 	if offered != nil {
 		*offered = true
+	}
+	if p.nudges != nil {
+		p.nudges.recordOffer(t.owner, p.window, observation)
 	}
 	batch.followupUntil = time.Now().Add(assistedFollowupWait)
 	batch.followupAfter = past - replay.base

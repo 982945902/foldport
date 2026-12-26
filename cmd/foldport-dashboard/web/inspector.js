@@ -1,3 +1,5 @@
+import { prefixBytes, replayDiff } from './replay.js';
+
 const inspectors = new WeakMap();
 const pageSize = 20;
 const numbers = new Intl.NumberFormat('zh-CN');
@@ -267,6 +269,7 @@ function renderDiffPage(view) {
 }
 
 function renderDiff(view) {
+  renderReplay(view);
   const { current, baseline, diffStatus, diffTotals, diffDetails } = view;
   const a = baseline?.step;
   const b = current?.step;
@@ -315,6 +318,86 @@ function renderDiff(view) {
   view.diffWarning.hidden = !partial;
   diffDetails.hidden = false;
   renderDiffPage(view);
+}
+
+function renderReplay(view) {
+  const current = view.current?.step.id;
+  const baseline = view.baseline?.step.id;
+  const key = JSON.stringify([current, baseline]);
+  if (view.replay.open && current && view.replayKey === key) return;
+  view.replayController?.abort();
+  view.replayKey = null;
+  view.replayBody.replaceChildren();
+  if (!view.replay.open || !current) return;
+
+  const controller = new AbortController();
+  view.replayController = controller;
+  view.replayKey = key;
+  const message = status();
+  message.textContent = '正在读取保留的请求原文…';
+  view.replayBody.append(message);
+  const read = async (id, title) => {
+    const url = `${view.baseURL}/${encodeURIComponent(id)}/replay`;
+    const response = await fetch(url, { signal: controller.signal });
+    if (response.status === 404) return null;
+    if (!response.ok) throw new Error('replay unavailable');
+    const link = element('a', '', title);
+    link.href = url;
+    link.download = 'foldport-request.json';
+    return { bytes: new Uint8Array(await response.arrayBuffer()), link };
+  };
+  Promise.all([
+    read(current, '下载当前请求原文'),
+    baseline && baseline !== current ? read(baseline, '下载基准请求原文') : null,
+  ]).then(([after, before]) => {
+    if (controller.signal.aborted) return;
+    for (const side of [after, before]) if (side) view.replayBody.append(side.link);
+    if (!after || !before) {
+      message.textContent = !after ? '当前请求没有保留原文。原文需启用记录，单次上限为 8 MiB。' :
+        baseline === current ? '已选择当前请求作为基准。' :
+        baseline ? '基准请求没有保留原文。' : '选择比较基准以查看差异。';
+      return;
+    }
+    const prefix = prefixBytes(before.bytes, after.bytes);
+    if (prefix === before.bytes.length && prefix === after.bytes.length) {
+      message.textContent = `原文字节完全相同（${numbers.format(prefix)} 字节）。`;
+      return;
+    }
+    const byte = bytes => prefix < bytes.length ? `0x${bytes[prefix].toString(16).padStart(2, '0')}` : '末尾';
+    message.textContent = `共享前缀 ${numbers.format(prefix)} 字节。首处差异（从 0 开始）${numbers.format(prefix)}：基准 ${byte(before.bytes)}，当前 ${byte(after.bytes)}。`;
+    const { rows, coarse, limited } = replayDiff(before.bytes, after.bytes);
+    if (limited) {
+      const decoder = new TextDecoder();
+      const nearby = bytes => decoder.decode(bytes.subarray(Math.max(0, prefix - 80), prefix + 80));
+      view.replayBody.append(
+        element('p', 'fp-inspector-note', '行级显示达到上限。可下载无截断原文。以下为首处字节差异附近的文本。'),
+        element('pre', 'fp-inspector-replay-lines', `− ${nearby(before.bytes)}\n+ ${nearby(after.bytes)}`),
+      );
+    }
+    if (!rows.length) {
+      if (!limited) view.replayBody.append(element('p', 'fp-inspector-note', 'JSON 格式化后没有行级差异。'));
+      return;
+    }
+    view.replayBody.append(element('p', 'fp-inspector-note', coarse ?
+      '差异区段过大，以下逐行列出该区段的基准与当前内容。' : '仅显示变化行。行号对应格式化后的 JSON。'));
+    const output = element('pre', 'fp-inspector-replay-lines');
+    output.tabIndex = 0;
+    output.setAttribute('aria-label', '请求行级差异');
+    const more = element('button', '', '显示更多变化行');
+    more.type = 'button';
+    let shown = 0;
+    const append = () => {
+      const next = Math.min(shown + 50, rows.length);
+      output.append(document.createTextNode(rows.slice(shown, next).join('\n') + '\n'));
+      shown = next;
+      more.hidden = shown === rows.length;
+    };
+    more.addEventListener('click', append);
+    append();
+    view.replayBody.append(output, more);
+  }).catch(() => {
+    if (!controller.signal.aborted) message.textContent = '请求原文加载失败。';
+  });
 }
 
 async function readDetail(baseURL, step, signal) {
@@ -428,10 +511,15 @@ function createInspector(root, baseURL) {
   diffDetails.append(diffWarning, element('p', 'fp-inspector-note',
     '先按类别、类型、名称、来源和内容指纹逐个匹配，再按相同标识的出现顺序推断更新。重排保留最长的相对顺序，标记其余匹配项。重复项的对应关系和重排结果可能不唯一。位置编号对应各自的明细列表，技能片段只用于归因。'), diffList, diffPager.node);
   diff.append(element('h3', '', '请求差异'), label('比较基准', baselineSelect), diffStatus, diffTotals, diffDetails);
-  shell.append(browser, diff);
+  const replay = element('details', 'fp-inspector-section');
+  const replayBody = element('div', 'fp-inspector-stack');
+  replay.append(element('summary', '', 'Foldport 最终请求原文与差异'), replayBody);
+  shell.append(browser, diff, replay);
   root.replaceChildren(shell);
   Object.assign(view, { shell, query, partFilter, kindFilter, browserStatus, browserControls, itemStatus,
-    itemList, itemPager, costs, costBody, baselineSelect, diffTotals, diffStatus, diffDetails, diffWarning, diffList, diffPager });
+    itemList, itemPager, costs, costBody, baselineSelect, diffTotals, diffStatus, diffDetails, diffWarning, diffList, diffPager,
+    replay, replayBody });
+  replay.addEventListener('toggle', () => renderReplay(view));
   const filter = () => {
     if (view.current?.state === 'ready') filterItems(view);
   };

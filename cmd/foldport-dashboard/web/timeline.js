@@ -232,6 +232,12 @@ function drawDetails(state) {
     ['估算净省', change(step.savedTokens)], ['实测输入', count(step.providerInputTokens)],
     ['实测缓存', count(step.providerCachedTokens)], ['实测缓存占比', cacheRate],
   ];
+  if (step.calibrationSamples) {
+    metrics.push([`校准输入（前 ${step.calibrationSamples} 次实测）`, count(step.calibratedTokens)]);
+    if (Number.isFinite(step.providerInputTokens)) {
+      metrics.push(['校准值 − 实测', change(step.calibratedTokens - step.providerInputTokens)]);
+    }
+  }
   state.metrics.replaceChildren(...metrics.map(([label, value]) => {
     const metric = node('div');
     metric.append(node('dt', label), node('dd', value));

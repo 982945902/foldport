@@ -13,6 +13,7 @@ import (
 	"foldport/internal/archive"
 	"foldport/internal/ompwire"
 	"foldport/internal/promptstats"
+	"foldport/internal/provider"
 	"foldport/internal/toolresult"
 )
 
@@ -31,6 +32,8 @@ type Policy struct {
 	TokenTrigger        bool                      `json:"token_trigger,omitempty"`
 	ReplayOfferNotices  bool                      `json:"replay_offer_notices,omitempty"`
 	BatchApplySubmitted bool                      `json:"batch_apply_submitted,omitempty"`
+	SummaryGapAudit     bool                      `json:"summary_gap_audit,omitempty"`
+	GapAuditJudge       provider.Model            `json:"-"`
 	QuietReceipts       bool                      `json:"-"` // enabled by the optional quiet_history plugin
 	EarlyOffers         bool                      `json:"-"` // opt-in adaptive_history decision for this request
 	ToolSavings         map[int]int               `json:"-"` // original input positions reserved by a later tool projection
@@ -42,6 +45,7 @@ type Policy struct {
 	nudges              *Nudges
 	offerTrace          archive.FoldOfferTrace
 	compactionBoundary  string
+	gapAuditDeadline    time.Time
 	ompAgentTurn        bool
 	layer               summaryLayer
 	SnapshotJournal     string `json:"-"`

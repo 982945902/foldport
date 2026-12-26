@@ -54,7 +54,7 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 		}
 	}
 	j := policy{archive: a, policy: p, adaptive: h.Service(adaptiveService) != nil}
-	if err := h.Provide("jev.native", true); err != nil {
+	if err := h.Provide("jev.native", p.Judge); err != nil {
 		return err
 	}
 	if err := h.Kernel(pluginrt.Kernel{

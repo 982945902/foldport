@@ -218,6 +218,14 @@ func (s *Summarizer) generate(parent context.Context, job *summaryJob, inputs []
 		}
 		start := time.Now()
 		text, candidates, err := s.request(ctx, input, p)
+		if err == nil && p.SummaryGapAudit && len(source) <= maxGapSourceBytes {
+			sourceWeight := tokenWeight(source)
+			text = p.auditSummary(ctx, string(source), "", text, func(candidate string) bool {
+				message := authoredMessage(exampleRef, "", candidate)
+				return len(message) < len(source) && sourceWeight-tokenWeight(message) >= 4 &&
+					textTokens([]byte(candidate)) <= s.cfg.MaxOutputTokens
+			})
+		}
 		gain := 0
 		if err == nil {
 			size := textunit.Len(text)

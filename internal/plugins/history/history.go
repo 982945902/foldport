@@ -13,6 +13,7 @@ import (
 	folds "foldport/internal/history"
 	"foldport/internal/ompwire"
 	"foldport/internal/pluginrt"
+	"foldport/internal/provider"
 	"foldport/internal/scoped"
 	"foldport/internal/toolresult"
 	"foldport/internal/workflow"
@@ -20,14 +21,15 @@ import (
 
 var Plugin = pluginrt.Plugin{
 	ID: "history", API: pluginrt.APIVersion, Requires: []string{scoped.Service},
-	Optional: []string{"archive.expand", "archive.retrieve", toolresult.QuietService}, Setup: setup,
+	Optional: []string{"archive.expand", "archive.retrieve", "jev.native", toolresult.QuietService}, Setup: setup,
 }
 
 func setup(h pluginrt.Host, raw json.RawMessage) error {
 	cfg := struct {
 		folds.Policy
-		Summarizer *folds.SummarizerConfig `json:"summarizer,omitempty"`
-		Snapshot   *struct {
+		Summarizer       *folds.SummarizerConfig `json:"summarizer,omitempty"`
+		GapAuditModelRef string                  `json:"summary_gap_audit_model_ref,omitempty"`
+		Snapshot         *struct {
 			Journal     string `json:"journal"`
 			SessionsDir string `json:"sessions_dir"`
 		} `json:"omp_snapshot,omitempty"`
@@ -52,6 +54,17 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 	a, err := scoped.Resolve(h)
 	if err != nil {
 		return err
+	}
+	if cfg.GapAuditModelRef != "" {
+		if !p.SummaryGapAudit {
+			return errors.New("summary_gap_audit_model_ref requires summary_gap_audit")
+		}
+		p.GapAuditJudge, err = h.Providers().Model(cfg.GapAuditModelRef, provider.SystemOne)
+		if err != nil {
+			return err
+		}
+	} else if p.SummaryGapAudit {
+		p.GapAuditJudge, _ = h.Service("jev.native").(provider.Model)
 	}
 	var summarizer *folds.Summarizer
 	var nudges folds.Nudges

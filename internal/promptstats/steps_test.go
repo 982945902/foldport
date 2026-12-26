@@ -11,6 +11,40 @@ import (
 	"time"
 )
 
+func TestTimelineCalibration(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), Filename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for i := 7; i >= 0; i-- {
+		actual := []int64{120, 115, 390, 90, 0, 80, 80, 80}[i]
+		snap := Snapshot{Model: "m", SentTokens: 100, At: time.Unix(int64(i), 0), Capture: &Capture{ID: strconv.Itoa(i)}}
+		if actual > 0 {
+			snap.ProviderInputTokens = &actual
+		}
+		if i == 5 {
+			snap.Capture.Signals.Boundary = "compact"
+		}
+		if i >= 6 {
+			snap.Model = "other"
+		}
+		if err := s.Record(ctx, "work", "s", snap, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	line, err := ReadTimeline(ctx, s.db, "work", "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []int{0, 0, 0, 120, 118, 0, 0, 0} {
+		if got := line.Steps[i]; got.CalibratedTokens != want || got.SentTokens != 100 {
+			t.Fatalf("step %d: %+v", i, got)
+		}
+	}
+}
+
 func TestTimelineRetention(t *testing.T) {
 	ctx := context.Background()
 	store, err := Open(filepath.Join(t.TempDir(), Filename))

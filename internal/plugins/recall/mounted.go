@@ -143,7 +143,8 @@ func mountedPage(mount, tool, kind string, a pageArgs, text string) (pageResult,
 		return pageResult{}, invalidShare("invalid UTF-8 page offset or byte limit")
 	}
 	part := projection.Prefix(text[a.Offset:], a.Max)
-	result := pageResult{Page: archive.Page{Ref: a.Ref, Kind: kind, Text: part, Total: len(text), Offset: a.Offset}}
+	result := pageResult{Page: archive.Page{Ref: a.Ref, Kind: kind, Text: part, Total: len(text), Offset: a.Offset,
+		UpstreamIncomplete: archive.ArchivedToolIncomplete(kind, text)}}
 	if next := a.Offset + len(part); next < len(text) {
 		result.Next = next
 		result.NextCall = pageCall("continue", tool, a.Ref, next, a.Max)

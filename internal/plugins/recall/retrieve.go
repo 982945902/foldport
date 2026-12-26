@@ -21,18 +21,18 @@ var Retrieve = pluginrt.Plugin{ID: "retrieve", API: pluginrt.APIVersion, Require
 	if err != nil {
 		return err
 	}
-	if err := registerOperation(h, raw, a, "recall.retrieve", "Read original text from this session's archive. Supply ref or use hits from search nodes listed in needs. limit defaults to 3 (1–20). max_bytes defaults to 8192 (1–16384) across all text excerpts. Partial excerpts are labeled. A reranker may read hits[].ref from recall.search and return {\"refs\":[\"ref\",...]} in its preferred order as a direct dependency. Retrieval resolves those refs in this conversation. Returns entries with ref, kind, text and optional partial.", retrieve); err != nil {
+	if err := registerOperation(h, raw, a, "recall.retrieve", "Read stored text from this session's archive. Supply ref or use hits from search nodes listed in needs. limit defaults to 3 (1–20). max_bytes defaults to 8192 (1–16384) across all text excerpts. Upstream excerpts and byte-limited excerpts are labeled partial. A reranker may read hits[].ref from recall.search and return {\"refs\":[\"ref\",...]} in its preferred order as a direct dependency. Retrieval resolves those refs in this conversation. Returns entries with ref, kind, text and optional partial.", retrieve); err != nil {
 		return err
 	}
 	if err := h.Provide("archive.retrieve", true); err != nil {
 		return err
 	}
-	if err := registerTool(h, a, pluginrt.Tool{Name: "foldport_retrieve", Description: "Read an original using its exact case-sensitive Foldport ref from this conversation. Use read for local:// artifacts. Omit offset for the first page. To continue, use next_call as returned. Stop when next_offset is absent.", InputSchema: json.RawMessage(pageSchema), Target: "archive.retrieve.page"}, readPage("")); err != nil {
+	if err := registerTool(h, a, pluginrt.Tool{Name: "foldport_retrieve", Description: "Read stored content using its exact case-sensitive Foldport ref from this conversation. Use read for local:// artifacts. Omit offset for the first page and follow next_call through the last page. Offsets and total_bytes describe stored UTF-8 bytes. When upstream_incomplete is true, use the source recovery instructions in the stored receipt for full coverage.", InputSchema: json.RawMessage(pageSchema), Target: "archive.retrieve.page"}, readPage("")); err != nil {
 		return err
 	}
 	if err := registerTool(h, a, pluginrt.Tool{
 		Name: "foldport_retrieve_batch", Target: "archive.retrieve.batch",
-		Description: "Read one page from each of up to 8 exact archive refs in this conversation. Each item accepts ref, offset, and max_bytes. Results follow item order and contain a page or an item error. The outer max_bytes caps all page text, default 16 KiB. Use each page's next_call to continue that ref.",
+		Description: "Read one page from each of up to 8 exact archive refs in this conversation. Each item accepts ref, offset, and max_bytes. Results follow item order and contain a page or an item error. The outer max_bytes caps all page text, default 16 KiB. Follow each next_call to the end of the stored content. When upstream_incomplete is true, the stored content is an upstream excerpt.",
 		InputSchema: batchSchema(pageSchema),
 	}, retrieveBatch); err != nil {
 		return err
@@ -41,7 +41,11 @@ var Retrieve = pluginrt.Plugin{ID: "retrieve", API: pluginrt.APIVersion, Require
 		return err
 	}
 	return endpoint(h, a, "archive.get", byRef(func(ctx context.Context, store *archive.Store, session, ref string) (any, error) {
-		return store.Get(ctx, session, ref)
+		entry, err := store.Get(ctx, session, ref)
+		return struct {
+			archive.Entry
+			UpstreamIncomplete bool `json:"upstream_incomplete,omitempty"`
+		}{entry, archive.ArchivedToolIncomplete(entry.Kind, entry.Text)}, err
 	}))
 }}
 
@@ -87,7 +91,7 @@ func retrieve(ctx context.Context, store *archive.Store, session string, t *proj
 		}
 		text := projection.Prefix(entry.Text, remaining)
 		if text != "" {
-			r.Entries = append(r.Entries, projection.Excerpt{Ref: ref, Kind: entry.Kind, Text: text, Partial: len(text) < len(entry.Text)})
+			r.Entries = append(r.Entries, projection.Excerpt{Ref: ref, Kind: entry.Kind, Text: text, Partial: len(text) < len(entry.Text) || archive.ArchivedToolIncomplete(entry.Kind, entry.Text)})
 		}
 		remaining -= len(text)
 		if remaining == 0 || len(r.Entries) >= a.Limit {

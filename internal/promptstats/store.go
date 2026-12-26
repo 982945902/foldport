@@ -22,6 +22,7 @@ const Resource = "promptstats"
 // Snapshot records estimated prompt composition and any provider-reported usage.
 type Snapshot struct {
 	Capture                  *Capture            `json:"-"`
+	SentContext              []byte              `json:"-"`
 	At                       time.Time           `json:"at"`
 	Model                    string              `json:"model"`
 	RequestKind              string              `json:"requestKind,omitempty"`
@@ -51,7 +52,7 @@ const schema = `CREATE TABLE IF NOT EXISTS prompt_metrics (
 	total_saved_tokens INTEGER NOT NULL,
 	snapshot BLOB NOT NULL,
 	PRIMARY KEY (storage_group, session)
-) WITHOUT ROWID;` + ompHandoffSchema + savingsSchema + ompSideSchema + stepsSchema
+) WITHOUT ROWID;` + ompHandoffSchema + savingsSchema + ompSideSchema + stepsSchema + replaySchema
 
 func Open(path string) (*Store, error) {
 	if strings.TrimSpace(path) == "" {
@@ -128,6 +129,9 @@ func (s *Store) Record(ctx context.Context, group, session string, snapshot Snap
 	}
 	if snapshot.Capture != nil && snapshot.Capture.ID != "" {
 		if err := writeStep(ctx, tx, group, session, snapshot, body); err != nil {
+			return err
+		}
+		if err := writeReplay(ctx, tx, group, session, snapshot); err != nil {
 			return err
 		}
 	}

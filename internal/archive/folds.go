@@ -62,6 +62,12 @@ type FoldView struct {
 	SubmittedAt         time.Time // nonzero until the saved summary is applied
 	Temporary           bool      // an index must never outlive its source
 	startRef, endRef    string
+	originalHash       []byte
+}
+
+// MatchesSummary accepts the stored text or the original audited submission.
+func (v FoldView) MatchesSummary(summary string) bool {
+	return v.Summary == summary || (FoldSubmission{Summary: summary}).matchesAudit(v.originalHash)
 }
 
 // Look up placements on the current transcript. Both endpoints must match,
@@ -71,9 +77,10 @@ func currentFolds(ctx context.Context, tx *sql.Tx, session string, now int64) ([
 	rows, err := tx.QueryContext(ctx, `WITH units AS MATERIALIZED (
 	    SELECT first,past,start_ref,end_ref,sum(past-first) OVER (ORDER BY first) AS covered
 	    FROM history_offers WHERE session=?1 AND (expires IS NULL OR expires>?2)
-	) SELECT a.first,b.past,s.ref,s.topic,s.summary,s.start_ref,s.end_ref FROM history_summaries s
+	) SELECT a.first,b.past,s.ref,s.topic,s.summary,s.start_ref,s.end_ref,h.original_hash FROM history_summaries s
 	JOIN units a ON a.start_ref=s.start_ref JOIN units b ON b.end_ref=s.end_ref
 	JOIN archive_entries e ON e.session=s.session AND e.ref=s.ref AND e.kind='history_block'
+	LEFT JOIN history_summary_audits h ON h.session=s.session AND h.start_ref=s.start_ref AND h.end_ref=s.end_ref
 	WHERE s.session=?1 AND (e.expires IS NULL OR e.expires>?2) AND a.first<=b.first
 	AND b.covered-a.covered=b.past-a.past ORDER BY a.first,b.past DESC`, session, now)
 	if err != nil {
@@ -84,7 +91,7 @@ func currentFolds(ctx context.Context, tx *sql.Tx, session string, now int64) ([
 	for rows.Next() {
 		var v FoldView
 		var start, end string
-		if err := rows.Scan(&v.First, &v.Past, &v.Ref, &v.Topic, &v.Summary, &start, &end); err != nil {
+		if err := rows.Scan(&v.First, &v.Past, &v.Ref, &v.Topic, &v.Summary, &start, &end, &v.originalHash); err != nil {
 			return nil, err
 		}
 		// A fork may make an older, longer placement eligible again.
@@ -119,9 +126,10 @@ func matchSummaries(ctx context.Context, db foldReader, session string, now int6
 	if len(units) == 0 {
 		return nil, nil
 	}
-	rows, err := db.QueryContext(ctx, `SELECT s.start_ref,s.end_ref,s.ref,s.topic,s.summary,p.submitted_at,e.expires IS NOT NULL
+	rows, err := db.QueryContext(ctx, `SELECT s.start_ref,s.end_ref,s.ref,s.topic,s.summary,p.submitted_at,e.expires IS NOT NULL,h.original_hash
 	    FROM history_summaries s JOIN archive_entries e ON e.session=s.session AND e.ref=s.ref
 	    LEFT JOIN history_pending_folds p ON p.session=s.session AND p.start_ref=s.start_ref AND p.end_ref=s.end_ref
+	    LEFT JOIN history_summary_audits h ON h.session=s.session AND h.start_ref=s.start_ref AND h.end_ref=s.end_ref
 	    WHERE s.session=? AND e.kind='history_block' AND (e.expires IS NULL OR e.expires>?)`, session, now)
 	if err != nil {
 		return nil, err
@@ -133,7 +141,7 @@ func matchSummaries(ctx context.Context, db foldReader, session string, now int6
 		var start, end string
 		var v FoldView
 		var submitted sql.NullInt64
-		if err := rows.Scan(&start, &end, &v.Ref, &v.Topic, &v.Summary, &submitted, &v.Temporary); err != nil {
+		if err := rows.Scan(&start, &end, &v.Ref, &v.Topic, &v.Summary, &submitted, &v.Temporary, &v.originalHash); err != nil {
 			return nil, err
 		}
 		if starts == nil {
@@ -367,6 +375,7 @@ type FoldSubmission struct {
 	Topic, Summary   string
 	MessageBytes     int  // size of the complete rendered replacement, including its archive ref
 	DeferApply       bool // keep the committed original and receipt available before replacing history
+	auditOriginal    [32]byte
 }
 
 // ApplySubmittedFolds clears the pending markers for placements proven by this
@@ -451,7 +460,8 @@ func (s *Store) commitHistoryFolds(ctx context.Context, session string, ttl time
 		}
 		if j < len(views) && views[j].First < f.past {
 			v := views[j]
-			if v.First != f.first || v.Past != f.past || v.Topic != f.Topic || v.Summary != f.Summary {
+			if v.First != f.first || v.Past != f.past || v.Topic != f.Topic ||
+				(v.Summary != f.Summary && !f.matchesAudit(v.originalHash)) {
 				return nil, errors.New("fold range overlaps an existing summary")
 			}
 			// The same live placement is already committed. A retry needs

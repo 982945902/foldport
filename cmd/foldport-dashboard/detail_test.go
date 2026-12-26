@@ -5,13 +5,90 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"foldport/internal/archive"
 	"foldport/internal/promptstats"
 )
+
+func TestReplayBackupCleanup(t *testing.T) {
+	ctx := context.Background()
+	state := t.TempDir()
+	const group, id = "test", "replay-session"
+	archivePath := filepath.Join(state, "groups", group, "archive.sqlite")
+	archiveStore, err := archive.Open(archivePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := archiveStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	metrics, err := promptstats.Open(filepath.Join(state, promptstats.Filename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const exact = " {\"input\":\"<tag>你好\"}\n"
+	for _, session := range []string{id, "neighbor"} {
+		if err := metrics.Record(ctx, group, session, promptstats.Snapshot{
+			At: time.Now(), Capture: &promptstats.Capture{ID: "request"}, SentContext: []byte(exact),
+		}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := metrics.Close(); err != nil {
+		t.Fatal(err)
+	}
+	d := &dashboard{state: state, cached: overview{Sessions: []*session{
+		{Key: sessionKey(id), Group: group, ID: id},
+		{Key: sessionKey("neighbor"), Group: group, ID: "neighbor"},
+	}}}
+	read := func(id string, status int) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.SetPathValue("key", sessionKey(id))
+		req.SetPathValue("id", "request")
+		res := httptest.NewRecorder()
+		d.serveReplay(res, req)
+		if res.Code != status || status == http.StatusOK && (res.Body.String() != exact || res.Header().Get("Content-Type") != "application/octet-stream") {
+			t.Fatalf("replay %s: status %d, body %q, headers %v", id, res.Code, res.Body.String(), res.Header())
+		}
+	}
+	read(id, http.StatusOK)
+	backup := filepath.Join(state, "backup.sqlite")
+	if err := os.WriteFile(backup, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	selection := archive.SessionBackup{Group: group, Session: id, Profile: "test"}
+	if err := archive.ExportSession(ctx, state, backup, selection); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := archive.InspectSessionBackup(ctx, backup); err != nil || got != selection {
+		t.Fatalf("inspect replay backup = %+v, %v", got, err)
+	}
+	if err := archive.DeleteSession(ctx, state, selection); err != nil {
+		t.Fatal(err)
+	}
+	read(id, http.StatusNotFound)
+	read("neighbor", http.StatusOK)
+	db, err := d.openPromptMetrics()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bodies int
+	err = db.QueryRow(`SELECT count(*) FROM prompt_replay_bodies WHERE storage_group=? AND session=?`, group, id).Scan(&bodies)
+	db.Close()
+	if err != nil || bodies != 0 {
+		t.Fatalf("deleted session retained %d bodies: %v", bodies, err)
+	}
+	if err := archive.ImportSession(ctx, state, backup, selection); err != nil {
+		t.Fatal(err)
+	}
+	read(id, http.StatusOK)
+}
 
 func TestFoldPreview(t *testing.T) {
 	if got := foldPreview("  \n\t  "); got != "" {

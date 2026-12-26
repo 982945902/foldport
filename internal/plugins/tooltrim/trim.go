@@ -94,8 +94,8 @@ func trim(ctx context.Context, model provider.Model, timeout time.Duration, task
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	start := time.Now()
+	result := "inline_fallback"
 	defer func() {
-		result := "inline_fallback"
 		if len(accepted) > 0 {
 			result = "ranges"
 		}
@@ -119,6 +119,9 @@ func trim(ctx context.Context, model provider.Model, timeout time.Duration, task
 	}
 	if json.Unmarshal([]byte(response.Choices[0].Message.Content), &decision) != nil || len(decision.Results) > len(items) {
 		return nil
+	}
+	if decision.Results != nil && len(decision.Results) == 0 {
+		result = "inline"
 	}
 	accepted = make(map[int][]toolresult.LineRange)
 	seen := make(map[int]bool)

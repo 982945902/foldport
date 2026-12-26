@@ -222,13 +222,18 @@ type FoldOfferRejection struct {
 func (e *FoldOfferRejection) Error() string { return ErrStaleOffer.Error() }
 func (e *FoldOfferRejection) Unwrap() error { return ErrStaleOffer }
 
-// CommitHistoryOffer resolves one structured grant and commits its original and receipt atomically.
-func (s *Store) CommitHistoryOffer(ctx context.Context, session string, ttl time.Duration, id string, submission FoldSubmission) (string, error) {
+func validHistoryOfferID(id string) bool {
 	var digest [8]byte
 	if len(id) != 2+base64.RawURLEncoding.EncodedLen(len(digest)) || !strings.HasPrefix(id, "o_") {
-		return "", ErrInvalidOffer
+		return false
 	}
-	if n, err := base64.RawURLEncoding.Strict().Decode(digest[:], []byte(id[2:])); err != nil || n != len(digest) {
+	n, err := base64.RawURLEncoding.Strict().Decode(digest[:], []byte(id[2:]))
+	return err == nil && n == len(digest)
+}
+
+// CommitHistoryOffer resolves one structured grant and commits its original and receipt atomically.
+func (s *Store) CommitHistoryOffer(ctx context.Context, session string, ttl time.Duration, id string, submission FoldSubmission) (string, error) {
+	if !validHistoryOfferID(id) {
 		return "", ErrInvalidOffer
 	}
 	if strings.TrimSpace(session) == "" || ttl < 0 {
@@ -262,12 +267,14 @@ func (s *Store) CommitHistoryOffer(ctx context.Context, session string, ttl time
 		return "", &FoldOfferRejection{Reason: "expired", BatchID: batch}
 	}
 	var ref, topic, summary string
-	err = tx.QueryRowContext(ctx, `SELECT s.ref,s.topic,s.summary FROM history_summaries s
+	var originalHash []byte
+	err = tx.QueryRowContext(ctx, `SELECT s.ref,s.topic,s.summary,a.original_hash FROM history_summaries s
 	    JOIN archive_entries e ON e.session=s.session AND e.ref=s.ref AND e.kind='history_block'
+	    LEFT JOIN history_summary_audits a ON a.session=s.session AND a.start_ref=s.start_ref AND a.end_ref=s.end_ref
 	    WHERE s.session=? AND s.start_ref=? AND s.end_ref=? AND (e.expires IS NULL OR e.expires>?)`,
-		session, submission.StartRef, submission.EndRef, now.UnixMicro()).Scan(&ref, &topic, &summary)
+		session, submission.StartRef, submission.EndRef, now.UnixMicro()).Scan(&ref, &topic, &summary, &originalHash)
 	if err == nil {
-		if topic == submission.Topic && summary == submission.Summary {
+		if topic == submission.Topic && (summary == submission.Summary || submission.matchesAudit(originalHash)) {
 			return ref, nil
 		}
 		return "", &FoldOfferRejection{Reason: "covered", BatchID: batch}
@@ -339,6 +346,10 @@ func saveFold(ctx context.Context, tx *sql.Tx, session string, ttl time.Duration
 		return "", sql.NullInt64{}, err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO history_summaries(session,ref,topic,summary,start_ref,end_ref) VALUES (?,?,?,?,?,?)`, session, ref, f.Topic, f.Summary, f.StartRef, f.EndRef)
+	if err == nil && f.auditOriginal != ([sha256.Size]byte{}) {
+		_, err = tx.ExecContext(ctx, `INSERT INTO history_summary_audits(session,start_ref,end_ref,original_hash) VALUES (?,?,?,?)`,
+			session, f.StartRef, f.EndRef, f.auditOriginal[:])
+	}
 	if err == nil && f.DeferApply {
 		_, err = tx.ExecContext(ctx, `INSERT INTO history_pending_folds(session,start_ref,end_ref,submitted_at) VALUES (?,?,?,?)`,
 			session, f.StartRef, f.EndRef, now.UnixMicro())

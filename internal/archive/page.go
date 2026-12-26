@@ -7,14 +7,16 @@ import (
 	"unicode/utf8"
 )
 
-// Page offsets refer to the original UTF-8 bytes, not runes or JSON transport bytes.
+// Page offsets and totals refer to stored UTF-8 bytes. A terminal page of an
+// upstream excerpt completes retrieval of that excerpt only.
 type Page struct {
-	Ref    string `json:"ref"`
-	Kind   string `json:"kind"`
-	Offset int    `json:"offset"`
-	Total  int    `json:"total_bytes"`
-	Next   int    `json:"next_offset,omitempty"`
-	Text   string `json:"text"`
+	Ref                string `json:"ref"`
+	Kind               string `json:"kind"`
+	Offset             int    `json:"offset"`
+	Total              int    `json:"total_bytes"`
+	Next               int    `json:"next_offset,omitempty"`
+	Text               string `json:"text"`
+	UpstreamIncomplete bool   `json:"upstream_incomplete,omitempty"`
 }
 
 var ErrPageRange = errors.New("offset must be a UTF-8 boundary in the entry; max_bytes must be 4–262144")
@@ -24,8 +26,15 @@ func (s *Store) ReadPage(ctx context.Context, session, ref string, offset, maxBy
 		return Page{}, ErrPageRange
 	}
 	p := Page{Ref: ref, Offset: offset}
-	err := s.db.QueryRowContext(ctx, `SELECT kind, length(CAST(body AS BLOB)), substr(CAST(body AS BLOB), ? + 1, ?) FROM archive_entries
-		WHERE session = ? AND ref = ? AND (expires IS NULL OR expires > ?)`, offset, maxBytes, session, ref, time.Now().UnixMicro()).Scan(&p.Kind, &p.Total, &p.Text)
+	var toolBody string
+	// Classify the whole tool entry, even when the marker is outside this page.
+	// Plain text needs a second scan only if it contains a receipt delimiter.
+	// Encoded tool parts can escape any delimiter so inspect the stored array.
+	err := s.db.QueryRowContext(ctx, `SELECT kind, length(CAST(body AS BLOB)), substr(CAST(body AS BLOB), ? + 1, ?),
+		CASE WHEN kind = 'tool_parts' OR (kind IN ('tool', 'tool_output', 'toolResult')
+			AND (instr(body, '[') > 0 OR instr(body, 'truncated') > 0 OR instr(body, 'Full output saved to:') > 0))
+		THEN body ELSE '' END FROM archive_entries
+		WHERE session = ? AND ref = ? AND (expires IS NULL OR expires > ?)`, offset, maxBytes, session, ref, time.Now().UnixMicro()).Scan(&p.Kind, &p.Total, &p.Text, &toolBody)
 	if err != nil {
 		return Page{}, err
 	}
@@ -42,5 +51,6 @@ func (s *Store) ReadPage(ctx context.Context, session, ref string, offset, maxBy
 		}
 		p.Next = offset + len(p.Text)
 	}
+	p.UpstreamIncomplete = ArchivedToolIncomplete(p.Kind, toolBody)
 	return p, nil
 }

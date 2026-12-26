@@ -656,5 +656,13 @@ func Compress(ctx context.Context, store *archive.Store, session string, ttl tim
 	if total < policy.MinSummaryChars {
 		return nil, fmt.Errorf("the submitted summaries need at least %d UTF-16 units in total", policy.MinSummaryChars)
 	}
+	if policy.SummaryGapAudit {
+		policy = policy.WithSummaryAuditBatch()
+		for i := range batch {
+			f := &batch[i]
+			source := store.HistoryRangeAuditSource(ctx, session, f.StartRef, f.EndRef, maxGapSourceBytes)
+			policy.auditSubmission(ctx, source, f)
+		}
+	}
 	return store.CommitHistoryFolds(ctx, session, ttl, batch)
 }

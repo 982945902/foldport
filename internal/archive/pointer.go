@@ -1,6 +1,7 @@
 package archive
 
 import (
+	"encoding/json"
 	"regexp"
 	"strings"
 )
@@ -18,6 +19,40 @@ func ToolExcerpt(ref, tool, excerpt string) string {
 }
 
 var retrievalFunction = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// These are host receipt markers, not general references to truncation in stdout.
+var upstreamOmission = regexp.MustCompile(`(?m)^(?:` +
+	`\[Foldport (?:archived tool output: |omitted source lines )|\[Trimmed tool output; |\[Pruned build/test log\]|` +
+	`[Ww]arning: truncated output \(original token count: |\[Full output: |Full output saved to: |` +
+	`\[(?:[Oo]utput truncated|[Tt]runcated output)(?:\]|:|\.)|\.\.\.\[alma compacted [0-9]+ chars` +
+	`)|…[0-9]+ chars truncated…`)
+
+// IncompleteToolOutput reports that the host delivered an excerpt or a receipt.
+// Keep the whole receipt in the prompt so its original recovery directions survive.
+func IncompleteToolOutput(text string) bool {
+	return upstreamOmission.MatchString(text)
+}
+
+// ArchivedToolIncomplete inspects the stored host representation, including
+// older archives of text-part arrays. Non-tool source can quote these markers.
+func ArchivedToolIncomplete(kind, text string) bool {
+	switch kind {
+	case "tool", "tool_output", "toolResult":
+		return IncompleteToolOutput(text)
+	case "tool_parts":
+		var parts []struct {
+			Text string `json:"text"`
+		}
+		if json.Unmarshal([]byte(text), &parts) == nil {
+			for _, part := range parts {
+				if IncompleteToolOutput(part.Text) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
 
 // IsToolPointer recognizes a complete native retrieval marker across profile changes.
 func IsToolPointer(text string) bool {

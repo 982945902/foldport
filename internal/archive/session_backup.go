@@ -41,6 +41,7 @@ var backupTables = [...]backupTable{
 	{name: "archive_entries", columns: "session, ref, kind, body, expires", ordered: true},
 	{name: "history_offers", columns: "session, first, past, start_ref, end_ref, separator, body, expires"},
 	{name: "history_summaries", columns: "session, ref, topic, summary, start_ref, end_ref"},
+	{name: "history_summary_audits", columns: "session, start_ref, end_ref, original_hash", optional: true, extension: true},
 	{name: "history_pending_folds", columns: "session, start_ref, end_ref, submitted_at", optional: true, extension: true},
 	{name: "history_fold_grants", columns: "session, id, first, past, start_ref, end_ref, body, batch, expires, source_expiry, reason"},
 	{name: "history_offer_notices", columns: "session, profile, body, expires", optional: true, extension: true},
@@ -49,6 +50,8 @@ var backupTables = [...]backupTable{
 	{name: "bili_import_refs", columns: "session, ref, clean", optional: true},
 	{name: "prompt_metrics", columns: "storage_group, session, first_at, latest_at, requests, total_saved_tokens, snapshot", metrics: true},
 	{name: "prompt_steps", columns: "storage_group, session, at, request_id, snapshot, signals, detail", metrics: true, optional: true, extension: true},
+	{name: "prompt_replays", columns: "storage_group, session, request_id, at, digest", metrics: true, optional: true, extension: true},
+	{name: "prompt_replay_bodies", columns: "storage_group, session, digest, body", metrics: true, optional: true, extension: true},
 	{name: "omp_handoff_sources", columns: "storage_group, session, boundary, forwarded_at, source", metrics: true},
 	{name: "prompt_savings", columns: "storage_group, session, first_saved_tokens, replay_saved_tokens", metrics: true, optional: true, extension: true},
 	{name: "prompt_replacement_seen", columns: "storage_group, session, lineage, kind, fingerprint, original_weight, replacement_weight", metrics: true, optional: true, extension: true},
@@ -372,9 +375,10 @@ func ImportSession(ctx context.Context, state, source string, b SessionBackup) e
 	if err != nil {
 		return err
 	}
-	var needsMetrics, hasExtensions bool
+	var needsMetrics, hasExtensions, hasReplay bool
 	err = input.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM prompt_metrics) OR EXISTS(SELECT 1 FROM omp_handoff_sources),
-		EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('prompt_savings','prompt_replacement_seen','prompt_steps'))`).Scan(&needsMetrics, &hasExtensions)
+		EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('prompt_savings','prompt_replacement_seen','prompt_steps','prompt_replays','prompt_replay_bodies')),
+		EXISTS(SELECT 1 FROM sqlite_schema WHERE name='prompt_replays')`).Scan(&needsMetrics, &hasExtensions, &hasReplay)
 	input.Close()
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidBackup, err)
@@ -451,6 +455,9 @@ func ImportSession(ctx context.Context, state, source string, b SessionBackup) e
 			if err := importBackupTable(ctx, tx, t, schema, where, args); err != nil {
 				return fmt.Errorf("restore %s: %w", t.name, err)
 			}
+		}
+		if hasReplay {
+			return promptstats.PruneReplay(ctx, tx, "metrics", b.Group, b.Session)
 		}
 		return nil
 	})

@@ -2,7 +2,6 @@
 package responses
 
 import (
-	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -21,25 +20,34 @@ import (
 	"foldport/internal/pluginrt"
 	"foldport/internal/promptstats"
 	"foldport/internal/provider"
+	"foldport/internal/scoped"
 )
 
-var Plugin = pluginrt.Plugin{ID: "responses", API: pluginrt.APIVersion, Setup: setup}
+var Plugin = pluginrt.Plugin{ID: "responses", API: pluginrt.APIVersion, Optional: []string{scoped.Service}, Setup: setup}
 
 type handler struct {
-	route         pluginrt.Route
-	contextTokens int
-	maxBodyBytes  int64
-	metrics       *promptstats.Store
-	prefix        *prefixTrace
-	previews      bool
+	route            pluginrt.Route
+	contextTokens    int
+	maxBodyBytes     int64
+	metrics          *promptstats.Store
+	prefix           *prefixTrace
+	previews         bool
+	maxOutboundBytes int64
+	archive          *scoped.Archive
+	recoveryRelay    http.Handler
+	contextReplay    bool
+	replaySession    string
 }
 
 func setup(h pluginrt.Host, raw json.RawMessage) error {
 	cfg := struct {
-		ContextTokens int    `json:"context_tokens"`
-		MaxBodyBytes  int64  `json:"max_body_bytes"`
-		PrefixSession string `json:"prefix_trace_session"`
-		Previews      bool   `json:"context_previews"`
+		ContextTokens    int    `json:"context_tokens"`
+		MaxBodyBytes     int64  `json:"max_body_bytes"`
+		PrefixSession    string `json:"prefix_trace_session"`
+		Previews         bool   `json:"context_previews"`
+		MaxOutboundBytes int64  `json:"max_outbound_bytes"`
+		ContextReplay    bool   `json:"context_replay"`
+		ReplaySession    string `json:"context_replay_session"`
 	}{ContextTokens: 131072, MaxBodyBytes: 64 << 20}
 	if err := pluginrt.Decode(raw, &cfg); err != nil {
 		return err
@@ -47,6 +55,13 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 	if cfg.ContextTokens <= 0 || cfg.MaxBodyBytes <= 0 {
 		return errors.New("responses requires positive context_tokens and max_body_bytes")
 	}
+	if cfg.ReplaySession != "" && !ompwire.ValidEntryID(cfg.ReplaySession) {
+		return errors.New("context_replay_session requires an OMP session ID")
+	}
+	if cfg.MaxOutboundBytes < 0 {
+		return errors.New("responses max_outbound_bytes must be nonnegative")
+	}
+	archive, _ := scoped.Resolve(h)
 	shared, err := h.Shared(promptstats.Resource, func() (io.Closer, error) {
 		return promptstats.Open(filepath.Join(h.StateDir(), promptstats.Filename))
 	})
@@ -64,7 +79,12 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 		prefix = &prefixTrace{session: cfg.PrefixSession}
 	}
 	return h.Endpoint("responses", func(route pluginrt.Route) (http.Handler, error) {
-		return &handler{route, cfg.ContextTokens, cfg.MaxBodyBytes, metrics, prefix, cfg.Previews}, nil
+		return &handler{
+			route: route, contextTokens: cfg.ContextTokens, maxBodyBytes: cfg.MaxBodyBytes,
+			metrics: metrics, prefix: prefix, previews: cfg.Previews, maxOutboundBytes: cfg.MaxOutboundBytes,
+			archive: archive, recoveryRelay: payloadRelay(route.Relay), contextReplay: cfg.ContextReplay,
+			replaySession: cfg.ReplaySession,
+		}, nil
 	})
 }
 
@@ -95,6 +115,9 @@ func (h *handler) serveStateless(w http.ResponseWriter, r *http.Request) {
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	stateless := r.Header.Get("X-Foldport-Stateless") == "1"
 	if (stateless || h.route.Workflow == "") && !ompwire.Native(r.Header) {
+		if h.maxOutboundBytes > 0 && !guardPassthrough(w, r, h.maxOutboundBytes) {
+			return
+		}
 		if stateless {
 			h.serveStateless(w, r)
 		} else {
@@ -119,6 +142,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var captureFolds bool
 	var lineage string
 	owned := !stateless && call != nil && host.Owns(r.Header, call.Session)
+	optedIn := owned && host.OptedIn(r.Header)
+	captureReplay := h.contextReplay && optedIn && ompwire.MainRequest(r.Header) && (h.replaySession == "" || h.replaySession == call.Session)
 	var trace *promptstats.Trace
 	var sample *prefixSample
 	if h.prefix != nil && owned && (h.prefix.session == "*" || call.Session == h.prefix.session) && ompwire.MainRequest(r.Header) && host.OptedIn(r.Header) {
@@ -184,32 +209,51 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body = filterHistoryTools(body, offers)
+	w.Header().Set("X-Foldport-Input-Bytes", strconv.Itoa(inputBytes))
+	var storage *scoped.Archive
+	if optedIn {
+		storage = h.archive
+	}
+	if h.maxOutboundBytes > 0 && int64(len(body)) > h.maxOutboundBytes {
+		out := shrinkPayload(ctx, storage, call, body, h.maxOutboundBytes)
+		if out == nil {
+			rejectPayload(w)
+			return
+		}
+		body = out
+	}
 	var inspector *promptInspector
 	if trace != nil {
 		inspector = newPromptInspector(call.RequestID, h.previews, branch.Boundary, r.Header)
 	}
 	ompwire.StripHeaders(r.Header)
-	w.Header().Set("X-Foldport-Input-Bytes", strconv.Itoa(inputBytes))
-	w.Header().Set("X-Foldport-Forwarded-Bytes", strconv.Itoa(len(body)))
-	r.Body = io.NopCloser(bytes.NewReader(body))
-	r.ContentLength = int64(len(body))
-	r.TransferEncoding = nil
-	for _, k := range [...]string{"Content-Length", "Content-Encoding", "Content-MD5", "Content-Digest", "Digest"} {
-		r.Header.Del(k)
-	}
 	if trace == nil {
-		h.route.Relay.ServeHTTP(w, r)
+		h.sendPayload(ctx, w, r, &body, storage, call)
 		return
 	}
-	snapshot, folds := snapshotPrompt(original, body, window, trace, captureFolds, inspector)
-	switch kind := r.Header.Get("X-Foldport-Request-Kind"); kind {
-	case "main", "advisor":
-		snapshot.RequestKind = kind
-	}
-	trace.Finish()
-	var onSuccess func()
-	if captureFolds {
-		onSuccess = func() {
+	defer trace.Finish()
+	var snapshot promptstats.Snapshot
+	at := time.Now().UTC()
+	onSuccess := func() {
+		var folds []promptstats.HandoffFold
+		snapshot, folds = snapshotPrompt(original, body, window, trace, captureFolds, inspector)
+		snapshot.At = at
+		switch kind := r.Header.Get("X-Foldport-Request-Kind"); kind {
+		case "main", "advisor":
+			snapshot.RequestKind = kind
+		}
+		if captureReplay {
+			snapshot.SentContext = body
+		}
+		if sample != nil {
+			sample.sent = sample.before
+			if len(original) != len(body) || len(body) != 0 && &original[0] != &body[0] {
+				sample.sent = fingerprint(body)
+			}
+			sample.branch = branch
+			sample.at = snapshot.At
+		}
+		if captureFolds {
 			storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 			defer cancel()
 			source := promptstats.HandoffSource{Tip: branch.Tip, Folds: folds}
@@ -218,14 +262,14 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	ctx, completion := promptstats.WithCompletion(provider.WithRelayModel(ctx, snapshot.Model), onSuccess)
-	if sample != nil {
-		sample.sent = sample.before
-		if len(original) != len(body) || len(body) != 0 && &original[0] != &body[0] {
-			sample.sent = fingerprint(body)
+	var model string
+	wireValue{raw: body}.children('{', func(key string, value wireValue) {
+		if key == "model" {
+			model = value.text()
 		}
-		sample.branch = branch
-		sample.at = snapshot.At
+	})
+	ctx, completion := promptstats.WithCompletion(provider.WithRelayModel(ctx, model), onSuccess)
+	if sample != nil {
 		completion.OnResponseID = sample.identify
 	}
 	// ReverseProxy can abort when a client closes after the terminal event.
@@ -241,15 +285,19 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.prefix.record(call.Group, call.Session, sample, snapshot)
 		}
 		if !completion.Attributable() {
-			trace = nil
+			snapshot.SentContext = nil
+		}
+		var recordedTrace *promptstats.Trace
+		if completion.Attributable() {
+			recordedTrace = trace
 		}
 		storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		defer cancel()
-		if err := h.metrics.Record(storeCtx, call.Group, call.Session, snapshot, trace); err != nil {
+		if err := h.metrics.Record(storeCtx, call.Group, call.Session, snapshot, recordedTrace); err != nil {
 			log.Printf("record context metrics for request %s: %v", call.RequestID, err)
 		}
 	}()
-	h.route.Relay.ServeHTTP(w, r.WithContext(ctx))
+	h.sendPayload(ctx, w, r, &body, storage, call)
 }
 
 func readRequest(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {

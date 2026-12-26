@@ -70,6 +70,9 @@ func registerMemoryEvidence(h pluginrt.Host, a *scoped.Archive) error {
 				if err != nil || ctx.Err() != nil {
 					break
 				}
+				if page.UpstreamIncomplete {
+					continue
+				}
 				if hit := matchingLine(page, item.Terms, req.Hints); hit.Line != 0 {
 					out = append(out, hit)
 				}

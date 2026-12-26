@@ -255,6 +255,9 @@ func initialize(db *sql.DB, synchronous string) error {
 	if _, err := tx.Exec(foldSchema); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(summaryAuditSchema); err != nil {
+		return err
+	}
 	if err := migrateFoldGrants(tx); err != nil {
 		return err
 	}

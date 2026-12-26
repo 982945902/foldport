@@ -37,6 +37,7 @@ type offerNoticeReplay struct {
 	log              offerNoticeLog
 	full             bool
 	historyChanged   bool
+	foldsChanged     bool
 	unanswered       [][2]int
 }
 
@@ -67,8 +68,8 @@ func loadOfferNotices(ctx context.Context, store *archive.Store, session string,
 	if !sameContext || !slices.Equal(saved.Folds, replay.log.Folds) {
 		// A partial submission changes the projected history. Discard its
 		// stale prompt, retaining only proof of the remaining work this turn.
-		partial := false
-		if sameContext && len(saved.Ranges) != 0 && len(saved.Notices) != 0 {
+		partial, samePrefix := false, false
+		if sameContext && len(saved.Notices) != 0 {
 			last := saved.Notices[len(saved.Notices)-1]
 			if last.After > 0 && last.After <= len(items)-base {
 				proof, err := foldAnchors(ctx, session, body, items, base, nil)(base + last.After)
@@ -76,6 +77,7 @@ func loadOfferNotices(ctx context.Context, store *archive.Store, session string,
 					return replay, err
 				}
 				if proof == last.Proof {
+					samePrefix = true
 					partial = partialCoverage(saved.Ranges, base, views)
 					if last.After < len(items)-base {
 						replay.unanswered = saved.Ranges
@@ -86,7 +88,8 @@ func loadOfferNotices(ctx context.Context, store *archive.Store, session string,
 		discarded, err := store.DiscardOfferNotices(ctx, session, replay.profile, raw)
 		// Discard stale instructions without treating a partial response as
 		// a fresh conversation. Growth and pressure still trigger normally.
-		replay.historyChanged = discarded && !partial
+		replay.historyChanged = discarded && !samePrefix
+		replay.foldsChanged = discarded && samePrefix && !partial
 		return replay, err
 	}
 	last := 0

@@ -164,7 +164,7 @@ func verifiedSummaryArguments(args, receipt string, call int, views map[string]a
 		offer := arg.text("offer_id")
 		view, ok := views[offer]
 		if !ok || view.Past > call || result.text("offer_id") != offer || result.text("ref") != view.Ref ||
-			strings.TrimSpace(arg.text("summary")) != view.Summary || strings.TrimSpace(arg.text("topic")) != view.Topic {
+			!view.MatchesSummary(strings.TrimSpace(arg.text("summary"))) || strings.TrimSpace(arg.text("topic")) != view.Topic {
 			return nil
 		}
 		if topic, present := arg["topic"]; present {

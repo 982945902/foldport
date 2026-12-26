@@ -293,11 +293,11 @@ func TestNudgeCadenceAndColdHistory(t *testing.T) {
 		{107499, 65000, false},
 		{107500, 65000, true},
 	} {
-		if got := n.offer(owner, 250000, c.tokens, c.pending, false); got != c.want {
+		if got := n.offer(owner, 250000, c.pending, false, nudgeObservation{tokens: c.tokens}); got != c.want {
 			t.Fatalf("tokens=%d pending=%d: nudge=%v, want %v", c.tokens, c.pending, got, c.want)
 		}
 	}
-	if !n.offer(summaryOwner{session: "recovered"}, 1000000, 90000, 50000, false) {
+	if !n.offer(summaryOwner{session: "recovered"}, 1000000, 50000, false, nudgeObservation{tokens: 90000}) {
 		t.Fatal("a restored session with enough eligible history should get an offer")
 	}
 }
@@ -320,7 +320,7 @@ func TestAdaptiveOfferCadence(t *testing.T) {
 		{60000, 5000, true, true},
 		{65000, 5000, false, true},
 	} {
-		if got := nudges.offer(owner, 100000, step.tokens, step.pending, step.early); got != step.want {
+		if got := nudges.offer(owner, 100000, step.pending, step.early, nudgeObservation{tokens: step.tokens}); got != step.want {
 			t.Fatalf("step %d: got offer %t, want %t", i, got, step.want)
 		}
 	}
@@ -343,8 +343,65 @@ func TestPressureNudgeCadence(t *testing.T) {
 		{64_999, 5_000, false},
 		{65_000, 5_000, true},
 	} {
-		if got := nudges.offer(owner, 100_000, step.tokens, step.pending, false); got != step.want {
+		if got := nudges.offer(owner, 100_000, step.pending, false, nudgeObservation{tokens: step.tokens}); got != step.want {
 			t.Fatalf("tokens=%d pending=%d: nudge=%v, want %v", step.tokens, step.pending, got, step.want)
+		}
+	}
+}
+
+func TestLowYieldOfferProjection(t *testing.T) {
+	store := triggerStore(t)
+	p := DefaultPolicy().WithWindow(50_000, &Nudges{})
+	p.Author, p.TokenTrigger, p.KeepRecent = "model", true, 3
+	p.ReplayOfferNotices = false
+	project := func(words, projectedSavings int, want bool) {
+		t.Helper()
+		body := fmt.Appendf(nil, `{"tools":[{"type":"function","name":"foldport_submit_summary","description":"Foldport history"}],"input":[{"role":"user","content":"start"},{"role":"assistant","content":%q},{"role":"user","content":%q},{"role":"assistant","content":"keep"},{"role":"user","content":"recent"}]}`,
+			strings.Repeat("old ", 7_000), strings.Repeat("new ", words))
+		policy := p
+		policy.ToolSavings = map[int]int{2: projectedSavings}
+		_, offered, err := ProjectWithOffers(context.Background(), store, "low-yield", 0, body, policy)
+		if err != nil || offered != want {
+			t.Fatalf("tail=%d savings=%d: offered=%t, want %t, error=%v", words, projectedSavings, offered, want, err)
+		}
+	}
+	project(26_000, 0, true)
+	project(26_000, 2_000, false)
+	project(26_000, 0, true)
+	project(26_000, 2_000, false)
+	project(26_000, 0, false)
+	project(31_000, 0, true)
+	project(31_000, 0, false)
+}
+
+func TestLowYieldOfferBackoff(t *testing.T) {
+	const window, pending = 100_000, 50_000
+	owner := summaryOwner{session: "low-yield"}
+	var nudges Nudges
+	for _, step := range []struct {
+		name string
+		nudgeObservation
+		reset, want, hold bool
+	}{
+		{"first offer", nudgeObservation{65_000, 90_000, 0}, false, true, false},
+		{"first small fold", nudgeObservation{65_000, 90_100, 100}, true, true, false},
+		{"second small fold", nudgeObservation{65_000, 90_200, 200}, true, false, true},
+		{"high water", nudgeObservation{75_000, 90_300, 200}, false, true, false},
+		{"same high water", nudgeObservation{75_000, 90_300, 200}, true, false, true},
+		{"organic growth", nudgeObservation{79_000, 112_800, 200}, true, true, false},
+		{"productive fold", nudgeObservation{65_000, 112_800, 15_000}, true, true, false},
+	} {
+		if step.reset {
+			nudges.resetCadence(owner)
+		}
+		if got := nudges.holdReissue(owner, window, false, step.nudgeObservation); got != step.hold {
+			t.Fatalf("%s: hold reissue = %v, want %v", step.name, got, step.hold)
+		}
+		if got := nudges.offer(owner, window, pending, false, step.nudgeObservation); got != step.want {
+			t.Fatalf("%s: issue offer = %v, want %v", step.name, got, step.want)
+		}
+		if step.want {
+			nudges.recordOffer(owner, window, step.nudgeObservation)
 		}
 	}
 }

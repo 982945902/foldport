@@ -49,13 +49,14 @@ func registerSummaryTool(h pluginrt.Host, a *scoped.Archive, p folds.Policy, nud
 			committed := false
 			rejectedItem := false
 			var refs []string
+			policy := p.WithSummaryAuditBatch()
 			for i, s := range input.Summaries {
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
 				r := &results[i]
 				r.OfferID = s.OfferID
-				r.Ref, err = folds.SubmitSummary(ctx, store, c.Session, a.TTL, p, s.OfferID, s.Topic, s.Summary)
+				r.Ref, err = folds.SubmitSummary(ctx, store, c.Session, a.TTL, policy, s.OfferID, s.Topic, s.Summary)
 				if err != nil {
 					var details, batch string
 					reason := "submission_failed"
