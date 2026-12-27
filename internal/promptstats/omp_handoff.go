@@ -2,6 +2,7 @@ package promptstats
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"time"
 )
@@ -32,12 +33,14 @@ func (s *Store) RecordHandoffSource(ctx context.Context, group, session, boundar
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO omp_handoff_sources
-		(storage_group, session, boundary, forwarded_at, source) VALUES (?, ?, ?, ?, ?)
-		ON CONFLICT (storage_group, session, boundary) DO UPDATE SET
-			forwarded_at = excluded.forwarded_at, source = excluded.source
-		WHERE excluded.forwarded_at > forwarded_at`, group, session, boundary, at.UnixNano(), body)
-	return err
+	return s.write(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO omp_handoff_sources
+			(storage_group, session, boundary, forwarded_at, source) VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT (storage_group, session, boundary) DO UPDATE SET
+				forwarded_at = excluded.forwarded_at, source = excluded.source
+			WHERE excluded.forwarded_at > forwarded_at`, group, session, boundary, at.UnixNano(), body)
+		return err
+	})
 }
 
 func (s *Store) ReadHandoffSource(ctx context.Context, group, session, boundary string) (HandoffSource, error) {

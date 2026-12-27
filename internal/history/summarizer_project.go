@@ -127,7 +127,7 @@ func projectModelTurn(ctx context.Context, store *archive.Store, session string,
 		units: units, available: p.selectUnfolded(units, committed, ready[0] != nil), views: views}
 
 	var tokens int
-	if ready[0] != nil && (s.cfg.BatchApply || p.cache.RebuildShare > 0) {
+	if ready[0] != nil && (s.cfg.BatchApply || p.cache.Active) {
 		tokens = p.tokensForView(body, items, views)
 	}
 	pendingSavings := 0
@@ -135,10 +135,10 @@ func projectModelTurn(ctx context.Context, store *archive.Store, session string,
 		batch, remaining := matchReadySummaries(t.available, body, items, ready)
 		t.available = remaining
 		reason := s.applyReason(ready[0], now, p, items, tokens, batch.savedTokens+submittedSavings)
-		if assisted && reason == "" && len(batch.folds) > 0 && slices.ContainsFunc(views, func(view archive.FoldView) bool {
-			return !view.SubmittedAt.IsZero()
-		}) {
-			// The foreground batch is already changing this prefix.
+		if len(batch.folds) > 0 {
+			reason = p.reviewCache(ctx, reason, tokens, batch.savedTokens+submittedSavings, items)
+		}
+		if assisted && reason == "" && batch.sharesSubmittedRewrite(views) {
 			reason = "with_submitted"
 		}
 		if assisted && reason != "" && len(batch.folds) > 0 && len(views) < len(visible) {
@@ -155,6 +155,9 @@ func projectModelTurn(ctx context.Context, store *archive.Store, session string,
 			if err != nil || held {
 				return out, false, err
 			}
+		}
+		if len(batch.folds) > 0 {
+			p.logCacheDecision(ctx, session, "worker", reason, tokens, batch.savedTokens+submittedSavings)
 		}
 		if len(batch.folds) == 0 || reason != "" {
 			if len(batch.folds) != 0 {
@@ -230,23 +233,17 @@ func (s *Summarizer) schedule(ctx context.Context, t *modelTurn, p Policy, token
 }
 
 func (s *Summarizer) applyReason(oldest *summaryBatch, now time.Time, p Policy, items []item, tokens, savings int) string {
+	if oldest.boundary != p.compactionBoundary || p.cache.Compacted {
+		return "compaction"
+	}
 	if !s.cfg.BatchApply {
-		if p.window <= 0 || !p.cachePaybackTooSlow(tokens, savings) {
-			return "immediate"
-		}
-		switch {
-		case oldest.boundary != p.compactionBoundary:
-			return "compaction"
-		case tokens >= p.window*summaryPressure/100:
+		if p.window > 0 && tokens >= p.window*summaryPressure/100 && p.cache.Active {
 			return "pressure"
-		case now.Sub(oldest.readyAt) >= time.Minute:
-			return "max_delay"
-		default:
+		}
+		if p.window > 0 && p.cache.decision(tokens, savings).deferApply {
 			return ""
 		}
-	}
-	if oldest.boundary != p.compactionBoundary {
-		return "compaction"
+		return "immediate"
 	}
 	return p.foldBatchReason(now.Sub(oldest.readyAt), tokens, savings, items)
 }
@@ -255,11 +252,18 @@ func (p Policy) foldBatchReason(age time.Duration, tokens, savings int, items []
 	if p.window > 0 && tokens >= p.window*summaryPressure/100 {
 		return "pressure"
 	}
+	if p.cache.Compacted {
+		return "compaction"
+	}
+	d := p.cache.decision(tokens, savings)
+	if d.deferApply {
+		return ""
+	}
+	if d.reason == "idle_cold" {
+		return d.reason
+	}
 	if age >= summaryMaxDelay && savings > 0 {
 		return "max_delay"
-	}
-	if p.cachePaybackTooSlow(tokens, savings) {
-		return ""
 	}
 	if p.ompAgentTurn || age < summaryBatchAge || !newUserTurn(items) {
 		return ""
@@ -307,6 +311,18 @@ type summaryProjection struct {
 	folds       []archive.FoldView
 	candidates  map[int][]ompwire.Candidate // by batch position until commit assigns the archive ref
 	savedTokens int
+}
+
+func (p summaryProjection) sharesSubmittedRewrite(views []archive.FoldView) bool {
+	if len(p.folds) == 0 {
+		return false
+	}
+	earliest := slices.MinFunc(p.folds, func(a, b archive.FoldView) int { return cmp.Compare(a.First, b.First) })
+	// A submitted fold applied during this request already invalidates the
+	// cache after its position. An earlier worker fold can extend that loss.
+	return slices.ContainsFunc(views, func(view archive.FoldView) bool {
+		return !view.SubmittedAt.IsZero() && view.First < earliest.First
+	})
 }
 
 func matchReadySummaries(available []archive.FoldOffer, body []byte, items []item, ready summaryReady) (summaryProjection, []archive.FoldOffer) {

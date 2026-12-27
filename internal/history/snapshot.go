@@ -316,6 +316,62 @@ func resultIdentity(raw []byte, id string, proof resultProof) ([32]byte, bool) {
 	return sha256.Sum256(raw), false
 }
 
+// ShakeAttestation binds an exact serializer replacement to the original text
+// of a result already present at the previous forwarded branch tip.
+func (s *BranchSnapshot) ShakeAttestation(session, journal, dir string, branch, previous ompwire.Branch) func(string, []byte, [32]byte) bool {
+	if previous.Tip == "" || previous.Lineage != branch.Lineage || previous.Boundary != branch.Boundary {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.openSession(session, journal, dir) {
+		return nil
+	}
+	proofs, ok := s.proofs(branch)
+	if !ok {
+		return nil
+	}
+	// Discard results added since the previous tip. If that tip is on a
+	// sibling branch, the walk will never reach it.
+	for id := branch.Tip; id != previous.Tip; {
+		n, ok := s.entries[id]
+		if !ok || n.boundary {
+			return nil
+		}
+		if n.call != "" {
+			call, _, _ := strings.Cut(n.call, "|")
+			delete(proofs, call)
+		}
+		id = n.parent
+	}
+	return func(call string, raw []byte, source [32]byte) bool {
+		proof := proofs[call]
+		if proof.original != source || proof.replacement == ([32]byte{}) {
+			return false
+		}
+		_, replaced := resultIdentity(raw, call, proof)
+		return replaced
+	}
+}
+
+func (s *BranchSnapshot) openSession(session, journal, dir string) bool {
+	if s.file == nil {
+		if time.Now().Before(s.retryAfter) {
+			return false
+		}
+		s.Journal = journal
+		if dir != "" {
+			s.Journal = sessionJournal(dir, session)
+		}
+		if s.Journal == "" || s.Open() != nil || s.session != session {
+			s.entries, s.file = nil, nil
+			s.retryAfter = time.Now().Add(time.Minute)
+			return false
+		}
+	}
+	return s.session == session
+}
+
 // Capture only strict placements. An alias retains the archive's pending state
 // for normal batch gating. Grants always use the original request anchors.
 func (p Policy) replaySnapshot(ctx context.Context, store *archive.Store, session string, body []byte, items []item, units []archive.FoldOffer, strict []archive.FoldView, rewrite *frameRewrite) []archive.FoldView {
@@ -328,21 +384,7 @@ func (p Policy) replaySnapshot(ctx context.Context, store *archive.Store, sessio
 	if len(strict) == 0 && len(s.placements) == 0 && len(s.reasoning) == 0 && (s.frames == nil || len(s.frames.spans) == 0) {
 		return strict
 	}
-	if s.file == nil {
-		if time.Now().Before(s.retryAfter) {
-			return strict
-		}
-		s.Journal = p.SnapshotJournal
-		if p.SnapshotDir != "" {
-			s.Journal = sessionJournal(p.SnapshotDir, session)
-		}
-		if s.Journal == "" || s.Open() != nil || s.session != session {
-			s.entries, s.file = nil, nil
-			s.retryAfter = time.Now().Add(time.Minute)
-			return strict
-		}
-	}
-	if s.session != session {
+	if !s.openSession(session, p.SnapshotJournal, p.SnapshotDir) {
 		return strict
 	}
 	proofs, ok := s.proofs(p.branch)

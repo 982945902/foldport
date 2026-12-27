@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"sync"
+	"time"
 
 	"foldport/internal/promptstats"
 )
@@ -20,6 +21,10 @@ type changeEvidence struct {
 	Estimate int      `json:"estimated_tokens_before_item"`
 }
 type requestEvidence struct {
+	At       time.Time      `json:"at"`
+	Input    *int64         `json:"input"`
+	Cached   *int64         `json:"cached"`
+	Failed   bool           `json:"-"`
 	Request  string         `json:"request"`
 	Previous string         `json:"previous"`
 	Session  string         `json:"session_hash"`
@@ -29,6 +34,8 @@ type requestEvidence struct {
 	Egress   changeEvidence `json:"egress"`
 }
 type transportEvidence struct {
+	Uncached *int64 `json:"in"`
+	Cached   *int64 `json:"cache_read"`
 	Session  string `json:"session"`
 	Response string `json:"response_id"`
 	Account  string `json:"providerAccount"`
@@ -116,6 +123,9 @@ func (idx *evidenceIndex[T]) refresh(ctx context.Context, path string, parse fun
 }
 func parseTrace(line []byte) (string, requestEvidence) {
 	var t requestEvidence
+	if _, tail, ok := bytes.Cut(line, []byte(" record context metrics for request ")); ok && len(tail) > 24 && tail[24] == ':' {
+		return "failed:" + string(tail[:24]), requestEvidence{Failed: true}
+	}
 	_, raw, ok := bytes.Cut(line, []byte(" foldport prefix_trace "))
 	if !ok || json.Unmarshal(raw, &t) != nil || len(t.Request) != 24 {
 		return "", t
@@ -148,7 +158,50 @@ func changed(a, b string) *bool {
 	different := a != b
 	return &different
 }
-func (d *dashboard) diagnose(ctx context.Context, session string, steps []promptstats.Step) map[string]diagnosis {
+
+type recoveredUsage struct {
+	ID     string    `json:"id"`
+	At     time.Time `json:"at"`
+	Input  int64     `json:"input"`
+	Cached int64     `json:"cached"`
+	Change string    `json:"change,omitempty"`
+	First  int       `json:"first,omitempty"`
+	From   string    `json:"from,omitempty"`
+	To     string    `json:"to,omitempty"`
+}
+
+// Only recover the missing link between two retained steps. Never write estimated
+// fields or mutate cumulative counters from partial logs.
+func (logs *evidenceLogs) missing(session string, steps []promptstats.Step) []recoveredUsage {
+	if len(steps) < 2 {
+		return nil
+	}
+	key := sessionKey(session)[:32]
+	var gaps []recoveredUsage
+	for i := 1; i < len(steps); i++ {
+		left, right := steps[i-1], steps[i]
+		next := logs.traces.rows[right.ID]
+		if next.Session != key || next.Previous == "" || next.Previous == left.ID {
+			continue
+		}
+		start := len(gaps)
+		for next.Previous != left.ID {
+			t := logs.traces.rows[next.Previous]
+			u := logs.usage.rows[t.Response]
+			if t.Session != key || !t.At.After(left.At) || !t.At.Before(next.At) || !logs.traces.rows["failed:"+t.Request].Failed ||
+				u.Session != session || t.Input == nil || t.Cached == nil || u.Cached == nil || u.Uncached == nil ||
+				*t.Cached < 0 || *t.Input < *t.Cached || *t.Cached != *u.Cached || *t.Input-*t.Cached != *u.Uncached {
+				gaps = gaps[:start]
+				break
+			}
+			gaps = append(gaps, recoveredUsage{t.Request, t.At, *t.Input, *t.Cached, t.Egress.Change, t.Egress.First, t.Egress.From, t.Egress.To})
+			next = t
+		}
+	}
+	return gaps
+}
+
+func (d *dashboard) diagnose(ctx context.Context, session string, steps []promptstats.Step, recovered *[]recoveredUsage) map[string]diagnosis {
 	if len(steps) == 0 {
 		return nil
 	}
@@ -158,6 +211,7 @@ func (d *dashboard) diagnose(ctx context.Context, session string, steps []prompt
 	defer logs.Unlock()
 	logs.traces.refresh(ctx, cfg.LogPath, parseTrace)
 	logs.usage.refresh(ctx, cfg.MagpieUsagePath, parseTransport)
+	*recovered = logs.missing(session, steps)
 	key := sessionKey(session)[:32]
 	out := make(map[string]diagnosis)
 	var previous transportEvidence

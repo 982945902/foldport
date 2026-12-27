@@ -35,17 +35,19 @@ func (s *Store) RecordSide(ctx context.Context, session, purpose string, at time
 	if cached != nil {
 		cachedTokens = *cached
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO prompt_side_metrics
-		(session, purpose, requests, measured_requests, input_tokens, cached_tokens, latest_at)
-		VALUES (?, ?, 1, ?, ?, ?, ?)
-		ON CONFLICT (session, purpose) DO UPDATE SET
-			requests = requests + 1,
-			measured_requests = measured_requests + excluded.measured_requests,
-			input_tokens = input_tokens + excluded.input_tokens,
-			cached_tokens = cached_tokens + excluded.cached_tokens,
-			latest_at = max(latest_at, excluded.latest_at)`,
-		session, purpose, measured, inputTokens, cachedTokens, at.UnixNano())
-	return err
+	return s.write(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO prompt_side_metrics
+			(session, purpose, requests, measured_requests, input_tokens, cached_tokens, latest_at)
+			VALUES (?, ?, 1, ?, ?, ?, ?)
+			ON CONFLICT (session, purpose) DO UPDATE SET
+				requests = requests + 1,
+				measured_requests = measured_requests + excluded.measured_requests,
+				input_tokens = input_tokens + excluded.input_tokens,
+				cached_tokens = cached_tokens + excluded.cached_tokens,
+				latest_at = max(latest_at, excluded.latest_at)`,
+			session, purpose, measured, inputTokens, cachedTokens, at.UnixNano())
+		return err
+	})
 }
 
 // ReadSideMetrics also accepts a read-only database created by an older gateway.

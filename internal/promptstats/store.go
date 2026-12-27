@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
+	"github.com/mattn/go-sqlite3"
 )
 
 const Filename = "prompt-metrics.sqlite"
@@ -79,30 +79,66 @@ func Open(path string) (*Store, error) {
 	if err := file.Close(); err != nil {
 		return nil, err
 	}
+	// The driver runs COMMIT without a context. Keep SQLite's lock wait short
+	// and let write enforce the longer retry budget when acquiring a writer.
 	uri := url.URL{
 		Scheme:   "file",
 		Path:     filepath.ToSlash(path),
-		RawQuery: "mode=rw&_busy_timeout=5000&_journal_mode=WAL&_synchronous=NORMAL&_txlock=immediate",
+		RawQuery: "mode=rw&_busy_timeout=100&_journal_mode=WAL&_synchronous=NORMAL&_txlock=immediate",
 	}
 	db, err := sql.Open("sqlite3", uri.String())
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(schema); err != nil {
+	s := &Store{db: db}
+	if err := s.write(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, schema)
+		return err
+	}); err != nil {
 		return nil, errors.Join(fmt.Errorf("initialize prompt metrics database: %w", err), db.Close())
 	}
-	return &Store{db: db}, nil
+	return s, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
 
-func (s *Store) Record(ctx context.Context, group, session string, snapshot Snapshot, trace *Trace) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
+// write retries only acquisition of the immediate transaction. Once acquired,
+// execute the write and attempt commit once, even if commit returns an error.
+func (s *Store) write(ctx context.Context, record func(context.Context, *sql.Tx) error) error {
+	// Bound lock retries even for callers that pass a context without a deadline.
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err == nil {
+			defer tx.Rollback()
+			if err := record(ctx, tx); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
+		var sqliteErr sqlite3.Error
+		if !errors.As(err, &sqliteErr) || (sqliteErr.Code != sqlite3.ErrBusy && sqliteErr.Code != sqlite3.ErrLocked) {
+			return err
+		}
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
-	defer tx.Rollback()
+}
+
+func (s *Store) Record(ctx context.Context, group, session string, snapshot Snapshot, trace *Trace) error {
+	return s.write(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return recordPrompt(ctx, tx, group, session, snapshot, trace)
+	})
+}
+
+func recordPrompt(ctx context.Context, tx *sql.Tx, group, session string, snapshot Snapshot, trace *Trace) error {
 	if err := recordSavings(ctx, tx, group, session, &snapshot, trace); err != nil {
 		return err
 	}
@@ -136,5 +172,5 @@ func (s *Store) Record(ctx context.Context, group, session string, snapshot Snap
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }

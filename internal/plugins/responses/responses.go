@@ -25,6 +25,8 @@ import (
 
 var Plugin = pluginrt.Plugin{ID: "responses", API: pluginrt.APIVersion, Optional: []string{scoped.Service}, Setup: setup}
 
+const metricsWriteTimeout = 2 * time.Second
+
 type handler struct {
 	route            pluginrt.Route
 	contextTokens    int
@@ -103,7 +105,7 @@ func (h *handler) serveStateless(w http.ResponseWriter, r *http.Request) {
 			input, cached = completion.ProviderUsage()
 		}
 		native.Finished(ctx, completion.Attributable(), cached)
-		storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), metricsWriteTimeout)
 		defer cancel()
 		if err := h.metrics.RecordSide(storeCtx, parent, purpose, at, input, cached); err != nil {
 			log.Printf("record OMP side metrics (%s): %v", purpose, err)
@@ -300,7 +302,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if completion.Attributable() {
 			recordedTrace = trace
 		}
-		storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		// Finish the write while the gateway still holds its session claim.
+		storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), metricsWriteTimeout)
 		defer cancel()
 		if err := h.metrics.Record(storeCtx, call.Group, call.Session, snapshot, recordedTrace); err != nil {
 			log.Printf("record context metrics for request %s: %v", call.RequestID, err)

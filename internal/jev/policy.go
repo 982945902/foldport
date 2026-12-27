@@ -24,6 +24,7 @@ type Policy struct {
 	Feedback             *RetrievalFeedback `json:"-"` // optional, request-local output
 	Judge                provider.Model     `json:"-"`
 	Trim                 toolresult.Trimmer `json:"-"`
+	Shake                *ShakeReplay       `json:"-"`
 }
 
 func DefaultPolicy() Policy {

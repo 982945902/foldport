@@ -80,10 +80,13 @@ func (d *dashboard) serveSteps(w http.ResponseWriter, r *http.Request) {
 			var timeline promptstats.Timeline
 			timeline, err = promptstats.ReadTimeline(r.Context(), db, s.Group, s.ID)
 			if err == nil {
+				var recovered []recoveredUsage
+				diagnostics := d.diagnose(r.Context(), s.ID, timeline.Steps, &recovered)
 				data = struct {
 					promptstats.Timeline
 					Diagnostics map[string]diagnosis `json:"diagnostics,omitempty"`
-				}{timeline, d.diagnose(r.Context(), s.ID, timeline.Steps)}
+					Recovered   []recoveredUsage     `json:"recovered,omitempty"`
+				}{timeline, diagnostics, recovered}
 			}
 		}
 	}

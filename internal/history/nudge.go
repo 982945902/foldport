@@ -167,16 +167,23 @@ func toolContinuation(items []item) bool {
 	return false
 }
 
-// The first submitted range owns the deadline, even if more arrive or the
-// gateway restarts. A real user turn or a worker publication can share the rewrite.
+// A real user turn or a worker publication can share the rewrite. A pending
+// batch's age relaxes the batching threshold once the rewrite is economical.
 func (p Policy) foregroundReason(age time.Duration, tokens, savings int, items []item) string {
 	switch {
 	case p.window <= 0 || tokens >= p.window*summaryPressure/100:
 		return "pressure"
+	case p.cache.Compacted:
+		return "compaction"
+	}
+	d := p.cache.decision(tokens, savings)
+	switch {
+	case d.deferApply:
+		return ""
+	case d.reason == "idle_cold":
+		return d.reason
 	case age >= time.Minute:
 		return "max_delay"
-	case p.cachePaybackTooSlow(tokens, savings):
-		return ""
 	case savings >= 32000 || savings*summarySavingsDivisor >= tokens:
 		return "savings"
 	case !p.ompAgentTurn && newUserTurn(items):
@@ -229,6 +236,8 @@ func applySubmittedFolds(ctx context.Context, store *archive.Store, session stri
 	} else {
 		reason = p.foldBatchReason(now.Sub(oldest), tokens, savings, items)
 	}
+	reason = p.reviewCache(ctx, reason, tokens, savings, items)
+	p.logCacheDecision(ctx, session, "submitted", reason, tokens, savings)
 	if reason == "" {
 		return applied, savings, nil
 	}

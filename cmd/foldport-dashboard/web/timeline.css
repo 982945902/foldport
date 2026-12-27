@@ -190,6 +190,9 @@ button.timeline-column:active:not(:disabled) { transform: none; }
 .timeline-diagnosis { padding: .65rem; border-inline-start: 3px solid var(--accent); background: var(--accent-soft); line-height: 1.55; overflow-wrap: anywhere; }
 .timeline-diagnosis p { margin: .35rem 0; }
 .timeline-hotspots button { margin: .2rem .25rem .1rem 0; }
+.timeline-recovered { margin-block: .6rem; padding: .5rem; border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--surface); overflow-wrap: anywhere; }
+.timeline-recovered summary { cursor: pointer; font-weight: 600; }
+.timeline-recovered ol { padding-inline-start: 1.6rem; max-height: 12rem; overflow: auto; }
 .timeline-details h5 { margin: 0; font-size: .86rem; }
 .timeline-step-meta { overflow-wrap: anywhere; }
 .timeline-metrics {

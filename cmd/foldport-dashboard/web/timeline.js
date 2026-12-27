@@ -43,6 +43,12 @@ function createTimeline(root, baseURL) {
       </div>
     </header>
     <p class="timeline-status" role="status"></p>
+    <details class="timeline-recovered" hidden>
+      <summary></summary>
+      <p class="timeline-reconciled-total"></p>
+      <p>以下请求写入失败，已按响应 ID 核对 Magpie 实测用量，按未缓存输入降序排列。原始曲线和累计值保持不变，缺失的构成和正文无法恢复。</p>
+      <ol></ol>
+    </details>
     <div class="timeline-body" hidden>
       <figure class="timeline-figure">
         <figcaption class="timeline-legend"></figcaption>
@@ -91,6 +97,7 @@ function createTimeline(root, baseURL) {
   const picker = query('select');
   const state = {
     baseURL, mode, status: query('.timeline-status'), body: query('.timeline-body'),
+    recovered: query('.timeline-recovered'),
     axis: query('.timeline-scale'), cacheAxis: query('.timeline-cache-scale'),
     deltaHelp: query('.timeline-delta-help'), track: query('.timeline-track'), scroller: query('.timeline-scroll'),
     legend: query('.timeline-legend'), heading: query('h5'), meta: query('.timeline-step-meta'),
@@ -324,7 +331,23 @@ function selectStep(state, index, redraw = false) {
   drawDetails(state);
 }
 
-function renderTimeline(state, { requests, steps, diagnostics = {} }) {
+function renderTimeline(state, { requests, steps, diagnostics = {}, recovered = [] }) {
+  state.recovered.hidden = !recovered.length;
+  const extra = recovered.reduce((sum, row) => sum + row.input - row.cached, 0);
+  state.recovered.querySelector('summary').textContent = `日志补录 ${recovered.length} 次 · 未缓存输入 ${count(extra)} token`;
+  if (recovered.length) {
+    const measured = steps.filter(step => uncached(step) != null);
+    const total = measured.reduce((sum, step) => sum + step.providerInputTokens, 0) + recovered.reduce((sum, row) => sum + row.input, 0);
+    const missed = measured.reduce((sum, step) => sum + uncached(step), extra);
+    const rate = total ? percent.format(1 - missed / total) : '—';
+    state.recovered.querySelector('.timeline-reconciled-total').textContent =
+      `留存窗口内可核实的 ${measured.length + recovered.length} 次请求（含补录） · 输入 ${count(total)} · 未缓存 ${count(missed)} · 命中率 ${rate}`;
+  }
+  recovered.sort((a, b) => (b.input - b.cached) - (a.input - a.cached));
+  state.recovered.querySelector('ol').replaceChildren(...recovered.map(row => {
+    const diff = row.first && row.change !== 'append' ? ` · 第 ${row.first} 项 ${row.from || '空'} → ${row.to || '空'}` : '';
+    return node('li', `${dateTime.format(new Date(row.at))} · ${row.id.slice(0, 8)} · 输入 ${count(row.input)} · 缓存 ${count(row.cached)}${diff}`);
+  }));
   state.diagnostics = diagnostics;
   const selection = state.steps[state.index]?.id;
   state.steps = steps;

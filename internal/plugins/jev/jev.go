@@ -2,6 +2,7 @@
 package jev
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,13 +22,22 @@ import (
 
 var Plugin = pluginrt.Plugin{
 	ID: "jev", API: pluginrt.APIVersion,
-	Requires: []string{scoped.Service, "archive.retrieve", "tools.mcp"}, Optional: []string{toolresult.TrimService, adaptiveService}, Provides: []string{"jev.native"}, Setup: setup,
+	Requires: []string{scoped.Service, "archive.retrieve", "tools.mcp"}, Optional: []string{toolresult.TrimService, adaptiveService}, Provides: []string{"jev.native", firstview.ShakeJournalService}, Setup: setup,
 }
 
 type policy struct {
 	archive  *scoped.Archive
 	policy   firstview.Policy
 	adaptive bool
+	shake    *ompwire.RecentSessions[shakeState]
+	journal  *ShakeJournal
+}
+
+type ShakeJournal func(*pluginrt.Call, ompwire.Branch, ompwire.Branch) firstview.ShakeAttestation
+
+type shakeState struct {
+	branch ompwire.Branch
+	replay firstview.ShakeReplay
 }
 
 func setup(h pluginrt.Host, raw json.RawMessage) error {
@@ -53,7 +63,11 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 			return err
 		}
 	}
-	j := policy{archive: a, policy: p, adaptive: h.Service(adaptiveService) != nil}
+	journal := new(ShakeJournal)
+	if err := h.Provide(firstview.ShakeJournalService, journal); err != nil {
+		return err
+	}
+	j := policy{archive: a, policy: p, adaptive: h.Service(adaptiveService) != nil, shake: new(ompwire.RecentSessions[shakeState]), journal: journal}
 	if err := h.Provide("jev.native", p.Judge); err != nil {
 		return err
 	}
@@ -126,6 +140,8 @@ type viewKey struct{}
 type prepared struct {
 	decision decision
 	views    firstview.Views
+	shake    *shakeState
+	branch   ompwire.Branch
 }
 
 func (j policy) prepare(ctx context.Context, c *pluginrt.Call, _ json.RawMessage, _ workflow.Inputs) (json.RawMessage, error) {
@@ -156,11 +172,32 @@ func (j policy) prepare(ctx context.Context, c *pluginrt.Call, _ json.RawMessage
 	if j.adaptive && adaptiveOwner(c) {
 		policy.Feedback = new(firstview.RetrievalFeedback)
 	}
-	views, prepareErr := firstview.Prepare(ctx, store, c.Session, j.archive.TTL, f.Original, policy, host.OptedIn(c.Header))
+	optedIn := host.OptedIn(c.Header)
+	branch, valid := ompwire.HandoffBranch(c.Header, c.Session)
+	var shake *shakeState
+	if *j.journal != nil && ompwire.MainRequest(c.Header) {
+		shake = j.shake.Get(c.Group, c.Session)
+		if optedIn && valid && branch.Lineage != "" {
+			policy.Shake = &shake.replay
+			if shake.replay.HasPointers() && bytes.Contains(f.Original, []byte("[shaken ~")) {
+				shake.replay.Attest = (*j.journal)(c, branch, shake.branch)
+			}
+		} else {
+			*shake = shakeState{}
+			shake = nil
+		}
+	}
+	views, prepareErr := firstview.Prepare(ctx, store, c.Session, j.archive.TTL, f.Original, policy, optedIn)
+	if shake != nil {
+		shake.replay.Attest = nil
+	}
 	d.Armed = views.Armed()
 	f.Recover = func(ctx context.Context, cause error) bool {
 		if ctx.Err() != nil {
 			return false
+		}
+		if shake != nil {
+			*shake = shakeState{}
 		}
 		f.Body = f.Original
 		f.Header.Del("X-Foldport-Plan")
@@ -187,9 +224,12 @@ func (j policy) prepare(ctx context.Context, c *pluginrt.Call, _ json.RawMessage
 		applyFeedback(f, policy.Feedback)
 	}
 	if !d.Armed {
+		if shake != nil {
+			*shake = shakeState{}
+		}
 		f.Header.Set("X-Foldport-Jev", "bypass")
 	}
-	c.Set(viewKey{}, prepared{d, views})
+	c.Set(viewKey{}, prepared{d, views, shake, branch})
 	return json.Marshal(d)
 }
 
@@ -207,6 +247,9 @@ func render(ctx context.Context, c *pluginrt.Call, _ json.RawMessage, _ workflow
 		return nil, err
 	}
 	f.Body = body
+	if p.shake != nil {
+		p.shake.branch = p.branch
+	}
 	state := "inline"
 	if count > 0 {
 		state = "stored"

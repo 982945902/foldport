@@ -8,13 +8,16 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"foldport/internal/archive"
 	"foldport/internal/frame"
 	folds "foldport/internal/history"
+	firstview "foldport/internal/jev"
 	"foldport/internal/ompwire"
 	"foldport/internal/pluginrt"
+	jevplugin "foldport/internal/plugins/jev"
 	"foldport/internal/provider"
 	"foldport/internal/scoped"
 	"foldport/internal/toolresult"
@@ -23,15 +26,16 @@ import (
 
 var Plugin = pluginrt.Plugin{
 	ID: "history", API: pluginrt.APIVersion, Requires: []string{scoped.Service},
-	Optional: []string{"archive.expand", "archive.retrieve", "jev.native", toolresult.QuietService}, Setup: setup,
+	Optional: []string{"archive.expand", "archive.retrieve", "jev.native", firstview.ShakeJournalService, toolresult.QuietService}, Setup: setup,
 }
 
 func setup(h pluginrt.Host, raw json.RawMessage) error {
 	cfg := struct {
 		folds.Policy
+		priceConfig
 		Summarizer       *folds.SummarizerConfig `json:"summarizer,omitempty"`
-		CachedInputRatio *float64                `json:"cached_input_price_ratio,omitempty"`
 		GapAuditModelRef string                  `json:"summary_gap_audit_model_ref,omitempty"`
+		CacheReviewRef   string                  `json:"cache_review_model_ref,omitempty"`
 		Snapshot         *struct {
 			Journal     string `json:"journal"`
 			SessionsDir string `json:"sessions_dir"`
@@ -47,8 +51,9 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 	}
 	var snapshots ompwire.RecentSessions[folds.BranchSnapshot]
 	var cacheSamples ompwire.RecentSessions[cacheObservation]
-	if cfg.CachedInputRatio != nil && (*cfg.CachedInputRatio < 0 || *cfg.CachedInputRatio > 1) {
-		return errors.New("cached_input_price_ratio must be between zero and one")
+	prices, err := newCachePrices(cfg.priceConfig)
+	if err != nil {
+		return err
 	}
 	if cfg.Snapshot != nil {
 		if (cfg.Snapshot.Journal == "") == (cfg.Snapshot.SessionsDir == "") {
@@ -56,6 +61,11 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 		}
 		if !p.TokenTrigger || p.BatchApplySubmitted || p.Author != "model" {
 			return errors.New("omp_snapshot requires token_trigger and immediate submission")
+		}
+		if journal, ok := h.Service(firstview.ShakeJournalService).(*jevplugin.ShakeJournal); ok {
+			*journal = func(c *pluginrt.Call, branch, previous ompwire.Branch) firstview.ShakeAttestation {
+				return snapshots.Get(c.Group, c.Session).ShakeAttestation(c.Session, cfg.Snapshot.Journal, cfg.Snapshot.SessionsDir, branch, previous)
+			}
 		}
 	}
 	a, err := scoped.Resolve(h)
@@ -72,6 +82,14 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 		}
 	} else if p.SummaryGapAudit {
 		p.GapAuditJudge, _ = h.Service("jev.native").(provider.Model)
+	}
+	var reviewer provider.Model
+	var reviewRetryAt atomic.Int64
+	if cfg.CacheReviewRef != "" {
+		reviewer, err = h.Providers().Model(cfg.CacheReviewRef, provider.SystemOne)
+		if err != nil {
+			return err
+		}
 	}
 	var summarizer *folds.Summarizer
 	var nudges folds.Nudges
@@ -94,6 +112,9 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 			return err
 		}
 		h.OnDispose(summarizer.Close)
+	}
+	if p.Author == "model" && p.TokenTrigger {
+		h.OnDispose(prices.watch())
 	}
 	err = h.Kernel(pluginrt.Kernel{
 		Name: "history.project", Description: "Project recoverable history folds into the current Responses turn.", WritesTurn: true,
@@ -131,17 +152,22 @@ func setup(h pluginrt.Host, raw json.RawMessage) error {
 					if model != "" {
 						observation := cacheSamples.Get(c.Group, c.Session)
 						scope := cacheScope{model, branch.Lineage, branch.Boundary}
-						started := time.Now()
-						policy = policy.WithCacheEconomics(observation.economics(scope, started, cachedInputRatio(model, cfg.CachedInputRatio)))
+						incoming := inspectCachePrompt(f.Original)
+						usage := cacheUsage{started: time.Now(), incoming: incoming.fingerprint(), transport: cacheTransport(c.Header)}
+						cost := observation.begin(scope, &usage, incoming, prices.resolve(model))
+						cost.Reviewer = reviewer
+						cost.ReviewRetryAt = &reviewRetryAt
+						policy = policy.WithCacheEconomics(cost)
 						f.OnProviderUsage = func(sentModel string, input, cached *int64, historySaved int) {
 							if sentModel != model {
 								return
 							}
-							usage := cacheUsage{started: started, finished: time.Now(), historySaved: historySaved}
+							usage.finished, usage.historySaved = time.Now(), historySaved
+							usage.historyTool = f.HistoryOffers || f.StableHistoryTool
 							if input != nil && cached != nil {
 								usage.input, usage.cached = *input, *cached
 							}
-							observation.observe(scope, usage)
+							observation.observe(scope, usage, inspectCachePrompt(f.Body))
 						}
 					}
 				}

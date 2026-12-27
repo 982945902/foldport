@@ -36,6 +36,8 @@ type Views struct {
 	store       *archive.Store
 	session     string
 	ttl         time.Duration
+	shake       *ShakeReplay
+	shaken      map[string]shakenPointer
 }
 
 func (v Views) Armed() bool { return v.armed }
@@ -142,7 +144,11 @@ func (x *exchange) proof(o archive.Original) string {
 	} else {
 		payload = sha256.Sum256([]byte(o.Text))
 	}
-	meta, _ := json.Marshal([...]any{x.id, x.typ, x.tool, x.callMeta, x.resultMeta, o.Kind,
+	return x.payloadProof(o.Kind, payload)
+}
+
+func (x *exchange) payloadProof(kind string, payload [32]byte) string {
+	meta, _ := json.Marshal([...]any{x.id, x.typ, x.tool, x.callMeta, x.resultMeta, kind,
 		sha256.Sum256([]byte(x.args)), payload})
 	digest := sha256.Sum256(meta)
 	return base64.RawURLEncoding.EncodeToString(digest[:])
@@ -214,7 +220,7 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 	if err != nil {
 		return Views{}, err
 	}
-	v := Views{armed: armed && r.ready, tool: policy.ToolName}
+	v := Views{armed: armed && r.ready, tool: policy.ToolName, shake: policy.Shake}
 	if v.armed && policy.Feedback != nil {
 		*policy.Feedback = r.retrievalFeedback(ctx, store, session)
 	}
@@ -254,6 +260,8 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 		_, demoteErr := store.CommitJevViews(ctx, session, ttl, want, nil)
 		return Views{}, errors.Join(err, demoteErr)
 	}
+	v.store, v.session, v.ttl = store, session, ttl
+	v.prepareShake(ctx, r, policy)
 	hasTask := strings.TrimSpace(r.task) != ""
 	// Content-addressed refs have a fixed width and contain no JSON escapes.
 	const sampleRef = "fp_AAAAAAAAAAAAAAAAAAAAAA"
@@ -303,6 +311,13 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 	trimOverhead := len(archive.ToolExcerpt(sampleRef, v.tool, ""))
 	for i, x := range r.results {
 		old, seen := prior[x.id]
+		if replay, ok := v.shaken[x.id]; ok {
+			proof, _, _ := strings.Cut(old.Proof, ".")
+			if old.Ref == replay.ref && proof == replay.proof {
+				want[i] = old
+			}
+			continue
+		}
 		fresh := !seen && hasTask && x.resultIndex >= r.trailing && x.callIndex > r.lastUser
 		if (seen && old.Ref == "") || (!seen && !fresh) || policy.excludes(x.tool) {
 			continue
@@ -473,7 +488,6 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 		}
 		v.scripts[script.call.id] = replacement{proof: row.Proof, ref: row.Ref, value: script.value}
 	}
-	v.store, v.session, v.ttl = store, session, ttl
 	if err := v.prepareMemory(ctx, r, policy); err != nil {
 		return Views{}, err
 	}
@@ -481,8 +495,11 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 	if err := v.prepareHistory(ctx, r, policy); err != nil {
 		return Views{}, err
 	}
-	if n := len(v.byID) + len(v.scripts) + len(v.repeated) + len(v.history) + len(v.protected); n != 0 {
+	if n := len(v.byID) + len(v.scripts) + len(v.repeated) + len(v.history) + len(v.protected) + len(v.shaken); n != 0 {
 		v.ToolSavings = make(map[int]int, n)
+		for id := range v.shaken {
+			v.ToolSavings[r.byID[id].resultIndex] = 0
+		}
 		for id := range v.protected {
 			v.ToolSavings[r.byID[id].resultIndex] = 0
 		}
@@ -511,7 +528,10 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 // Render checks each surviving pair again. A projection may have removed
 // whole turns or moved item offsets; it is not authority to edit new outputs.
 func (v Views) Render(ctx context.Context, body []byte) ([]byte, int, error) {
-	if len(v.byID)+len(v.scripts)+len(v.repeated)+len(v.history) == 0 {
+	if v.shake != nil {
+		clear(v.shake.pointers)
+	}
+	if len(v.byID)+len(v.scripts)+len(v.repeated)+len(v.history)+len(v.shaken) == 0 {
 		return body, 0, nil
 	}
 	r, err := inspect(body, v.tool)
@@ -553,6 +573,15 @@ func (v Views) Render(ctx context.Context, body []byte) ([]byte, int, error) {
 				trace.RecordPointer(x.id, "arguments", proof, x.arguments.data, script.value)
 			}
 		}
+		if replay, ok := v.shaken[x.id]; ok && x.matchesShaken(replay) {
+			edits = append(edits, wireEdit{x.output, replay.value})
+			refs = append(refs, replay.ref)
+			v.shake.remember(x.id, replay.forwardedPointer)
+			if trace != nil {
+				trace.RecordPointer(x.id, "output", replay.proof, x.output.data, replay.value)
+			}
+			continue
+		}
 		if output.value == nil {
 			continue
 		}
@@ -564,6 +593,9 @@ func (v Views) Render(ctx context.Context, body []byte) ([]byte, int, error) {
 		if output.proof == proof {
 			edits = append(edits, wireEdit{x.output, output.value})
 			refs = append(refs, output.ref)
+			if v.shake != nil && o.Kind == "tool" && x.typ == "function_call" {
+				v.shake.remember(x.id, forwardedPointer{output, sha256.Sum256([]byte(o.Text))})
+			}
 			if trace != nil {
 				trace.RecordPointer(x.id, "output", proof, x.output.data, output.value)
 			}
