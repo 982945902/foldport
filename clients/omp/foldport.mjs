@@ -435,13 +435,23 @@ export function registerFoldport(pi, {
 
   pi.on('tool_call', ({ toolName, input }, ctx) => {
     if (!isOurModel(ctx.model)) return;
-    const prefix = toolName === 'eval' ? '//' : toolName === 'bash' ? '#' : undefined;
-    if (!prefix) return;
-    const source = toolName === 'eval' ? input.code : input.command;
-    const label = toolName === 'eval' ? 'eval script' : 'bash command';
-    if (typeof source !== 'string' || !source.trimStart().startsWith(`${prefix} [Foldport archived ${label}: fp_`)) return;
-    if (!source.split('\n').every(line => !line.trim() || line.trimStart().startsWith(prefix))) return;
-    return { block: true, reason: 'Foldport archive previews are comments. This tool call did not run. For new work, submit the actual source. To read earlier code, retrieve the exact ref from the original Foldport result.' };
+    let source;
+    switch (toolName) {
+      case 'eval': source = input.code; break;
+      case 'bash': source = input.command; break;
+      case 'edit': source = input.input; break;
+      case 'write': source = input.content; break;
+      default: return;
+    }
+    if (typeof source !== 'string') return;
+    const preview = source.trimStart();
+    const ref = /^# \[Foldport archived (eval|bash|edit|write) argument: (fp_[A-Za-z0-9_-]{22})\]/.exec(preview)?.[2] ??
+      /^(?:\/\/ \[Foldport archived eval script|# \[Foldport archived bash command): (fp_[A-Za-z0-9_-]{22})\]/.exec(preview)?.[1];
+    if (!ref) return;
+    const prefix = preview.startsWith('//') ? '//' : '#';
+    if ((toolName === 'eval' || toolName === 'bash') &&
+        !preview.split('\n').every(line => !line.trim() || line.trimStart().startsWith(prefix))) return;
+    return { block: true, reason: `This tool call did not run because its input contains a Foldport archive preview. Retrieve ${ref} from the current conversation and submit the exact source.` };
   });
 
   function headersFor(id, initial, requestProfile = profile) {

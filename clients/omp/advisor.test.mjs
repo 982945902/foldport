@@ -580,6 +580,14 @@ test('Advisor requests and executable tools keep distinct owners across reviews,
       assert.equal(check(`${preview}\n${executable}`), undefined);
       assert.equal(check(`${prefix} ordinary comment`), undefined);
     }
+    for (const [toolName, key] of [['eval', 'code'], ['bash', 'command'], ['edit', 'input'], ['write', 'content']]) {
+      const ref = 'fp_AAAAAAAAAAAAAAAAAAAAAA';
+      const preview = `# [Foldport archived ${toolName} argument: ${ref}]\n# Historical preview only.`;
+      const check = source => guard({ toolName, input: { [key]: source } }, ctx);
+      assert.equal(check(preview).block, true);
+      assert.match(check(preview).reason, new RegExp(ref));
+      assert.equal(check('# Ordinary source comment'), undefined);
+    }
     const checkpoint = client.registered.get('foldport_task_checkpoint');
     const snapshot = { goal: 'Continue QA', stage: 'verify', next: 'Check the report' };
     await checkpoint.execute('save-checkpoint', { action: 'save', snapshot }, undefined, undefined, ctx);
