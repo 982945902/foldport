@@ -134,6 +134,10 @@ func (s evalScript) proof() string {
 	return s.call.evalProof() + evalScriptVersion
 }
 
+func (s evalScript) matchesProof(saved string) bool {
+	return s.legacy != strings.HasSuffix(saved, argumentProofVersion) && s.call.matchesEvalProof(saved)
+}
+
 func (x *exchange) matchesEvalProof(saved string) bool {
 	if !x.eligible || x.ambiguous {
 		return false

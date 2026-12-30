@@ -16,7 +16,8 @@ import (
 
 func TestHistoricalArgumentArchiveRoundTrip(t *testing.T) {
 	ctx := context.Background()
-	groups, err := archive.OpenGroups(t.TempDir(), []string{"default"}, nil)
+	state := t.TempDir()
+	groups, err := archive.OpenGroups(state, []string{"default"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +37,7 @@ func TestHistoricalArgumentArchiveRoundTrip(t *testing.T) {
 		{id: "patch", name: "edit", key: "input", prefix: "\x40@:open a.txt\n\x40@:find\nold\n\x40@:rep\n"},
 		{id: "file", name: "write", key: "content", metadata: `,"path":"a.txt"`},
 		{id: "shell", name: "bash", key: "command", prefix: "cat <<'END'\n"},
-		{id: "python", name: "eval", key: "code", metadata: `,"language":"py","timeout":45`},
+		{id: "python", name: "eval", key: "code", prefix: "# Python source\n", metadata: `,"language":"py","timeout":45`},
 		{id: "failed", name: "edit", key: "input", status: `,"is_error":true`},
 		{id: "service", name: "bash", key: "command", metadata: `,"name":"server"`},
 		{id: "unsupported", name: "eval", key: "code", metadata: `,"language":"ruby"`},
@@ -95,7 +96,8 @@ func TestHistoricalArgumentArchiveRoundTrip(t *testing.T) {
 		t.Fatal("an unowned prior batch was projected")
 	}
 	changed := bytes.Replace(history, []byte(`"call_id":"patch","output":"done"`), []byte(`"call_id":"patch","output":"different result"`), 1)
-	changedView := project(session, changed, true)
+	project("changed-result", history, true)
+	changedView := project("changed-result", changed, true)
 	if bytes.Contains(changedView, []byte("Foldport archived edit argument")) {
 		t.Fatal("a changed result borrowed a saved argument receipt")
 	}
@@ -107,6 +109,7 @@ func TestHistoricalArgumentArchiveRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	refs := make(map[string]string)
 	for i, tc := range cases {
 		before, after := original.byID[tc.id], projected.byID[tc.id]
 		if i >= 4 {
@@ -127,12 +130,66 @@ func TestHistoricalArgumentArchiveRoundTrip(t *testing.T) {
 		if !found || !closed || len(after.args) >= len(before.args)/10 {
 			t.Fatalf("%s has no compact receipt", tc.id)
 		}
+		refs[tc.id] = ref
 		entry, err := store.Get(ctx, session, ref)
 		if err != nil || entry.Kind != "tool_call" || entry.Text != tc.prefix+payload {
 			t.Fatalf("%s original did not round-trip: %v", tc.id, err)
 		}
 	}
 	t.Logf("historical request shrank from %d to %d bytes (%d bytes saved)", len(history), len(out), len(history)-len(out))
+
+	views, err := Prepare(ctx, store, session, 0, history, policy, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite3", filepath.Join(state, "groups", "default", "archive.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// Simulate a dangling saved view by deleting the target without running
+	// the trigger that normally clears references on deletion.
+	if _, err := db.Exec(`DROP TRIGGER jev_original_removed`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DELETE FROM archive_entries WHERE session=? AND ref=?`, session, refs["patch"]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE archive_entries SET body='wrong source' WHERE session=? AND ref=?`, session, refs["file"]); err != nil {
+		t.Fatal(err)
+	}
+	var dangling string
+	if err := db.QueryRow(`SELECT ref FROM jev_views WHERE session=? AND call_id=?`, session, evalScriptKey+"patch").Scan(&dangling); err != nil || dangling != refs["patch"] {
+		t.Fatalf("missing dangling view fixture: %v", err)
+	}
+	checkFallback := func(wire []byte) {
+		t.Helper()
+		got, err := inspect(wire, policy.ToolName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"patch", "file", "shell", "python"} {
+			want := projected.byID[id].args
+			if id == "patch" || id == "file" {
+				want = original.byID[id].args
+			}
+			if got.byID[id].args != want {
+				t.Fatalf("incorrect argument fallback for %s", id)
+			}
+		}
+	}
+	stale, _, err := views.Render(ctx, history)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkFallback(stale)
+	checkFallback(project(session, history, true))
+	for _, id := range []string{"patch", "file"} {
+		var ref string
+		if err := db.QueryRow(`SELECT ref FROM jev_views WHERE session=? AND call_id=?`, session, evalScriptKey+id).Scan(&ref); err != nil || ref != "" {
+			t.Fatalf("invalid %s view was not cleared: %v", id, err)
+		}
+	}
 }
 
 func TestEvalReplayKeepsLegacyAndIsolatesUnverifiedOriginals(t *testing.T) {

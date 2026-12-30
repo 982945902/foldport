@@ -24,11 +24,16 @@ type replacement struct {
 	value []byte // JSON string containing the recoverable pointer
 }
 
+type argumentReplacement struct {
+	replacement
+	original archive.Original
+}
+
 type Views struct {
 	armed       bool
 	tool        string
 	byID        map[string]replacement
-	scripts     map[string]replacement
+	scripts     map[string]argumentReplacement
 	repeated    map[string]duplicate
 	history     map[string]replacement
 	protected   map[string]bool
@@ -266,6 +271,7 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 	// Content-addressed refs have a fixed width and contain no JSON escapes.
 	const sampleRef = "fp_AAAAAAAAAAAAAAAAAAAAAA"
 	var newScripts []*evalScript
+	var argumentRef func(archive.Original) (string, error)
 	// Keep the first provider view stable. A recent result without explicit
 	// completion stays full, including after subsequent user turns.
 	for i := range scripts {
@@ -281,7 +287,15 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 			continue
 		}
 		if seen {
-			if !x.matchesEvalProof(old.Proof) || !sameEntry(ctx, store, session, old.Ref, script.original()) {
+			if !script.matchesProof(old.Proof) {
+				continue
+			}
+			if argumentRef == nil {
+				argumentRef = archive.OriginalRefs(ctx, session)
+			}
+			original := script.original()
+			ref, err := argumentRef(original)
+			if err != nil || old.Ref != ref || !sameEntry(ctx, store, session, ref, original) {
 				continue
 			}
 			want[script.row] = old
@@ -484,9 +498,12 @@ func Prepare(ctx context.Context, store *archive.Store, session string, ttl time
 			continue
 		}
 		if v.scripts == nil {
-			v.scripts = make(map[string]replacement)
+			v.scripts = make(map[string]argumentReplacement)
 		}
-		v.scripts[script.call.id] = replacement{proof: row.Proof, ref: row.Ref, value: script.value}
+		v.scripts[script.call.id] = argumentReplacement{
+			replacement: replacement{proof: row.Proof, ref: row.Ref, value: script.value},
+			original:    script.original(),
+		}
 	}
 	if err := v.prepareMemory(ctx, r, policy); err != nil {
 		return Views{}, err
@@ -552,6 +569,7 @@ func (v Views) Render(ctx context.Context, body []byte) ([]byte, int, error) {
 	var batch [8]wireEdit
 	edits := batch[:0]
 	var refs []string
+	var argumentTargets map[string]bool
 	trace := promptstats.From(ctx)
 	historyEnd := 0
 	if len(v.history) > 0 && r.ready && strings.TrimSpace(r.task) != "" {
@@ -566,11 +584,23 @@ func (v Views) Render(ctx context.Context, body []byte) ([]byte, int, error) {
 			output = v.history[x.id]
 		}
 		if script.value != nil && (!strings.HasSuffix(script.proof, argumentProofVersion) || x.allowsArgumentView(r.lastUser)) && x.matchesEvalProof(script.proof) {
-			edits = append(edits, wireEdit{x.arguments, script.value})
-			refs = append(refs, script.ref)
-			if trace != nil {
-				proof, _, _ := strings.Cut(script.proof, ".")
-				trace.RecordPointer(x.id, "arguments", proof, x.arguments.data, script.value)
+			// A prepared view can outlive its original. Share the live check
+			// when multiple calls reference the same content-addressed source.
+			live, checked := argumentTargets[script.ref]
+			if !checked {
+				live = sameEntry(ctx, v.store, v.session, script.ref, script.original)
+				if argumentTargets == nil {
+					argumentTargets = make(map[string]bool)
+				}
+				argumentTargets[script.ref] = live
+			}
+			if live {
+				edits = append(edits, wireEdit{x.arguments, script.value})
+				refs = append(refs, script.ref)
+				if trace != nil {
+					proof, _, _ := strings.Cut(script.proof, ".")
+					trace.RecordPointer(x.id, "arguments", proof, x.arguments.data, script.value)
+				}
 			}
 		}
 		if replay, ok := v.shaken[x.id]; ok && x.matchesShaken(replay) {
